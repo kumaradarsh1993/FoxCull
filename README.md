@@ -5,8 +5,7 @@ lane for practical social/video exports. It is built for browsing media in
 place, marking what matters, moving files between folders, and trimming/cropping
 clips without opening a full NLE unless the job truly needs one.
 
-This repository is now the main FoxCull product line. The older `fox-cull`
-project is treated as the legacy Claude-built variant.
+**Current stable: v1.5.2** · [Website](https://kumaradarsh1993.github.io/FoxCull/) · [Download](https://github.com/kumaradarsh1993/FoxCull/releases/latest)
 
 ## What It Does
 
@@ -19,8 +18,11 @@ project is treated as the legacy Claude-built variant.
   `Ctrl/Cmd+X` then `Ctrl/Cmd+V`.
 - Use Live Scrub for hover previews when you want it; leave it off to avoid
   video scrub-strip work.
-- Use Edit mode for timeline trims, crop presets, look presets, audio lanes,
-  screenshots, preview/fullscreen review, and exports.
+- Use Edit, in its own window beside the library, for timeline trims, crop
+  presets, look presets, audio lanes, screenshots, preview/fullscreen review,
+  and exports.
+- Cut a reel to the beat of a song: select clips, drop a song, and FoxCull
+  finds the beats.
 - Stream-copy where possible; re-encode only when crop, color, audio, or format
   conversion requires new pixels/audio.
 
@@ -29,12 +31,12 @@ project is treated as the legacy Claude-built variant.
 Latest stable release:
 [FoxCull releases](https://github.com/kumaradarsh1993/FoxCull/releases/latest)
 
-Current stable `v0.6.3` assets:
+Current stable `v1.5.2` assets:
 
-- Windows installer: `FoxCull_0.6.3_x64-setup.exe`
-- Windows portable: `foxcull_0.6.3_x64_portable.zip`
-- macOS Apple Silicon: `FoxCull_0.6.3_aarch64.dmg`
-- Linux: `FoxCull_0.6.3_amd64.AppImage` or `.deb`
+- Windows installer: [`FoxCull_1.5.2_x64-setup.exe`](https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/FoxCull_1.5.2_x64-setup.exe)
+- Windows portable: [`foxcull_1.5.2_x64_portable.zip`](https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/foxcull_1.5.2_x64_portable.zip)
+- macOS Apple Silicon: [`FoxCull_1.5.2_aarch64.dmg`](https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/FoxCull_1.5.2_aarch64.dmg)
+- Linux: [`FoxCull_1.5.2_amd64.AppImage`](https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/FoxCull_1.5.2_amd64.AppImage) or `.deb`
 
 Builds are not notarized, so each OS warns once on first launch:
 
@@ -111,4 +113,5 @@ cd src-tauri
 cargo check
 ```
 
-Stable releases are produced by pushing a tag like `v0.6.3`.
+Stable releases are produced by pushing a tag like `v1.5.2`; nightlies by a tag
+like `v1.5.3-nightly.1`.

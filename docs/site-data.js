@@ -1,9 +1,9 @@
 window.PRODUCT_SITE = {
   name: "FoxCull",
   mark: "FC",
-  kicker: "Culling plus quick edit workflows",
+  kicker: "Photo and video culling, with a quick edit lane · v1.5.2",
   headline: "Cull the shoot, then shape the clips worth sharing.",
-  subhead: "FoxCull keeps the speed of a media culling app and adds a focused edit lane for trims, crops, timeline assembly, screenshots, and social-ready exports.",
+  subhead: "FoxCull keeps the speed of a media culling app and adds Edit, Merge and music-synced Reels in their own windows: trims, crops, timeline assembly, screenshots and social-ready exports.",
   repoUrl: "https://github.com/kumaradarsh1993/FoxCull",
   scene: "edit",
   theme: {
@@ -16,34 +16,33 @@ window.PRODUCT_SITE = {
   downloads: [
     {
       label: "Download for Windows",
-      note: "Stable v0.6.3 installer",
-      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v0.6.3/FoxCull_0.6.3_x64-setup.exe"
+      note: "Stable v1.5.2 installer",
+      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/FoxCull_1.5.2_x64-setup.exe"
     },
     {
       label: "Download for macOS",
       note: "Apple silicon DMG",
-      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v0.6.3/FoxCull_0.6.3_aarch64.dmg"
+      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/FoxCull_1.5.2_aarch64.dmg"
     },
     {
       label: "Download for Linux",
       note: "AppImage",
-      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v0.6.3/FoxCull_0.6.3_amd64.AppImage"
+      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/FoxCull_1.5.2_amd64.AppImage"
     },
     {
       label: "Portable Windows",
       note: "Zip build",
-      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v0.6.3/foxcull_0.6.3_x64_portable.zip"
+      href: "https://github.com/kumaradarsh1993/FoxCull/releases/download/v1.5.2/foxcull_1.5.2_x64_portable.zip"
     }
   ],
   secondary: [
     { label: "Latest release", href: "https://github.com/kumaradarsh1993/FoxCull/releases/latest" },
     { label: "All releases", href: "https://github.com/kumaradarsh1993/FoxCull/releases" },
-    { label: "View source", href: "https://github.com/kumaradarsh1993/FoxCull" },
-    { label: "Icon options", href: "icon-options.html" }
+    { label: "View source", href: "https://github.com/kumaradarsh1993/FoxCull" }
   ],
   stage: {
     title: "Cull-to-edit lane",
-    status: "Stable v0.6.3",
+    status: "Stable v1.5.2",
     rail: [["Cull", "Choose media"], ["Edit", "Crop segments"], ["Export", "Share-ready"]],
     surfaceTitle: "Segment board",
     tiles: ["clip", "crop", "timeline", "preset", "audio", "look", "nvenc", "export", "folder"],
@@ -61,20 +60,28 @@ window.PRODUCT_SITE = {
       body: "Grid thumbnails warm automatically. Prepare builds full Focus previews on demand; Live Scrub generates video strips only when enabled."
     },
     {
+      title: "Edit in its own window",
+      body: "Drag clips from the library into Edit, or press E. Ranges you marked in Focus arrive as segments, and Edit sits beside the library or side by side."
+    },
+    {
+      title: "Cut a reel to the beat",
+      body: "Select clips, drop a song, and FoxCull finds its beats and bars. Choose the part of the song to use; the cuts land on the beat."
+    },
+    {
       title: "Export with intent",
       body: "Stream-copy simple trims. Re-encode when crops, color, audio, or social presets require it."
     }
   ],
   downloadTitle: "Latest stable downloads",
-  downloadIntro: "Use the direct links for v0.6.3, or open the latest release page for the newest published assets.",
+  downloadIntro: "FoxCull v1.5.2 is the current stable release: a redesigned library, Settings in one searchable window, Edit and Merge in their own windows, and reels cut to the beat of a song.",
   panels: [
     {
-      title: "Stable",
-      body: "The page points to v0.6.3 stable assets and to the GitHub latest-release page."
+      title: "Originals stay put",
+      body: "FoxCull browses folders and drives in place. Nothing is imported or copied unless you move it yourself."
     },
     {
-      title: "Main product line",
-      body: "FoxCull is now the forward branch; the older fox-cull project is the legacy Claude-built variant."
+      title: "Keeps itself current",
+      body: "Settings → About & updates checks for the newest stable or nightly build and installs it."
     },
     {
       title: "Cache clarity",
