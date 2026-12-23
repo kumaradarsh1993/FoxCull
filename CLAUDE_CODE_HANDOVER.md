@@ -1,5 +1,21 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 (early morning) — a stuck export, fixed (nightly.24)
+
+Ledger: `docs/changes/2026-12-24-graphics-card-exports.md`. **Nightlies .21 to .23 have
+this bug; don't promote or hand out any of them.**
+
+- **Never use a bare `apad` (or any endless source) that something later cuts off.** With
+  several clips and sounds, ffmpeg sat making silence forever while the picture waited:
+  7 of 13 exports stuck, against 0 of 13 with `apad=whole_dur=`. It depends on timing, so
+  one good export proves nothing: replay a new filter graph at full size ten times or more.
+- `procs::quitting()`: a child killed by Quit is a cancel, not a failure. Before this,
+  quitting during an export started the next encoder and left it running alone.
+- NVENC's `-cq` and x264's `-crf` are different scales. The table in the ledger has the
+  matching pairs.
+- Edit's ffmpeg runs with `-v error`, and `ffmpeg_reason` turns what's left into the
+  message people see.
+
 ## 2026-12-24 (night, last) — ffmpeg is pinned (nightly.23)
 
 Ledger: `docs/changes/2026-12-24-ffmpeg-pin.md`.
@@ -70,7 +86,7 @@ their numbers). Stable waits for the owner's word.
 - `scan_gen` cancels folder scans, `warm_gen` everything else. Don't merge them.
 - A clip whose `videoWidth` is 0 at `loadedmetadata` has no decodable picture;
   the element reports no error.
-- NVENC in the bundled ffmpeg needs NVIDIA driver 610 since the December builds;
+- NVENC in the bundled ffmpeg needed NVIDIA driver 610 (since July, at least);
   the owner's GTX 1070 has 582.28, so exports there fell back to the CPU.
   Pinned to 8.1 in nightly.23.
 

@@ -3,9 +3,9 @@
 // release.yml runs it on every platform before building. It makes a short film
 // the way Edit does (clips that differ, one silent, HDR, a look, a song, the
 // filters in a file), then checks what an update can take away without a sound:
-// encoders, filters, and the NVIDIA driver a build insists on. In December 2026
-// a newer build started to need driver 610, and every graphics-card export on
-// the owner's PC quietly went to the processor instead.
+// encoders, filters, and the NVIDIA driver a build insists on. By July 2026 the
+// newest builds needed driver 610, and every graphics-card export on the owner's
+// PC quietly went to the processor for five months.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

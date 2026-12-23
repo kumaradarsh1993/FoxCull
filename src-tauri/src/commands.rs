@@ -4875,13 +4875,7 @@ fn run_ffmpeg(mut cmd: Command) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let msg = err
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("ffmpeg export failed");
-        Err(msg.to_string())
+        Err(ffmpeg_reason(&String::from_utf8_lossy(&out.stderr)))
     }
 }
 
@@ -4919,6 +4913,7 @@ impl ExportWatch {
     fn cancelled(&self) -> bool {
         self.gen.as_ref().is_some_and(|(g, mine)| g.load(Ordering::SeqCst) != *mine)
             || self.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+            || crate::procs::quitting()
     }
     fn emit(&self, pct: u64, state: &str) {
         self.emit_with(pct, state, 0);
@@ -5054,12 +5049,71 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
     if status.success() {
         Ok(())
     } else {
-        let msg = err_text
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("ffmpeg export failed");
-        Err(msg.to_string())
+        Err(ffmpeg_reason(&err_text))
+    }
+}
+
+/// Why ffmpeg gave up, from what it printed. It names the cause first and ends
+/// with a pile of consequences ("Conversion failed!"), so those are left out,
+/// and so are the "[h264_nvenc @ 000001fb2b8352c0]" in front.
+fn ffmpeg_reason(err_text: &str) -> String {
+    const AFTERMATH: [&str; 11] = [
+        "Conversion failed",
+        "Nothing was written",
+        "Terminating thread",
+        "Task finished with error",
+        "before EOF",
+        "Error while opening encoder",
+        "Error while filtering",
+        "Error sending frames",
+        "Error submitting",
+        "Error opening input files",
+        "Error opening output file",
+    ];
+    let clean = |line: &str| {
+        let mut l = line.trim();
+        while l.starts_with('[') {
+            match l.split_once("] ") {
+                Some((_, rest)) => l = rest.trim_start(),
+                None => break,
+            }
+        }
+        l.to_string()
+    };
+    let all: Vec<String> = err_text.lines().map(clean).filter(|l| !l.is_empty()).collect();
+    let causes: Vec<&String> = all.iter().filter(|l| !AFTERMATH.iter().any(|a| l.contains(a))).collect();
+    match (causes.as_slice(), all.last()) {
+        ([.., a, b], _) if a != b => format!("{a} / {b}"),
+        ([.., a], _) => a.to_string(),
+        (_, Some(last)) => last.clone(),
+        _ => "ffmpeg export failed".into(),
+    }
+}
+
+#[cfg(test)]
+mod ffmpeg_reason_tests {
+    use super::ffmpeg_reason;
+
+    #[test]
+    fn names_the_cause_not_the_aftermath() {
+        let nvenc = "[h264_nvenc @ 000001fb2b8352c0] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0\n\
+            [h264_nvenc @ 000001fb2b8352c0] The minimum required Nvidia driver for nvenc is 610.00 or newer\n\
+            [vost#0:0/h264_nvenc @ 000001fb2b834a00] [enc:h264_nvenc @ 000001fb298a6900] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.\n\
+            [vost#0:0/h264_nvenc @ 000001fb2b834a00] [enc:h264_nvenc @ 000001fb298a6900] Could not open encoder before EOF\n\
+            [vost#0:0/h264_nvenc @ 000001fb2b834a00] Task finished with error: Invalid argument\n\
+            [out#0/mp4 @ 000001fb2b834a00] Nothing was written into output file, because at least one of its streams received no packets.\n\
+            Conversion failed!\n";
+        assert_eq!(
+            ffmpeg_reason(nvenc),
+            "Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0 / The minimum required Nvidia driver for nvenc is 610.00 or newer"
+        );
+        assert_eq!(ffmpeg_reason("a.mp4: No such file or directory\n"), "a.mp4: No such file or directory");
+        assert_eq!(
+            ffmpeg_reason("[out#0/mp4 @ 0000020a] Error opening output Q:/z.mp4: No such file or directory\nError opening output file Q:/z.mp4.\nError opening output files: No such file or directory\n"),
+            "Error opening output Q:/z.mp4: No such file or directory"
+        );
+        assert_eq!(ffmpeg_reason("\nConversion failed!\n"), "Conversion failed!");
+        assert_eq!(ffmpeg_reason("  \n"), "ffmpeg export failed");
     }
 }
 
@@ -5147,11 +5201,15 @@ fn quality_args(encoder: &str, quality: &str) -> Vec<String> {
         _ => "18",
     };
     if encoder == "nvenc" {
+        // The same number isn't the same quality on both. These match x264 by
+        // VMAF on real clips (1080p, GTX 1070): cq 25 scores as crf 18 does. With
+        // x264's own numbers here, a film came out 1.4 times the size at High and
+        // twice at Standard, for nothing anyone could see.
         let cq = match quality {
-            "best" => "16",
-            "standard" => "20",
-            "small" => "24",
-            _ => "18",
+            "best" => "22",
+            "standard" => "28",
+            "small" => "31",
+            _ => "25",
         };
         vec![
             "-c:v".into(),
@@ -5351,8 +5409,26 @@ fn build_sound_filter(sounds: &[EditSound], first_input: usize, total_s: f64) ->
     } else {
         String::new()
     };
-    chains.push(format!("{labels}{mix}apad,atrim=0:{total_s:.6}[aout]"));
+    // Silence up to the exact length, never a bare `apad`: that one is endless,
+    // and with `atrim` cutting it off ffmpeg could spend forever making silence
+    // while the picture waited (7 of 13 exports stuck, against 0 of 13).
+    chains.push(format!("{labels}{mix}apad=whole_dur={total_s:.6},atrim=0:{total_s:.6}[aout]"));
     chains.join(";")
+}
+
+#[cfg(test)]
+mod sound_filter_tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_never_endless() {
+        let one = |at_s| EditSound { path: "a.mp4".into(), in_s: 0.0, out_s: 3.0, at_s, volume: 1.0, fade_in_s: 0.0, fade_out_s: 0.0 };
+        for sounds in [vec![one(0.0)], vec![one(0.0), one(4.0)]] {
+            let f = build_sound_filter(&sounds, 2, 9.0);
+            assert!(f.ends_with("apad=whole_dur=9.000000,atrim=0:9.000000[aout]"), "{f}");
+            assert!(!f.contains("apad,"), "{f}");
+        }
+    }
 }
 
 fn build_single_frame_filter(
@@ -5409,6 +5485,7 @@ fn snapshot_output_path(req: &EditSnapshotRequest, src: &Path) -> PathBuf {
 
 fn export_snapshot(ffmpeg: &Path, req: &EditSnapshotRequest, src: &Path, dest: &Path) -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error"]); // so what it prints is why it failed
     let vf = build_single_frame_filter(
         req.output_w,
         req.output_h,
@@ -5494,6 +5571,7 @@ fn export_reencoded(
     })
     .collect();
     let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error"]); // so what it prints is why it failed
     for clip in &req.clips {
         let dur = clip_duration(clip)?;
         cmd.arg("-ss")
@@ -5811,7 +5889,12 @@ fn run_edit_export(
         Err(e) if e == EXPORT_CANCELLED => {
             emit_activity(&watch.app, job, "Export cancelled", 100, 100, "done");
         }
-        Err(e) => emit_activity(&watch.app, job, e, 0, 100, "error"),
+        Err(e) => {
+            // The name was free when we took it, so whatever is there is the
+            // failed attempt (often 0 bytes).
+            let _ = std::fs::remove_file(&dest);
+            emit_activity(&watch.app, job, e, 0, 100, "error");
+        }
     }
     res
 }

@@ -102,6 +102,7 @@ static RUNNING: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::n
 static SCRATCH: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static MERGE_PAUSED: AtomicBool = AtomicBool::new(false);
+static QUITTING: AtomicBool = AtomicBool::new(false);
 
 /// Track a running ffmpeg. Hand the returned token back to `unregister`
 /// before the `Child` is dropped (on Windows its handle dies with it).
@@ -114,8 +115,19 @@ pub fn register(child: &Child, partial: Option<&Path>, merge: bool) -> u64 {
     if merge && MERGE_PAUSED.load(Ordering::SeqCst) {
         e.suspended = e.proc.suspend();
     }
+    // Started in the moment between Quit and the end of the process.
+    if quitting() {
+        e.proc.kill();
+    }
     map.insert(id, e);
     id
+}
+
+/// FoxCull is on its way out. A child that dies now was stopped, it didn't
+/// fail: starting the next encoder in its place would leave that one running
+/// with nobody to wait for it.
+pub fn quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
 }
 
 pub fn unregister(id: u64) {
@@ -157,6 +169,7 @@ pub fn busy() -> bool {
 
 /// Quitting: stop every child and remove what it was writing.
 pub fn kill_all_and_clean() {
+    QUITTING.store(true, Ordering::SeqCst);
     MERGE_PAUSED.store(false, Ordering::SeqCst);
     let entries: Vec<Entry> = RUNNING.lock().drain().map(|(_, e)| e).collect();
     for e in &entries {

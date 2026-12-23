@@ -4,10 +4,10 @@ Nightly `v1.5.2-nightly.23`. Found while testing Edit's exports on 2026-12-24.
 
 ## Intent
 
-The installers bundled whatever ffmpeg was newest on the day they were built. A build
-from December 2026 moved to NVENC 13.1, which needs NVIDIA driver 610. GTX 900 and 1000
-cards stop at 582, so on those every export fell back to the processor. Nothing said so,
-in the app or in its log.
+The installers bundled whatever ffmpeg was newest on the day they were built. Those
+builds moved to NVENC 13.1, which needs NVIDIA driver 610 (the one of 20 July 2026
+already did). GTX 900 and 1000 cards stop at 582, so on those every export fell back to
+the processor. Nothing said so, in the app or in its log.
 
 ## What changed for the user
 
@@ -33,7 +33,7 @@ in the app or in its log.
 
 ## Verification
 
-- `check-ffmpeg.mjs` fails the ffmpeg in the installed app, naming driver 610, as it
-  should; everything else in it passes there.
+- `check-ffmpeg.mjs` fails the ffmpeg in the installed app (December) and one from July,
+  naming driver 610, as it should; everything else in it passes there.
 - Both checksums equal the ones GitHub reports for the files.
 - After the build: see the handover for the run on a GTX 1070.
