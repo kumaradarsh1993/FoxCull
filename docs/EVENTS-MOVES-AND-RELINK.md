@@ -188,13 +188,15 @@ then matched in two stages:
 photo must not overwrite another's.
 
 **Pass 3 — flag, never delete.** Anything unresolved becomes a "?" tile in the
-grid, carrying its full ratings, labels, tags and events. Right-click:
+grid, carrying its full ratings, labels, tags and events. The check at launch says
+so once per file; after that it stays under *Missing on this drive* in the sidebar.
+Right-click:
 
 - **Locate this file…** — point at it directly.
 - **Locate the folder it moved to…** — relinks every "?" from that old folder
   against a folder you pick. Sub-paths are preserved first, then a flat filename
   match.
-- **Forget** — deletes the marks. This is the *only* thing in the app that does.
+- **Remove this missing item from the catalog…** — deletes the marks. This is the *only* thing in the app that does.
 
 ### Where it fails — read this before instructing the agent
 

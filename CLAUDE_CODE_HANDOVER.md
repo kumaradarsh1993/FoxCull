@@ -1,5 +1,16 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 (morning) — where things stand (nightly.25)
+
+Ledger for .25: `docs/changes/2026-12-24-missing-files-once.md`. The day's work is
+nightlies .18 to .25, one ledger each, sections below.
+
+- **Waiting on the owner:** their test of .25, then "ship it" for stable.
+- **Not checked by anyone yet:** Osmo Pocket 3 footage in the new grid and Edit (the
+  photos drive was unplugged), and all of it on macOS.
+- **Next, if asked:** HDR exports still encode on the processor (`libx265`); NVENC works
+  now, so `hevc_nvenc` is worth trying (P1 in `BACKLOG.md`).
+
 ## 2026-12-24 (early morning) — a stuck export, fixed (nightly.24)
 
 Ledger: `docs/changes/2026-12-24-graphics-card-exports.md`. **Nightlies .21 to .23 have

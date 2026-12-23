@@ -2904,22 +2904,23 @@
           1,
         );
       }
-      if (opts.announce || (r.still_missing && r.missing !== r.relinked)) {
-        if (r.still_missing) {
-          openAsk({
-            title: `${r.still_missing} file${r.still_missing === 1 ? "" : "s"} could not be found`,
-            body:
-              `${r.relinked} moved file${r.relinked === 1 ? " was" : "s were"} reconnected automatically. ` +
-              `The rest keep every rating, label and event and show as “?” in the grid — right-click one and choose ` +
-              `“Locate…” to point FoxCull at the file, or remove it from the catalog once you're sure it's gone. ` +
-              `To clear a whole folder's missing items at once, right-click the folder.`,
-          });
-        } else if (opts.announce) {
-          openAsk({
-            title: "Catalog is intact",
-            body: `${r.tracked} marked file${r.tracked === 1 ? "" : "s"} checked${r.relinked ? `, ${r.relinked} reconnected` : ""}. Nothing is missing.`,
-          });
-        }
+      // At start-up only news gets a box: a file already reported stays in the
+      // sidebar's "Missing on this drive" without another one at every launch.
+      const news = missingNews(missingRels);
+      if (r.still_missing && (opts.announce || news)) {
+        const one = r.still_missing === 1;
+        openAsk({
+          title: `${r.still_missing} file${one ? "" : "s"} could not be found`,
+          body:
+            (r.relinked ? `${r.relinked} moved file${r.relinked === 1 ? " was" : "s were"} found again and reconnected. ` : "") +
+            `${one ? "It keeps its" : "They keep their"} ratings, labels, tags and events, and ${one ? "shows" : "show"} as “?” in the grid. ` +
+            `“Missing on this drive” in the sidebar lists ${one ? "it" : "them"}, so you can point FoxCull at the file or remove it from the catalog.`,
+        });
+      } else if (opts.announce) {
+        openAsk({
+          title: "Nothing is missing",
+          body: `${r.tracked} file${r.tracked === 1 ? "" : "s"} with marks checked${r.relinked ? `, ${r.relinked} moved one${r.relinked === 1 ? "" : "s"} reconnected` : ""}.`,
+        });
       }
       if (currentDir) await openFolder(currentDir, { selectPath: active?.path ?? null, selectIndex: activeIndex });
       return r;
@@ -2928,6 +2929,21 @@
       return null;
     } finally {
       scanning = false;
+    }
+  }
+
+  /** Is any of these missing files one we haven't told about yet? Remembers
+   *  them, per drive, and forgets those that are back. */
+  function missingNews(rels: string[]): boolean {
+    const key = "foxcull-missing-told-v1";
+    const drive = currentDir ? driveRootOf(currentDir) : "";
+    try {
+      const told = JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string[]>;
+      const known = new Set(told[drive] ?? []);
+      localStorage.setItem(key, JSON.stringify({ ...told, [drive]: rels }));
+      return rels.some((r) => !known.has(r));
+    } catch {
+      return rels.length > 0;
     }
   }
 

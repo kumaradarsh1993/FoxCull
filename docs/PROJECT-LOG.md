@@ -1088,3 +1088,13 @@ file, because browsers and ffmpeg mean different things by "contrast".
 Last, the menus. The one on a photo had grown to nearly thirty rows, because every
 feature had added its own and nothing had ever left. Stars and colours went in, the
 rows that weren't about the photo went out.
+
+The last hours went to a thing nobody had asked about. Exports on the owner's PC had
+been running on the processor since the summer, because the bundled video converter had
+quietly started to need a newer graphics driver than their card can have. Pinning an
+older converter fixed that, and testing the fix turned up something worse: the new Edit
+could get stuck halfway through an export. It had passed its tests the day before, since
+it only happened about half the time. The film's sound ended in endless silence that
+something else was meant to cut off, and now and then the converter just kept making
+silence. The lesson went into the handover: one good export proves nothing, so run it ten
+times.

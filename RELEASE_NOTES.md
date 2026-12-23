@@ -1,14 +1,14 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Fixed: an export from Edit could get stuck
+## Told once about missing files
 
-In nightlies .21, .22 and .23, exporting a film with several clips and sounds could stop partway
-and never finish. **If you have one of those, please update.**
+If a photo or video you've rated goes missing, FoxCull now tells you once when it starts, not
+every time. It stays listed under "Missing on this drive" in the sidebar until you point
+FoxCull at the file or remove it.
 
-- **Exports on NVIDIA cards are the right size now.** They could be twice as big as needed.
-- **If an export fails, FoxCull tells you why,** and doesn't leave an empty file behind.
-- **Quitting during an export really stops it.**
+**Coming from nightly .21, .22 or .23?** This also has the fix for exports from Edit that could
+stop partway and never finish.
 
-The new Edit window, the shorter menus and exports on older NVIDIA cards came in the three
-nightlies before this one.
+New in the last few nightlies: a rebuilt Edit window, shorter menus with stars and colours in
+them, a photo grid that keeps every photo's shape, and exports that use older NVIDIA cards.
