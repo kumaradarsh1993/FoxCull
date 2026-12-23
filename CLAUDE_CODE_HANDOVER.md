@@ -1,10 +1,13 @@
 # Agent Handover: FoxCull
 
-## 2026-12-23 (later) — second screen and compare (nightly.15)
+## 2026-12-23 (later) — second screen and compare (nightly.17)
 
 Ledger: `docs/changes/2026-12-23-second-screen.md`. S puts the active item on
 the other monitor; C compares 2 to 4 selected shots.
 
+- **CI is pinned to Rust 1.99.0.** With 1.100 the Windows build loses its
+  ffmpeg (nightly.14 and .15 were stopped by the runtime check and never
+  published). Try unpinning after a tauri-build update.
 - The library decides, the viewer shows. Anything new the viewer needs goes in
   `ViewerShow` (`src/lib/second-screen.ts`). The viewer never writes settings.
 - Drive a video through `player` in `+page.svelte`, never `loupeComp`: it is
@@ -15,7 +18,7 @@ the other monitor; C compares 2 to 4 selected shots.
 - Next in line: 1:1 zoom in Focus (BACKLOG), which a 4K screen makes more
   useful and compare would share.
 
-## 2026-12-23 — the 4K monitor, window memory, a Windows freeze (nightly.14)
+## 2026-12-23 — the 4K monitor, window memory, a Windows freeze (nightly.16)
 
 Ledger: `docs/changes/2026-12-23-4k-and-window-memory.md` (13 findings, each
 with its fix). The owner's main screen is now a Dell 32-inch 4K (150 %) beside

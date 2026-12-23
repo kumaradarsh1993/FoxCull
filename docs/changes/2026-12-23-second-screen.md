@@ -1,6 +1,6 @@
 # Second screen and compare
 
-Nightly `v1.5.2-nightly.15`. Owner, 2026-12-23: "a special mode … where one
+Nightly `v1.5.2-nightly.17` (tagged .15 first; that build failed, see the 4K ledger). Owner, 2026-12-23: "a special mode … where one
 monitor has the photo or video playing and the second monitor serves as the
 second screen which has the film strip and all … make it a dedicated mode …
 an extra window thingy which I can move separate". The laptop alone, the
@@ -22,8 +22,8 @@ monitor alone and both together must each work.
 
 | File | Level | What changed |
 |---|---|---|
-| `src-tauri/src/second_screen.rs` (landed in nightly.14) | architecture | Opens, swaps, fills and closes; puts the library back; ends the mode when a screen is unplugged |
-| `src/lib/second-screen.ts` (landed in nightly.14) | architecture | The messages between the two windows, typed; `bestGrid` |
+| `src-tauri/src/second_screen.rs` (landed in nightly.16) | architecture | Opens, swaps, fills and closes; puts the library back; ends the mode when a screen is unplugged |
+| `src/lib/second-screen.ts` (landed in nightly.16) | architecture | The messages between the two windows, typed; `bestGrid` |
 | `src/lib/components/ViewerWindow.svelte` (new) | UX | Hosts `Loupe` or `CompareGrid`; name, position and marks shown for 2 s; Swap / Window / Close on mouse move; at most one item every 90 ms while an arrow key is held |
 | `src/lib/components/CompareGrid.svelte` (new) | UX | 2 to 4 shots, one active; only the active video plays |
 | `src/lib/components/SecondScreenBar.svelte` (new) | UX | The strip above the bottom bar |

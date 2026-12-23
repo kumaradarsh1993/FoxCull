@@ -1,6 +1,6 @@
 # 4K monitor, window memory, and what the audit found
 
-Nightly `v1.5.2-nightly.14`. Owner, 2026-12-23: a 32-inch 4K monitor (Dell
+Nightly `v1.5.2-nightly.16` (tagged .14 first; that build failed, see below). Owner, 2026-12-23: a 32-inch 4K monitor (Dell
 P3225QE, 3840x2160 at 150 %) now sits beside the Alienware's 1920x1080 panel.
 "Broadly audit it for the visuals, the features, any bugs … any and all
 optimizations … support for a 4K screen", with either screen used alone. The
@@ -66,3 +66,12 @@ two-screen mode is the next nightly.
 - Not run here: `cargo test` (CI only on this machine; new tests in
   `window_state`, `second_screen`, `thumbs`). Nothing in this nightly has been
   on a Mac.
+
+## Why .14 and .15 were never published
+
+GitHub's runners had moved from Rust 1.99.0 to 1.100.1. Cargo 1.100 keeps build
+scripts' output elsewhere, and tauri-build 2.6.2 finds `target/release` by
+counting folders up from it, so `ffmpeg.exe` was not copied beside
+`foxcull.exe`. "Verify Windows runtime" caught it. Both workflows now pin
+1.99.0; unpin when tauri-build handles the new layout. The app code is the same
+in .14 and .16, and in .15 and .17.
