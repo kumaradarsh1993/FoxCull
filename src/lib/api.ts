@@ -18,7 +18,6 @@ import type {
   MoveOutcome,
   EditExportRequest,
   EditExportOutcome,
-  EditSourceItem,
   MediaProbe,
   EditSnapshotRequest,
   VideoSegment,
@@ -131,8 +130,6 @@ export const api = {
   diskFree: (path: string) => invoke<number>("disk_free", { path }),
   listFolderMedia: (dir: string, recursive: boolean) =>
     invoke<MediaItem[]>("list_folder_media", { dir, recursive }),
-  listEditSources: (dir: string, recursive: boolean) =>
-    invoke<EditSourceItem[]>("list_edit_sources", { dir, recursive }),
   probeMediaInfo: (path: string) =>
     invoke<MediaProbe>("probe_media_info", { path }),
   thumbnail: (path: string, max: number) =>

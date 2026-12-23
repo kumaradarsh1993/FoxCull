@@ -1073,3 +1073,14 @@ it, and a timeline down the side jumps between years. Going through all six colo
 schemes with real photos showed something the dark ones had been hiding: in the
 light ones the stars and ticks were nearly invisible, because they had borrowed
 their colour from the text.
+
+Then Edit. The owner asked for it to be thought about "bottoms up, fundamentally",
+and the honest starting point was to export a few things and compare them with what
+the window had shown. They didn't match. Black gaps vanished, songs were silent
+while editing and restarted from zero in the file, and one drone clip, which has no
+sound, silenced everything around it. So the window stopped being a preview of the
+film and became the film: one picture, one line of clips that closes up by itself,
+clips that can lie over it, songs you can hear, and undo for all of it. The window
+and the export now read the same list, so they can't disagree. The last difference
+was the oldest: some looks had been a quarter more colourful on screen than in the
+file, because browsers and ffmpeg mean different things by "contrast".

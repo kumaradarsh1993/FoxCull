@@ -4170,8 +4170,8 @@
     }
   }
 
-  // A derivative's history reads off its filename suffix (see EditStudio's
-  // exportName): show a tiny corner badge in the grid/strip so exports are
+  // A derivative's history reads off its filename suffix (see suggestName
+  // in lib/edit/export.ts): show a tiny corner badge in the grid/strip so exports are
   // recognisable at a glance. Instagram/composite/crop/trim in priority order.
   function derivativeBadge(name: string): string | null {
     const stem = name.replace(/\.[^.]+$/, "").toLowerCase();

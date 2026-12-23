@@ -267,3 +267,16 @@ empty. Shapes are read from file headers and kept in the catalog, so the layout
 needs no pictures. The layout is plain arithmetic in its own file because its
 rules (nothing overlaps, nothing is distorted, every heading fits) are easy to
 check by the thousand and hard to check by eye.
+
+## 2026-12-24 · Edit is one line of clips, not three tracks
+
+**Decision:** clips sit end to end and close up by themselves. Over them lies one
+lane of covers, under them songs. No free placement on video tracks, no gaps.
+
+**Why:** gaps never survived the export, V1 covered V2 (the reverse of every other
+editor), and all of the owner's edits were one row of clips. With starts worked out
+from the order instead of stored, a hole or an overlap can't exist.
+
+**Decision:** the browser's look maths follows ffmpeg's, not the other way round.
+**Why:** exported files keep the look they have always had, and it costs nothing at
+export time.

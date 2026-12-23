@@ -139,15 +139,6 @@ export interface RelinkOutcome {
   unresolved: string[];
 }
 
-export interface EditSourceItem {
-  name: string;
-  path: string;
-  kind: "video" | "audio";
-  ext: string;
-  mtime: number;
-  size: number;
-}
-
 export interface MediaProbe {
   duration: number;
   width: number;
@@ -158,6 +149,8 @@ export interface MediaProbe {
   captured: number | null;
   /** HDR transfer present (PQ/HLG) — the Instagram export tone-maps these to SDR. */
   hdr: boolean;
+  /** Has a sound track (drones record none). */
+  audio?: boolean;
 }
 
 export interface VideoSegment {
@@ -251,6 +244,20 @@ export interface EditClip {
   crop_x: number;
   crop_y: number;
   zoom: number;
+  /** This clip's own look; null = the request's. */
+  adjustments?: EditAdjustments | null;
+}
+
+/** One piece of sound in an export, at its place in the film. */
+export interface EditSound {
+  path: string;
+  in_s: number;
+  out_s: number;
+  at_s: number;
+  /** 1 = as recorded. */
+  volume: number;
+  fade_in_s?: number;
+  fade_out_s?: number;
 }
 
 export interface EditAdjustments {
@@ -282,6 +289,10 @@ export interface EditExportRequest {
   keep_hdr?: boolean;
   /** Target frame rate (source fps capped at 60). null = keep source timing. */
   fps?: number | null;
+  /** The film's sound piece by piece; null = every clip's own, as recorded. */
+  sounds?: EditSound[] | null;
+  /** Hold the bitrate under Instagram's 25 Mbps. */
+  cap_bitrate?: boolean;
 }
 
 export interface EditExportOutcome {

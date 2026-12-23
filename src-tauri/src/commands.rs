@@ -454,16 +454,6 @@ pub struct MediaItem {
 }
 
 #[derive(Serialize)]
-pub struct EditSourceItem {
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub ext: String,
-    pub mtime: i64,
-    pub size: u64,
-}
-
-#[derive(Serialize)]
 pub struct MediaProbe {
     pub duration: f64,
     pub width: u32,
@@ -475,6 +465,8 @@ pub struct MediaProbe {
     /// True when the clip carries an HDR transfer (PQ/smpte2084 or HLG/arib-std-b67)
     /// — the signal the Instagram export uses to tone-map down to SDR.
     pub hdr: bool,
+    /// Has a sound track (drones record none).
+    pub audio: bool,
 }
 
 #[derive(Serialize)]
@@ -605,62 +597,6 @@ fn is_audio_file(path: &Path) -> bool {
         media::ext_lower(path).as_str(),
         "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aif" | "aiff"
     )
-}
-
-fn is_edit_source_file(path: &Path) -> bool {
-    matches!(media::classify(path), Kind::Video) || is_audio_file(path)
-}
-
-fn collect_edit_sources(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, i64, u64)>) {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    for entry in rd.flatten() {
-        let ft = match entry.file_type() {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        if ft.is_dir() {
-            let dname = entry.file_name().to_string_lossy().to_string();
-            if !recursive
-                || dname.starts_with('.')
-                || dname.to_ascii_lowercase().starts_with("_foxcull")
-            {
-                continue;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const REPARSE: u32 = 0x400;
-                if let Ok(md) = entry.metadata() {
-                    if md.file_attributes() & REPARSE != 0 {
-                        continue;
-                    }
-                }
-            }
-            collect_edit_sources(&entry.path(), true, out);
-        } else if ft.is_file() {
-            // Skip dotfiles — chiefly macOS AppleDouble sidecars ("._IMG.JPG")
-            // written to exFAT/NTFS drives, which carry a media extension but
-            // are resource-fork junk, not media.
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            let path = entry.path();
-            if is_edit_source_file(&path) {
-                let md = entry.metadata().ok();
-                let mtime = md
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
-                out.push((path, mtime, size));
-            }
-        }
-    }
 }
 
 fn rel_under(root: &Path, path: &Path) -> String {
@@ -1764,46 +1700,6 @@ pub async fn list_folder_media(
     Ok(items)
 }
 
-/// Edit-mode source browser: videos plus audio tracks from the current folder.
-/// This intentionally stays separate from Library mode so music files do not
-/// become culling items.
-/// `async` for the same reason as `list_folder_media`: a synchronous command
-/// runs on the main thread, and this is an unbounded recursive walk.
-#[tauri::command]
-pub async fn list_edit_sources(dir: String, recursive: bool) -> Result<Vec<EditSourceItem>, String> {
-    let p = Path::new(&dir);
-    if !p.is_dir() {
-        return Err(format!("not a directory: {dir}"));
-    }
-    let walk_dir = p.to_path_buf();
-    let paths: Vec<(PathBuf, i64, u64)> = tauri::async_runtime::spawn_blocking(move || {
-        let mut out: Vec<(PathBuf, i64, u64)> = Vec::new();
-        collect_edit_sources(&walk_dir, recursive, &mut out);
-        out
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let mut items: Vec<EditSourceItem> = paths
-        .into_iter()
-        .map(|(path, mtime, size)| {
-            let kind = if is_audio_file(&path) { "audio" } else { "video" };
-            EditSourceItem {
-                name: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                path: path.to_string_lossy().to_string(),
-                kind: kind.into(),
-                ext: media::ext_lower(&path),
-                mtime,
-                size,
-            }
-        })
-        .collect();
-    items.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
-    Ok(items)
-}
-
 fn parse_duration_token(token: &str) -> Option<f64> {
     if token.starts_with("N/A") {
         return None;
@@ -1905,6 +1801,17 @@ fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
     (width, height, fps, codec, hdr)
 }
 
+/// Is the video stored on its side, to be turned a quarter when shown? Phones
+/// record an upright clip as 1920×1080 plus "rotate by -90". ffmpeg turns it
+/// while decoding, so every size we reason about has to be the turned one.
+fn stored_sideways(err: &str) -> bool {
+    err.lines()
+        .find_map(|l| l.split("rotation of").nth(1))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .is_some_and(|deg| (deg.abs().round() as i64) % 180 == 90)
+}
+
 /// Best-effort probe of a single clip's source dimensions, HDR flag, whether it
 /// carries an audio stream, and its video codec (used at export time to decide
 /// tone-mapping, soft-crop sharpening, multi-clip audio preservation, and
@@ -1931,6 +1838,7 @@ fn clip_probe(ffmpeg: &Path, src: &Path) -> (u32, u32, bool, bool, Option<String
         Ok(out) => {
             let banner = String::from_utf8_lossy(&out.stderr);
             let (w, h, _, codec, hdr) = parse_video_stream(&banner);
+            let (w, h) = if stored_sideways(&banner) { (h, w) } else { (w, h) };
             let has_audio = banner
                 .lines()
                 .any(|l| l.contains("Stream") && l.contains("Audio:"));
@@ -1989,6 +1897,7 @@ pub async fn probe_media_info(
         let out = cmd.output().map_err(|e| e.to_string())?;
         let err = String::from_utf8_lossy(&out.stderr);
         let (width, height, fps, codec, hdr) = parse_video_stream(&err);
+        let (width, height) = if stored_sideways(&err) { (height, width) } else { (width, height) };
         Ok(MediaProbe {
             duration: parse_banner_duration(&err),
             width,
@@ -1998,6 +1907,7 @@ pub async fn probe_media_info(
             camera: guess_camera(&src, &err),
             captured: parse_banner_creation(&err),
             hdr,
+            audio: err.lines().any(|l| l.contains("Stream") && l.contains("Audio:")),
         })
     })
     .await
@@ -2786,6 +2696,7 @@ pub async fn media_shapes(
                         // MTS, AVI and MKV have no MP4 index: ask ffmpeg.
                         let banner = (kind == Kind::Video).then(|| ffmpeg_banner(ffmpeg.as_deref()?, p)).flatten()?;
                         let (w, h, ..) = parse_video_stream(&banner);
+                        let (w, h) = if stored_sideways(&banner) { (h, w) } else { (w, h) };
                         (w > 0 && h > 0).then_some((w, h))
                     })?;
                     Some((MediaShape { path, w, h }, rel, mtime, size))
@@ -4278,7 +4189,7 @@ mod merge_tests {
             .lines()
             .map(|l| {
                 let f: Vec<&str> = l.split('|').collect();
-                super::EditClip { path: f[0].into(), in_s: f[1].parse().unwrap(), out_s: f[2].parse().unwrap(), crop_x: 0.5, crop_y: 0.5, zoom: 1.0 }
+                super::EditClip { path: f[0].into(), in_s: f[1].parse().unwrap(), out_s: f[2].parse().unwrap(), crop_x: 0.5, crop_y: 0.5, zoom: 1.0, adjustments: None }
             })
             .collect();
         let req = super::reel_edit_request(clips, song, start, Some(30), "standard".into(), dest, "Test reel".into());
@@ -4679,6 +4590,26 @@ pub struct EditClip {
     pub crop_y: f64,
     /// 1 = widest crop that fills the target aspect, >1 pushes in.
     pub zoom: f64,
+    /// This clip's own look; None = the request's.
+    #[serde(default)]
+    pub adjustments: Option<EditAdjustments>,
+}
+
+/// One piece of sound in an Edit export: a clip's own sound, or a song. All of
+/// them are mixed, each at its place in the film.
+#[derive(Clone, Deserialize)]
+pub struct EditSound {
+    pub path: String,
+    pub in_s: f64,
+    pub out_s: f64,
+    /// Where it starts in the film, in seconds.
+    pub at_s: f64,
+    /// 1 = as recorded.
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in_s: f64,
+    #[serde(default)]
+    pub fade_out_s: f64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -4741,6 +4672,13 @@ pub struct EditExportRequest {
     /// file-safe underscores.
     #[serde(default)]
     pub friendly_name: bool,
+    /// The film's sound, piece by piece. None = each clip with its own sound as
+    /// recorded, which is what still allows an exact copy.
+    #[serde(default)]
+    pub sounds: Option<Vec<EditSound>>,
+    /// Hold the bitrate under Instagram's 25 Mbps. None = whenever normalising.
+    #[serde(default)]
+    pub cap_bitrate: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -4794,7 +4732,7 @@ fn neutral_adjustments(a: &EditAdjustments) -> bool {
 
 // The colour block below is duplicated between the video pipeline and the
 // single-frame snapshot path, so the three primitives that must stay pixel-for-
-// pixel identical to the EditStudio preview live here.
+// pixel identical to the preview (src/lib/edit/looks.ts) live here.
 
 // Brightness is a multiplicative gain (1+b), matching CSS `brightness(1+b)`.
 // Folding it into eq's contrast+brightness reproduces `brightness(1+b) contrast(c)`
@@ -4814,7 +4752,7 @@ fn eq_folded(a: &EditAdjustments) -> String {
 // Warmth as a per-channel gain (red up / blue down for warm) so it mirrors the
 // preview's SVG feColorMatrix instead of the old shadows/mids colorbalance shift.
 // The 0.5 coefficient (a ±25% R/B swing at full range) must stay identical to the
-// preview's lookMatrix in EditStudio.svelte — that parity is the whole point.
+// preview's warmthMatrix in src/lib/edit/looks.ts — that parity is the whole point.
 fn warmth_filter(w: f64) -> Option<String> {
     if w.abs() < 0.001 {
         return None;
@@ -4836,7 +4774,7 @@ fn splittone_filter(a: f64) -> Option<String> {
     }
     let a = a.clamp(0.0, 1.5);
     let xs = [0.0, 0.25, 0.5, 0.75, 1.0];
-    // These deltas must stay identical to lookSplit in EditStudio.svelte so the
+    // These deltas must stay identical to splitTables in src/lib/edit/looks.ts so the
     // exported orange/teal split matches the preview channel-for-channel.
     let rd = [-0.08, -0.03, 0.05, 0.13, 0.09];
     let gd = [0.04, 0.02, 0.0, -0.03, -0.05];
@@ -4862,6 +4800,8 @@ fn edit_requires_reencode(req: &EditExportRequest) -> bool {
         || req.output_w > 0
         || req.output_h > 0
         || !neutral_adjustments(&req.adjustments)
+        || req.clips.iter().any(|c| c.adjustments.as_ref().is_some_and(|a| !neutral_adjustments(a)))
+        || req.sounds.is_some()
         || req.music_path.as_ref().is_some_and(|p| !p.trim().is_empty())
         // An explicit fps target can't be stream-copied.
         || req.fps.is_some_and(|f| f > 0)
@@ -5157,23 +5097,22 @@ fn concat_needs_reencode(ffmpeg: &Path, req: &EditExportRequest) -> bool {
     false
 }
 
+/// A throwaway list for ffmpeg in the temp folder, with a name never used twice:
+/// two exports in the same second (or a quick cancel and restart) used to share
+/// one and overwrite each other's.
+fn scratch_file(what: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("foxcull-{what}-{}-{}-{seq}.txt", std::process::id(), now()))
+}
+
 fn export_lossless_concat(
     ffmpeg: &Path,
     req: &EditExportRequest,
     dest: &Path,
     watch: Option<&ExportWatch>,
 ) -> Result<(), String> {
-    // Unique per run: keying only on whole-second `now()` let two overlapping
-    // exports (or a rapid cancel-then-restart) share one concat list and clobber
-    // each other. Add pid + a process-wide sequence.
-    static CONCAT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = CONCAT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let list_path = std::env::temp_dir().join(format!(
-        "foxcull-concat-{}-{}-{}.txt",
-        std::process::id(),
-        now(),
-        seq
-    ));
+    let list_path = scratch_file("concat");
     let mut f = std::fs::File::create(&list_path).map_err(|e| e.to_string())?;
     for clip in &req.clips {
         clip_duration(clip)?;
@@ -5268,11 +5207,11 @@ fn build_video_filter(
     hdr_flags: &[bool],
     src_dims: &[(u32, u32)],
     conform: Option<(u32, u32)>,
-    with_audio: bool,
     pix10: bool,
 ) -> Result<String, String> {
     let mut chains = Vec::new();
     let mut labels = Vec::new();
+    let mut film_s = 0.0f64;
     let crop = req.fit != "original" && req.output_w > 0 && req.output_h > 0;
     let aspect = if crop {
         req.output_w as f64 / req.output_h as f64
@@ -5280,7 +5219,9 @@ fn build_video_filter(
         1.0
     };
     for (i, clip) in req.clips.iter().enumerate() {
-        clip_duration(clip)?;
+        let from_s = film_s;
+        film_s += clip_duration(clip)?;
+        let a = clip.adjustments.as_ref().unwrap_or(&req.adjustments);
         let mut filters = Vec::new();
         // HDR → SDR first, before any spatial/colour work, so the rest of the
         // chain operates on Rec.709.
@@ -5303,7 +5244,7 @@ fn build_video_filter(
             // crispness (AI upscaling isn't worth it — Instagram recompresses it
             // away). Only when the user hasn't dialled their own sharpen.
             let (sw, sh) = src_dims.get(i).copied().unwrap_or((0, 0));
-            if sw > 0 && sh > 0 && req.adjustments.sharpen < 0.01 {
+            if sw > 0 && sh > 0 && a.sharpen < 0.01 {
                 let crop_w = (sw as f64).min(sh as f64 * aspect);
                 if crop_w + 1.0 < req.output_w as f64 {
                     filters.push("unsharp=5:5:0.5:5:5:0.0".into());
@@ -5320,7 +5261,6 @@ fn build_video_filter(
             ));
             filters.push(format!("pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black"));
         }
-        let a = &req.adjustments;
         if !neutral_adjustments(a) {
             filters.push(eq_folded(a));
             if let Some(f) = warmth_filter(a.warmth) {
@@ -5338,10 +5278,21 @@ fn build_video_filter(
         // pre-halved 30). Multi-clip composites get one common rate so concat
         // stays consistent. Legacy fallback (no fps in the request): 30 only for
         // normalised exports, source timing otherwise.
-        if let Some(f) = req.fps.filter(|f| *f > 0) {
-            filters.push(format!("fps={}", f.min(60)));
-        } else if req.normalize {
-            filters.push("fps=30".into());
+        //
+        // Each piece is then cut to a whole number of frames counted from the
+        // start of the film. Rounding every piece on its own (what `fps` does)
+        // lets picture and sound drift apart over many cuts. A clip whose last
+        // frame comes before its stated end holds that frame.
+        let rate = match req.fps.filter(|f| *f > 0) {
+            Some(f) => Some(f.min(60)),
+            None if req.normalize => Some(30),
+            None => None,
+        };
+        if let Some(f) = rate {
+            let frames = ((film_s * f as f64).round() - (from_s * f as f64).round()).max(1.0) as u64;
+            filters.push(format!(
+                "fps={f}:start_time=0,tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},setpts=PTS-STARTPTS"
+            ));
         }
         filters.push("setsar=1".into());
         filters.push(if pix10 { "format=yuv420p10le".into() } else { "format=yuv420p".to_string() });
@@ -5352,30 +5303,56 @@ fn build_video_filter(
         };
         labels.push(label.clone());
         chains.push(format!("[{i}:v]{}[{label}]", filters.join(",")));
-        // Per-clip audio chain, normalised to a common rate/format/layout so the
-        // interleaved concat below accepts them.
-        if with_audio {
-            chains.push(format!(
-                "[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
-            ));
-        }
     }
     if req.clips.len() > 1 {
-        if with_audio {
-            // Interleave [v0][a0][v1][a1]… and concat both streams together.
-            let inputs = (0..req.clips.len())
-                .map(|i| format!("[v{i}][a{i}]"))
-                .collect::<String>();
-            chains.push(format!(
-                "{inputs}concat=n={}:v=1:a=1[vout][aout]",
-                req.clips.len()
-            ));
-        } else {
-            let inputs = labels.iter().map(|l| format!("[{l}]")).collect::<String>();
-            chains.push(format!("{inputs}concat=n={}:v=1:a=0[vout]", req.clips.len()));
-        }
+        let inputs = labels.iter().map(|l| format!("[{l}]")).collect::<String>();
+        chains.push(format!("{inputs}concat=n={}:v=1:a=0[vout]", req.clips.len()));
     }
     Ok(chains.join(";"))
+}
+
+/// The film's sound when the request doesn't spell it out: every clip's own,
+/// one after another.
+fn own_sounds(clips: &[EditClip]) -> Vec<EditSound> {
+    let mut at = 0.0;
+    clips
+        .iter()
+        .map(|c| {
+            let s = EditSound { path: c.path.clone(), in_s: c.in_s, out_s: c.out_s, at_s: at, volume: 1.0, fade_in_s: 0.0, fade_out_s: 0.0 };
+            at += (c.out_s - c.in_s).max(0.0);
+            s
+        })
+        .collect()
+}
+
+/// Mix `sounds` (whose inputs start at `first_input`) into `[aout]`, exactly
+/// `total_s` long. Every piece is put at its own time, so one that is silent,
+/// short or missing never moves the others.
+fn build_sound_filter(sounds: &[EditSound], first_input: usize, total_s: f64) -> String {
+    let mut chains = Vec::new();
+    let mut labels = String::new();
+    for (k, s) in sounds.iter().enumerate() {
+        let len = (s.out_s - s.in_s).max(0.0);
+        // 6 ms at each end: inaudible, and no click where a cut lands mid-wave.
+        let fade_in = s.fade_in_s.clamp(0.006, (len / 2.0).max(0.006));
+        let fade_out = s.fade_out_s.clamp(0.006, (len / 2.0).max(0.006));
+        chains.push(format!(
+            "[{}:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{len:.6},\
+             volume={:.4},afade=t=in:d={fade_in:.4},afade=t=out:st={:.6}:d={fade_out:.4},adelay={}S:all=1[s{k}]",
+            first_input + k,
+            s.volume.clamp(0.0, 2.0),
+            (len - fade_out).max(0.0),
+            (s.at_s.max(0.0) * 48000.0).round() as u64,
+        ));
+        labels.push_str(&format!("[s{k}]"));
+    }
+    let mix = if sounds.len() > 1 {
+        format!("amix=inputs={}:duration=longest:normalize=0,alimiter=level=disabled:limit=0.97:latency=1,", sounds.len())
+    } else {
+        String::new()
+    };
+    chains.push(format!("{labels}{mix}apad,atrim=0:{total_s:.6}[aout]"));
+    chains.join(";")
 }
 
 fn build_single_frame_filter(
@@ -5466,19 +5443,14 @@ fn export_reencoded(
     watch: Option<&ExportWatch>,
 ) -> Result<(), String> {
     let has_music = req.music_path.as_ref().is_some_and(|p| !p.trim().is_empty());
-    // Probe source dims + HDR + audio when they can affect the filtergraph:
-    // normalising, a crop that might upscale, any multi-clip composite (needs a
-    // shared canvas), or multi-clip source-audio preservation. One cheap `-i` per
-    // clip.
-    let need_probe = req.normalize
-        || (req.fit != "original" && req.output_w > 0)
-        || req.clips.len() > 1
-        || (req.preserve_source_audio && !has_music);
-    let probes: Vec<(u32, u32, bool, bool, Option<String>, bool)> = if need_probe {
-        req.clips.iter().map(|c| clip_probe(ffmpeg, Path::new(&c.path))).collect()
-    } else {
-        vec![(0, 0, false, false, None, false); req.clips.len()]
-    };
+    // Size, HDR and sound of every file in the film, each read once: a film cut
+    // from two clips can hold thirty pieces of them.
+    let mut seen: HashMap<String, (u32, u32, bool, bool, Option<String>, bool)> = HashMap::new();
+    let probes: Vec<(u32, u32, bool, bool, Option<String>, bool)> = req
+        .clips
+        .iter()
+        .map(|c| seen.entry(c.path.clone()).or_insert_with(|| clip_probe(ffmpeg, Path::new(&c.path))).clone())
+        .collect();
     // Tone-map HDR→SDR only when normalising, tone-mapping this attempt, and NOT
     // keeping HDR (passthrough). The caller retries with tonemap=false if the
     // tone-map filter is unavailable.
@@ -5492,7 +5464,10 @@ fn export_reencoded(
     // the crop path isn't already forcing everything to output_w×output_h. Size =
     // largest-area probed clip (even-rounded), fallback 1920×1080 if probes are 0.
     let crop_conforms = req.fit != "original" && req.output_w > 0 && req.output_h > 0;
-    let conform: Option<(u32, u32)> = if req.clips.len() > 1 && !crop_conforms {
+    let conform: Option<(u32, u32)> = if req.fit == "original" && req.output_w > 0 && req.output_h > 0 {
+        // Nothing cropped, but a size was chosen: fit everything into it.
+        Some((req.output_w & !1, req.output_h & !1))
+    } else if req.clips.len() > 1 && !crop_conforms {
         let (cw, ch) = src_dims
             .iter()
             .filter(|(w, h)| *w > 0 && *h > 0)
@@ -5503,13 +5478,21 @@ fn export_reencoded(
     } else {
         None
     };
-    // Preserve source audio across a multi-clip re-encode only when there's no
-    // music track, the user asked for it, and EVERY clip actually has audio (any
-    // silent clip → fall back to a safe silent export).
-    let multi_audio = !has_music
-        && req.preserve_source_audio
-        && req.clips.len() > 1
-        && probes.iter().all(|p| p.3);
+    // The sound: spelled out by the request, else each clip's own. Pieces cut
+    // from a file without a sound track (every drone clip) are left out here;
+    // they used to silence the whole film.
+    let sounds: Vec<EditSound> = match &req.sounds {
+        Some(s) => s.clone(),
+        None if req.preserve_source_audio && !has_music => own_sounds(&req.clips),
+        None => Vec::new(),
+    }
+    .into_iter()
+    .filter(|s| {
+        s.volume > 0.0005
+            && s.out_s - s.in_s > 0.01
+            && seen.entry(s.path.clone()).or_insert_with(|| clip_probe(ffmpeg, Path::new(&s.path))).3
+    })
+    .collect();
     let mut cmd = Command::new(ffmpeg);
     for clip in &req.clips {
         let dur = clip_duration(clip)?;
@@ -5527,24 +5510,52 @@ fn export_reencoded(
         }
         cmd.args(["-stream_loop", "-1", "-i"]).arg(music_path);
     }
-    let filter = build_video_filter(req, &hdr_flags, &src_dims, conform, multi_audio, passthrough)?;
-    cmd.args(["-filter_complex", &filter, "-map", "[vout]"]);
+    // Sound pieces are inputs of their own, with the picture switched off: read
+    // from the picture's inputs, the mixer would pull every clip at once and
+    // the frames waiting their turn would fill the memory.
+    if music.is_none() {
+        for s in &sounds {
+            cmd.arg("-vn")
+                .arg("-ss")
+                .arg(format!("{:.6}", s.in_s.max(0.0)))
+                .arg("-t")
+                .arg(format!("{:.6}", s.out_s - s.in_s))
+                .arg("-i")
+                .arg(&s.path);
+        }
+    }
+    let film_s: f64 = req.clips.iter().map(|c| (c.out_s - c.in_s).max(0.0)).sum();
+    let mut filter = build_video_filter(req, &hdr_flags, &src_dims, conform, passthrough)?;
+    if music.is_none() && !sounds.is_empty() {
+        filter.push(';');
+        filter.push_str(&build_sound_filter(&sounds, req.clips.len(), film_s));
+    }
+    // Windows allows 32,767 characters for a whole command, and forty cuts of
+    // filters pass that: a long list goes in a file (ffmpeg 7 and later).
+    let filter_file = (filter.len() > 6000).then(|| scratch_file("filter"));
+    match &filter_file {
+        Some(p) => {
+            std::fs::write(p, &filter).map_err(|e| e.to_string())?;
+            cmd.arg("-/filter_complex").arg(p);
+        }
+        None => {
+            cmd.args(["-filter_complex", &filter]);
+        }
+    }
+    cmd.args(["-map", "[vout]"]);
     if music.is_some() {
         let music_index = req.clips.len();
         cmd.arg("-map").arg(format!("{music_index}:a:0")).arg("-shortest");
         // A 20 ms fade in (no click on the first cut) and the requested fade
         // out, timed against the video's length.
-        let total: f64 = req.clips.iter().map(|c| (c.out_s - c.in_s).max(0.0)).sum();
-        let fade = req.music_fade_s.clamp(0.0, total / 2.0);
+        let fade = req.music_fade_s.clamp(0.0, film_s / 2.0);
         let mut af = String::from("afade=t=in:d=0.02");
         if fade > 0.0 {
-            af.push_str(&format!(",afade=t=out:st={:.3}:d={fade:.3}", (total - fade).max(0.0)));
+            af.push_str(&format!(",afade=t=out:st={:.3}:d={fade:.3}", (film_s - fade).max(0.0)));
         }
         cmd.args(["-af", &af]);
-    } else if multi_audio {
+    } else if !sounds.is_empty() {
         cmd.args(["-map", "[aout]"]);
-    } else if req.preserve_source_audio && req.clips.len() == 1 {
-        cmd.args(["-map", "0:a?"]);
     } else {
         cmd.arg("-an");
     }
@@ -5560,17 +5571,27 @@ fn export_reencoded(
         }
         // Instagram ingest caps at VBR 25 Mbps — belt-and-braces so a grain- or
         // confetti-heavy CRF encode can never spike past what Meta accepts.
-        if req.normalize {
+        if req.cap_bitrate.unwrap_or(req.normalize) {
             cmd.args(["-maxrate", "25M", "-bufsize", "50M"]);
         }
     }
-    if music.is_some() || multi_audio || (req.preserve_source_audio && req.clips.len() == 1) {
+    if music.is_some() || !sounds.is_empty() {
         cmd.args(["-c:a", "aac", "-b:a", "192k"]);
     }
     cmd.args(["-movflags", "+faststart"])
         .args(["-progress", "pipe:1", "-nostats", "-y"])
         .arg(dest);
-    run_ffmpeg_watched(cmd, watch, dest)
+    let done = run_ffmpeg_watched(cmd, watch, dest);
+    if let Some(p) = filter_file {
+        let _ = std::fs::remove_file(p);
+    }
+    done.map_err(|e| {
+        if e.contains("(os error 206)") {
+            format!("This edit has {} pieces, more than Windows allows in one export. Export it in two halves, then merge them.", req.clips.len())
+        } else {
+            e
+        }
+    })
 }
 
 /// Run a re-encode, honouring the encoder choice (auto = NVENC then x264 on
@@ -5632,6 +5653,25 @@ pub async fn edit_export(
             return Err("music track must be an audio file".into());
         }
         *path = p.to_string_lossy().to_string();
+    }
+    for s in req.sounds.iter_mut().flatten() {
+        // A song is any audio file the owner picked; a clip's sound comes from
+        // a video that passes the same check as the picture.
+        let song = canonical_file(Path::new(&s.path)).ok().filter(|p| is_audio_file(p));
+        let p = match song {
+            Some(p) => p,
+            None => validate_media_anywhere(&state, &s.path).map_err(|e| {
+                if !Path::new(&s.path).exists() {
+                    format!("{} isn't there any more. Remove it from the edit, or bring it back.", file_label(&s.path))
+                } else {
+                    format!("{}: {e}", file_label(&s.path))
+                }
+            })?,
+        };
+        if !s.in_s.is_finite() || !s.out_s.is_finite() || !s.at_s.is_finite() || !s.volume.is_finite() {
+            return Err(format!("the sound of {} has an invalid time", file_label(&s.path)));
+        }
+        s.path = p.to_string_lossy().to_string();
     }
     if let Some(dest) = &mut req.destination {
         let p = canonical_dir(Path::new(dest))?;
@@ -5879,6 +5919,8 @@ fn reel_edit_request(
         music_start_s: music_start_s.max(0.0),
         music_fade_s: 1.0,
         friendly_name: true,
+        sounds: None,
+        cap_bitrate: None,
     }
 }
 
@@ -5915,6 +5957,7 @@ pub async fn reel_export(app: AppHandle, state: State<'_, AppState>, req: ReelEx
             crop_x: 0.5,
             crop_y: 0.5,
             zoom: 1.0,
+            adjustments: None,
         });
     }
     let music = canonical_file(Path::new(&req.music_path)).map_err(|_| "The song isn't there any more. Choose it again.".to_string())?;

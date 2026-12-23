@@ -106,14 +106,9 @@
   });
 
   // ── don't fetch anything for a tile nobody can see ────────────────────────
-  // The library grid is virtualized (PhotoGrid/VirtualStrip), so only visible
-  // tiles are ever mounted and this observer costs nothing there. EditStudio's
-  // source pane is NOT virtualized — it renders one Thumb per file in a plain
-  // {#each} — so on the owner's 229-clip folder of 4K60 Osmo footage, opening
-  // Edit mounted 229 tiles at once, each firing an ffmpeg poster extraction and
-  // two IPC calls on mount, against files 2-15 minutes long. Gating on real
-  // visibility makes an unvirtualized list behave like a virtualized one for
-  // the expensive part, without touching either component's layout.
+  // The library only mounts tiles near the view, so this costs nothing there. A
+  // plain list of every clip in a folder would otherwise start an ffmpeg still
+  // for each of them at once.
   let onScreen = $state(false);
   $effect(() => {
     if (!deferUntilVisible) {

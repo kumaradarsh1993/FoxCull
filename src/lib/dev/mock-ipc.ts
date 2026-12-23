@@ -311,11 +311,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     camera: byPath.get(a.path)?.kind === "video" ? "DJI Mini 4 Pro" : "NIKON D5200",
     captured: byPath.get(a.path)?.mtime ?? null,
     hdr: false,
+    audio: (byPath.get(a.path)?.seed ?? 0) % 4 !== 1, // a drone records none
   }),
-  list_edit_sources: (a) =>
-    folderItems(a.dir)
-      .filter((i) => i.kind === "video")
-      .map((i) => ({ name: i.name, path: i.path, kind: "video", ext: i.ext, mtime: i.mtime, size: i.size })),
   video_durations: (a) =>
     (a.paths as string[])
       .filter((p) => byPath.get(p)?.kind === "video")

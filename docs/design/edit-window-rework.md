@@ -1,7 +1,8 @@
 # Edit rework: separate windows, library-driven timeline
 
-**Status:** owner spec, 2026-10-04. Not started. Planned as the nightly AFTER
-the fixes batch (`v1.5.2-nightly.3`), which deliberately ships fixes only.
+**Status:** owner spec, 2026-10-04, built that month. The timeline, preview and
+export were rebuilt on 2026-12-24: see `edit-from-the-ground-up.md`. What stands
+from here is how clips arrive from the library.
 
 This records what the owner asked for, close to their words, so the build can
 be checked against it. Design decisions taken while building go in a section at

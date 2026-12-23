@@ -1,5 +1,25 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 (night) — Edit, from the ground up (nightly.21)
+
+Ledger: `docs/changes/2026-12-24-edit-from-the-ground-up.md`. Design:
+`docs/design/edit-from-the-ground-up.md`, which replaces everything older in this
+file about EditStudio, V1/V2/V3 and the timeline.
+
+- **Every change to an edit is a function in `lib/edit/model.ts`** and goes through
+  `change()` in `EditStudio.svelte`. Drags call `preview()` and then `commit()`.
+  After touching the model run `node scripts/check-edit-model.mjs` (CI does too).
+- **The window and the export read the same two lists,** `pictures(edit)` and
+  `sounds(edit)`. Anything new in the film goes into those, never into one side.
+- `looks.ts` and `eq_folded` / `warmth_filter` / `splittone_filter` in `commands.rs`
+  are one thing in two languages. Change both, then compare window and file.
+- `EditExportRequest.sounds: None` means "each clip's own sound", which is what lets
+  an untouched film be copied without re-encoding. Merge and Reel rely on it.
+- **Test windows go behind the owner's** (`HWND_BOTTOM`, no focus). A full-screen
+  test window on the screen they were using caught their mouse and looked like a bug.
+- Next: a menu clean-up, then the ffmpeg pin.
+- Not checked: Osmo Pocket 3 files (photos drive not connected), macOS.
+
 ## 2026-12-24 (later) — the photo grid and every scheme (nightly.20)
 
 Ledger: `docs/changes/2026-12-24-photo-grid-and-themes.md`. There is no

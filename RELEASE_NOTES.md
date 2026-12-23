@@ -1,28 +1,28 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## A new photo grid
+## Edit, rebuilt
 
-- **Photos keep their own shape** and fill each line from edge to edge, so there is less empty
-  space and more picture. If you prefer the old look, choose Settings → Appearance → Photos in
-  the grid → Squares.
-- **Dates read like headings:** a large month with what's in it, and each day under it. Days with
-  only a few photos sit side by side.
-- **Point at a heading and press its tick** to select everything under it.
-- **A timeline on the right edge** appears in long folders grouped by date. Drag it to jump to a
-  month or a year.
-- **Home** and **End** go to the first and last photo.
+What you see in the Edit window is now the film itself: the right shape, your framing, the look
+and all the sound, playing straight through every cut.
 
-## Every colour scheme, checked with real photos
+- **Undo everything** with Ctrl+Z, and redo with Ctrl+Y.
+- **No more holes.** Trim, remove or insert a clip and the rest closes up or makes room.
+- **Trim by eye.** Pull either end of a clip and its exact frame shows while you do.
+- **Covers.** Drag a clip up, and it shows over the film while the film's sound goes on.
+- **Songs you can hear while editing.** Put one anywhere, start it from any second, let it fade
+  out, and mix it with the clips' own sound. Edges you drag catch on its strong beats.
+- **Reframe by dragging the picture.** Ctrl + scroll zooms in.
+- **One look for the whole film, or a different one per clip.**
+- **A clearer Export.** What you filmed stands next to what you'll get, with why it needs
+  re-encoding (or that it's an exact copy) and how long it takes on your computer.
 
-- Stars, ticks and labels on a photo are now easy to see in Daylight and Paper too.
-- Setting "Behind the pictures" to black, grey or light no longer leaves text you can't read.
-- Tiles carry fewer labels. An open RAW+JPEG pair says RAW on one and JPG on the other.
+An edit you had open in an earlier version opens here too.
 
 ## Fixed
 
-- "Newest first" now puts the newest day at the top, not only the newest photo within each day.
-- Grouping by type no longer shows the same heading twice.
-- Some thumbnails stayed blank until you scrolled away and back.
-- Large thumbnails are sharper on a 4K screen.
-- Closing FoxCull while it makes a playable copy of a video asks first, then stops cleanly.
+- Mixing drone clips, which have no sound, with phone clips made the whole export silent.
+- Upright phone clips were treated as sideways ones next to other clips.
+- Some looks, Vivid and De-Log Boost most of all, were more colourful in the window than in the
+  exported file. Now they look the same in both.
+- Exports with many cuts could fail, or drift out of step with their sound.

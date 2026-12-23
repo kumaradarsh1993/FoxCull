@@ -166,7 +166,6 @@ pub fn run() {
             commands::folder_counts,
             commands::clear_folder_counts,
             commands::list_folder_media,
-            commands::list_edit_sources,
             commands::probe_media_info,
             commands::thumbnail,
             commands::warm_thumbnails,

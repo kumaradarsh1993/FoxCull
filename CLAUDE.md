@@ -99,6 +99,7 @@ codesign --verify --deep --strict --verbose=2 /Applications/FoxCull.app
 | `docs/changes/` | **Per-push change ledger (L2).** One file per push — see "Per-push change ledger" below. |
 | `docs/DECISIONS.md` | ADR-lite log of standing technical decisions + reasoning. Read before re-litigating one. |
 | `docs/design/video-player-migration.md` | **Self-contained brief on replacing the video player.** DECIDED 2026-07-21: Architecture C — a WebCodecs scrub engine inside the webview (§10), probe-proven on real hardware (§11). Also the full record of the two libmpv architectures tried (one worked with costs, one is OS-level impossible — branches `archive/libmpv-A/B`). Read this before touching video playback. |
+| `docs/design/edit-from-the-ground-up.md` | **How Edit works:** the film as data, the player, the export, and the decisions behind them. Read before touching Edit. |
 | `docs/design/precache-policy.md` | **Authoritative cache/pre-cache policy** — every derived artifact, its key, what triggers its build, the concurrency doctrine, known gaps. Human + machine readable; update it in the SAME commit as any caching change. |
 | `docs/EVENTS-MOVES-AND-RELINK.md` | **How metadata survives the real world.** Events, in-app moves, and the missing-file/relink pass: happy paths, adversarial cases and the places they genuinely fail. Also the refresh inventory, the proposed external-agent CLI adapter, and the proposed Trash rework. Read before changing any of them. |
 
@@ -193,12 +194,13 @@ defaults are someone else's:
   sidebar of sections, row registry `ROWS` (also drives search); Excluded
   folders and Controller are pages inside it.
 - `lib/components/EditStudio.svelte` — the Edit window's studio (its own OS
-  window since 2026-10-04, hosted by `EditWindow.svelte`; clips come from the
-  library): Look presets (CSS/SVG filter preview ↔ ffmpeg filter export,
-  algebraically matched), timeline (program engine: V1 wins overlaps; an
-  `ended` video ends its segment), export dialog with CRF-labeled quality +
-  time-cost bar. Redesigned 2026-10-04 on one stylesheet (Look/Clip tabs,
-  clip thumbnails from Focus filmstrips, pinned track names). `MergeWindow.svelte` + `MergeDialog.svelte` (+ `SegPlayer`)
+  window, hosted by `EditWindow.svelte`; clips come from the library). Rebuilt
+  2026-12-24, read `docs/design/edit-from-the-ground-up.md` first. The film is
+  data in `lib/edit/model.ts` (every change `Edit -> Edit`, undo, checked by
+  `scripts/check-edit-model.mjs`), played by `lib/edit/player.ts`, planned for
+  export by `lib/edit/export.ts`; the parts on screen are in `components/edit/`.
+  Looks (`lib/edit/looks.ts`) mirror the ffmpeg filters in `commands.rs`.
+  `MergeWindow.svelte` + `MergeDialog.svelte` (+ `SegPlayer`)
   are the Merge window; `ReelWindow.svelte` + `ReelBoard.svelte` the Reel
   window (rules in `lib/reel.ts`, beats from `beats.rs`). In/out segment rules
   live in `lib/segments.ts`. `+layout.svelte` picks the view by window label.

@@ -39,6 +39,8 @@ jobs:
         run: npm run check
       - name: Photo grid layout rules
         run: node scripts/check-grid-layout.mjs
+      - name: Edit rules (3,000 random editing sessions)
+        run: node scripts/check-edit-model.mjs
       - name: Frontend build
         run: npm run build
       # tauri-build's resource check requires the ffmpeg sidecar path to exist;
