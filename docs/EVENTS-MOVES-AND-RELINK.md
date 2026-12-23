@@ -163,7 +163,7 @@ the other agent.
 - **On launch**, after your folder is on screen. `Settings ▸ Check catalog on
   launch`, default on.
 - **On demand**: `Settings ▸ Catalog ▸ Check now`, or right-click any folder →
-  *Check catalog for moved files*.
+  *Look for moved files*.
 - It is **not** a filesystem watcher. Moves made while FoxCull is open are not
   noticed until the next check.
 

@@ -1,5 +1,17 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 (night, later) — menus (nightly.22)
+
+Ledger: `docs/changes/2026-12-24-menus.md`.
+
+- **`ContextMenu.svelte` takes `sub`, `keys`, `header`, `stars` and `colour` rows.**
+  A single-letter `keys` works while the menu is open. Give every icon a drawing in
+  `icons.ts`; an unknown glyph shows as text.
+- A menu is about the thing clicked. A setting for the whole app doesn't belong in it.
+- Rows that depend on something still loading go last, so nothing moves under the
+  pointer (`missingHere` in `folderMenuEntries`).
+- Next: the ffmpeg pin.
+
 ## 2026-12-24 (night) — Edit, from the ground up (nightly.21)
 
 Ledger: `docs/changes/2026-12-24-edit-from-the-ground-up.md`. Design:
@@ -17,7 +29,6 @@ file about EditStudio, V1/V2/V3 and the timeline.
   an untouched film be copied without re-encoding. Merge and Reel rely on it.
 - **Test windows go behind the owner's** (`HWND_BOTTOM`, no focus). A full-screen
   test window on the screen they were using caught their mouse and looked like a bug.
-- Next: a menu clean-up, then the ffmpeg pin.
 - Not checked: Osmo Pocket 3 files (photos drive not connected), macOS.
 
 ## 2026-12-24 (later) — the photo grid and every scheme (nightly.20)

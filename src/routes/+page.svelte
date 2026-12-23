@@ -32,6 +32,7 @@
   import Welcome from "$lib/components/Welcome.svelte";
   import { updates, primeUpdateCheck } from "$lib/updates.svelte";
   import { glyphSvg } from "$lib/icons";
+  import { isMac, MOD, REVEAL } from "$lib/platform";
   const MOUSE_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="6.5" y="3.5" width="11" height="17" rx="5.5"/><path d="M12 7v3"/></svg>`;
   import { display, thumbTier, BIG_CSS_WIDTH, LOUPE_4K, LOUPE_HD } from "$lib/display.svelte";
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
@@ -107,7 +108,7 @@
     const out: { key: string; label: string; clear: () => void }[] = [];
     const tf = settings.s.typeFilter;
     if (tf !== "all") out.push({ key: "type", label: tf === "image" ? "Photos" : tf === "video" ? "Videos" : "RAW", clear: () => void settings.set({ typeFilter: "all" }) });
-    if (flagFilter !== "all") out.push({ key: "flag", label: flagFilter === "pick" ? "Picks" : flagFilter === "reject" ? "Rejected" : "Not decided", clear: () => (flagFilter = "all") });
+    if (flagFilter !== "all") out.push({ key: "flag", label: flagFilter === "pick" ? "Picks" : flagFilter === "reject" ? "Rejected" : "Undecided", clear: () => (flagFilter = "all") });
     if (minRating > 0) out.push({ key: "rating", label: `★ ${ratingOp === ">=" ? "≥" : ratingOp === "<=" ? "≤" : "="} ${minRating}`, clear: () => { minRating = 0; ratingOp = ">="; } });
     if (labelFilterActive) {
       const names = [...labelFilters].map((k) => LABELS.find((l) => l.key === k)?.name ?? k);
@@ -2541,6 +2542,8 @@
       ts[0].rating = ts[0].rating === r ? 0 : r;
       api.setRating(ts[0].path, ts[0].rating).catch(() => {});
     } else {
+      // As for one: the rating they all have already comes off again.
+      if (r && ts.every((i) => i.rating === r)) r = 0;
       for (const it of ts) it.rating = r;
       api.setRatingMany(ts.map((i) => i.path), r).catch(() => {});
     }
@@ -2554,8 +2557,9 @@
       ts[0].label = ts[0].label === key ? null : key;
       api.setLabel(ts[0].path, ts[0].label).catch(() => {});
     } else {
-      for (const it of ts) it.label = key;
-      api.setLabelMany(ts.map((i) => i.path), key).catch(() => {});
+      const next = ts.every((i) => i.label === key) ? null : key;
+      for (const it of ts) it.label = next;
+      api.setLabelMany(ts.map((i) => i.path), next).catch(() => {});
     }
     commitUndo(`Label ${key}`, before);
   }
@@ -3087,9 +3091,6 @@
   }
 
   // ── right-click context menu (replaces the webview's native menu) ─────────
-  const isMac =
-    typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
-  const revealLabel = isMac ? "Reveal in Finder" : "Show in Explorer";
   let menu = $state<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
 
   async function copyPath(p: string) {
@@ -3101,29 +3102,9 @@
   }
 
   function mediaMenuEntries(ctx: MediaItem, ts: MediaItem[]): MenuEntry[] {
-    const sfx = ts.length > 1 ? ` (${ts.length})` : "";
     const allPick = ts.length > 0 && ts.every((i) => i.flag === "pick");
     const allReject = ts.length > 0 && ts.every((i) => i.flag === "reject");
     const rel = relatedFor(ctx);
-    const relEntries: MenuEntry[] = rel
-      ? [
-          {
-            label: relatedCollapsed(rel) ? `Expand related group (${rel.count})` : "Collapse related group",
-            icon: relatedCollapsed(rel) ? "⊞" : "⊟",
-            action: () =>
-              relatedCollapsed(rel)
-                ? expandRelatedGroup(rel.group, ctx.path)
-                : collapseRelatedGroup(rel.group, ctx.path),
-          },
-          {
-            label: settings.s.relatedMode === "collapsed" ? "Show all related groups expanded" : "Show related groups collapsed",
-            icon: "▦",
-            action: () => setRelatedMode(settings.s.relatedMode === "collapsed" ? "expanded" : "collapsed"),
-          },
-          { separator: true },
-        ]
-      : [];
-
     // A "?" entry has no file behind it, so the menu becomes a relink menu:
     // everything that would touch the disk is replaced by the three ways out —
     // point at the file, point at the folder it moved to, or forget it.
@@ -3190,138 +3171,115 @@
       const n = rows.length > 1 ? ` ${rows.length} files` : "";
       const originAbs = one && libInfo ? `${libInfo.root.replace(/[\\/]+$/, "")}/${originFolder(one.orig) === driveLabelOf(libInfo.root) ? "" : originFolder(one.orig)}` : null;
       return [
-        { label: `Restore${n}`, icon: "↩", disabled: !rows.length, action: () => restoreSelected(rows) },
-        { label: `Delete permanently${n}…`, icon: "⌫", danger: true, disabled: !rows.length, action: () => purgeSelected(rows) },
+        { label: `Restore${n}`, icon: "↩", keys: "R", disabled: !rows.length, action: () => restoreSelected(rows) },
+        { label: `Delete permanently${n}…`, icon: "⌫", keys: "Del", danger: true, disabled: !rows.length, action: () => purgeSelected(rows) },
         { separator: true },
         ...(viewerOn
           ? []
           : [
               {
-                label: viewMode === "loupe" ? "Back to grid" : "Preview in Focus",
-                icon: "▣",
+                label: viewMode === "loupe" ? "Back to the grid" : "Preview in Focus",
+                icon: viewMode === "loupe" ? "▦" : "⛶",
+                keys: "Enter",
                 action: () => setView(viewMode === "loupe" ? "grid" : "loupe"),
               } as MenuEntry,
             ]),
-        { label: ctx.kind === "video" ? "Open in system player" : "Open in default app", icon: "▶", action: () => api.openExternal(ctx.path) },
+        { label: ctx.kind === "video" ? "Open in the default player" : "Open in the default app", icon: "▶", action: () => api.openExternal(ctx.path) },
         { separator: true },
         ...(originAbs ? [{ label: `Show original folder (${originFolder(one!.orig)})`, icon: "⤴", action: () => api.reveal(originAbs) } as MenuEntry] : []),
-        { label: revealLabel, icon: "⤴", action: () => api.reveal(ctx.path) },
+        { label: REVEAL, icon: "⤴", action: () => api.reveal(ctx.path) },
       ];
     }
 
-    // Events. Membership is a per-selection question: an event the whole
-    // selection is already in offers removal, anything else offers adding.
-    const evEntries: MenuEntry[] = [];
-    const inAll = (name: string) => ts.length > 0 && ts.every((i) => i.events.includes(name));
-    for (const ev of allEvents.slice(0, 8)) {
-      evEntries.push(
-        inAll(ev.name)
-          ? {
-              label: `Remove from “${ev.name}”${sfx}`,
-              icon: "−",
-              on: true,
-              action: () => removeTargetsFromEvent(ev.id, ev.name),
-            }
-          : { label: `Add to “${ev.name}”${sfx}`, icon: "＋", action: () => addTargetsToEvent(ev.id, ev.name) },
-      );
-    }
-    evEntries.push({ label: "New event…" + sfx, icon: "✦", action: newEventForTargets });
-    for (const name of ctx.events) {
-      const ev = eventByName.get(name);
-      if (ev && ev.cover_rel !== ctx.rel) {
-        evEntries.push({
-          label: `Use as cover of “${name}”`,
-          icon: "★",
-          action: () => setEventCoverFromActive(ev),
-        });
-      }
-    }
-    evEntries.push({ separator: true });
+    const videos = ts.filter((i) => i.kind === "video").length;
+    const stills = ts.length - videos;
+    const raws = ts.filter((i) => i.kind === "raw").length;
+    const same = <T,>(f: (i: MediaItem) => T): T | null => (ts.every((i) => f(i) === f(ts[0])) ? f(ts[0]) : null);
 
-    // Most-used first (audit L12): look, decide, send to a tool, then the
-    // stack and events, exports, file actions; Previous / Next last.
+    // Events: a tick means the whole selection is in it, and choosing it again
+    // takes it out.
+    const inAll = (name: string) => ts.length > 0 && ts.every((i) => i.events.includes(name));
+    const newEvent: MenuEntry = { label: "New event…", icon: "＋", action: newEventForTargets };
+    const covers = ctx.events.map((name) => eventByName.get(name)).filter((ev): ev is EventInfo => !!ev && ev.cover_rel !== ctx.rel);
+    const events: MenuEntry = allEvents.length
+      ? {
+          label: "Events",
+          icon: "✦",
+          sub: [
+            ...allEvents.map((ev): MenuEntry => {
+              const on = inAll(ev.name);
+              return { label: ev.name, on, action: () => (on ? removeTargetsFromEvent(ev.id, ev.name) : addTargetsToEvent(ev.id, ev.name)) };
+            }),
+            { separator: true },
+            newEvent,
+            ...covers.map((ev): MenuEntry => ({ label: `Use as the cover of “${ev.name}”`, icon: "★", action: () => setEventCoverFromActive(ev) })),
+          ],
+        }
+      : { ...newEvent, icon: "✦" };
+
+    // Most used first: look, decide, send somewhere, organise, the file itself.
     return [
+      ...(ts.length > 1 ? [{ header: kindsOf(ts) } as MenuEntry] : []),
       ...(viewerOn
         ? []
-        : [
-            {
-              label: viewMode === "loupe" ? "Back to grid" : "Open in Focus",
-              icon: "▣",
-              action: () => setView(viewMode === "loupe" ? "grid" : "loupe"),
-            } as MenuEntry,
-          ]),
-      ...(ts.length >= 2 && ts.length <= 4 ? [{ label: `Compare ${ts.length} side by side (C)`, icon: "▦", action: toggleCompare } as MenuEntry] : []),
-      { label: (allPick ? "Clear pick" : "Pick") + sfx, icon: "✓", on: allPick, action: () => flag("pick") },
-      {
-        label: (allReject ? "Clear reject" : "Reject") + sfx,
-        icon: "✕",
-        danger: !allReject,
-        on: allReject,
-        action: () => flag("reject"),
-      },
-      { label: "Clear metadata…" + sfx, icon: "⟲", action: openClearDialog },
+        : [{ label: viewMode === "loupe" ? "Back to the grid" : "Open in Focus", icon: viewMode === "loupe" ? "▦" : "⛶", keys: "Enter", action: () => setView(viewMode === "loupe" ? "grid" : "loupe") } as MenuEntry]),
+      ...(ts.length >= 2 && ts.length <= 4 ? [{ label: "Compare side by side", icon: "◫", keys: "C", action: toggleCompare } as MenuEntry] : []),
       { separator: true },
-      ...(ctx.kind === "video"
-        ? [
-            {
-              label: ts.length > 1 ? `Add ${ts.filter((i) => i.kind === "video" && !i.missing).length} to the Edit timeline` : "Add to the Edit timeline",
-              icon: "✎",
-              action: () => void openEditWindow("append"),
-            },
-          ]
+      { stars: same((i) => i.rating), set: rate },
+      { colour: same((i) => i.label), set: label },
+      { label: "Pick", icon: "✓", keys: "P", on: allPick, action: () => flag("pick") },
+      { label: "Reject", icon: "✕", keys: "X", on: allReject, action: () => flag("reject") },
+      { separator: true },
+      ...(videos
+        ? [{ label: stills ? `Add the ${videos === 1 ? "video" : `${videos} videos`} to Edit` : "Add to Edit", icon: "✎", keys: "E", action: () => void openEditWindow("append") } as MenuEntry]
         : []),
-      ...(ts.filter((i) => i.kind === "video" && !i.missing).length >= 2
+      ...(videos >= 2 ? [{ label: "Merge into one video…", icon: "⧉", action: openMerge } as MenuEntry] : []),
+      ...(videos ? [{ label: "Make a reel to music…", icon: "♫", action: () => void openReel() } as MenuEntry] : []),
+      ...(stills ? [{ label: "Export to a folder…", icon: "⇩", action: () => exportTargets() } as MenuEntry] : []),
+      ...(raws ? [{ label: raws > 1 ? "Make JPEGs beside the RAWs" : "Make a JPEG beside the RAW", icon: "⤓", action: () => exportRawToJpeg(ctx) } as MenuEntry] : []),
+      { separator: true },
+      events,
+      ...(rel
         ? [
-            {
-              label: `Merge ${ts.filter((i) => i.kind === "video" && !i.missing).length} videos into one…`,
-              icon: "⧉",
-              action: openMerge,
-            } as MenuEntry,
-          ]
-        : []),
-      ...(ctx.kind === "video"
-        ? [
-            {
-              label: "Create a reel synced to music…",
-              icon: "♫",
-              action: () => void openReel(),
-            } as MenuEntry,
+            relatedCollapsed(rel)
+              ? ({ label: `Open this stack of ${rel.count}`, icon: "⊞", action: () => expandRelatedGroup(rel.group, ctx.path) } as MenuEntry)
+              : ({ label: "Fold this stack", icon: "⊟", action: () => collapseRelatedGroup(rel.group, ctx.path) } as MenuEntry),
           ]
         : []),
       { separator: true },
-      ...relEntries,
-      ...evEntries,
-      {
-        label: "Export as JPEG…" + sfx,
-        icon: "⇩",
-        disabled: !ts.some((i) => i.kind === "image" || i.kind === "raw"),
-        action: () => exportTargets(),
-      },
-      ...(ts.some((i) => i.kind === "raw") || ctx.kind === "raw"
-        ? [
-            {
-              label:
-                "Export JPEG from RAW" +
-                (ts.filter((i) => i.kind === "raw").length > 1
-                  ? ` (${ts.filter((i) => i.kind === "raw").length})`
-                  : ""),
-              icon: "⤓",
-              action: () => exportRawToJpeg(ctx),
-            } as MenuEntry,
-          ]
-        : []),
-      { separator: true },
-      {
-        label: ctx.kind === "video" ? "Open in system player" : "Open in default app",
-        icon: "▶",
-        action: () => api.openExternal(ctx.path),
-      },
-      { label: revealLabel, icon: "⤴", action: () => api.reveal(ctx.path) },
+      { label: "Cut, to move to another folder", icon: "✂", keys: `${MOD}X`, action: cutSelection },
+      { label: ctx.kind === "video" ? "Open in the default player" : "Open in the default app", icon: "▶", action: () => api.openExternal(ctx.path) },
+      { label: REVEAL, icon: "⤴", action: () => api.reveal(ctx.path) },
       { label: "Copy file path", icon: "⧉", action: () => copyPath(ctx.path) },
       { separator: true },
-      { label: "Previous", icon: "←", disabled: activeIndex <= 0, action: () => move(-1) },
-      { label: "Next", icon: "→", disabled: activeIndex >= view.length - 1, action: () => move(1) },
+      { label: "Clear metadata…", icon: "⟲", action: openClearDialog },
     ];
+  }
+
+  /** "3 videos, 1 photo", for a menu about several things. */
+  function kindsOf(ts: MediaItem[]): string {
+    const n = (k: string, one: string, many: string) => {
+      const c = ts.filter((i) => i.kind === k).length;
+      return c ? `${c} ${c === 1 ? one : many}` : "";
+    };
+    return [n("image", "photo", "photos"), n("raw", "RAW", "RAWs"), n("video", "video", "videos")].filter(Boolean).join(", ") || `${ts.length} items`;
+  }
+
+  /** An event in the sidebar: what the list in Arrange used to do. */
+  function openEventMenu(e: MouseEvent, ev: EventInfo) {
+    e.preventDefault();
+    e.stopPropagation();
+    const on = eventFilter === ev.name;
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      entries: [
+        { label: on ? "Show everything again" : "Show only this event", icon: "✦", action: () => (eventFilter = on ? null : ev.name) },
+        { separator: true },
+        { label: "Rename…", icon: "✎", action: () => renameEventPrompt(ev) },
+        { label: "Delete the event…", icon: "⌫", danger: true, action: () => deleteEventPrompt(ev) },
+      ],
+    };
   }
 
   function openContextMenu(e: MouseEvent, ctx: MediaItem, i: number) {
@@ -3398,66 +3356,40 @@
 
   function folderMenuEntries(path: string, missingHere: string[] | null): MenuEntry[] {
     const isOpen = currentDir ? samePath(path, currentDir) : false;
+    const pinned = !!settings.s.pinned?.some((p) => samePath(p, path));
+    const cut = cutPaths.length;
     return [
-        { label: "Open folder", icon: "▣", on: isOpen, action: () => openFolder(path) },
-        { label: "Refresh folder", icon: "↻", action: () => refreshFolderPath(path) },
-        { separator: true },
-        {
-          label: cutPaths.length ? `New subfolder… (and move ${cutPaths.length} here)` : "New subfolder…",
-          icon: "＋",
-          action: () => newSubfolderPrompt(path),
+      ...(isOpen ? [] : [{ label: "Open", icon: "📁", action: () => openFolder(path) } as MenuEntry]),
+      { label: "Refresh", icon: "↻", action: () => refreshFolderPath(path) },
+      { separator: true },
+      ...(cut ? [{ label: `Move ${cut} file${cut === 1 ? "" : "s"} here`, icon: "⇥", keys: isOpen ? `${MOD}V` : undefined, action: () => movePathsTo(cutPaths, path) } as MenuEntry] : []),
+      { label: cut ? `New subfolder for ${cut === 1 ? "it" : "them"}…` : "New subfolder…", icon: "＋", action: () => newSubfolderPrompt(path) },
+      { separator: true },
+      pinned
+        ? { label: "Unpin from the sidebar", icon: "−", action: () => void settings.set({ pinned: settings.s.pinned.filter((p) => !samePath(p, path)) }) }
+        : { label: "Pin to the sidebar", icon: "📌", action: () => void settings.set({ pinned: [...(settings.s.pinned ?? []), path] }) },
+      {
+        // The old toolbar "Prepare" (also in Settings → Speed & storage):
+        // worth it on slow cards and disks only.
+        label: preparing ? "Preparing previews…" : "Prepare its previews now",
+        icon: "⚡",
+        disabled: preparing,
+        action: async () => {
+          if (!isOpen) await openFolder(path);
+          void prepareFolder();
         },
-        {
-          label: `Move ${cutPaths.length || ""} file${cutPaths.length === 1 ? "" : "s"} here`.replace("  ", " "),
-          icon: "⇥",
-          disabled: cutPaths.length === 0,
-          action: () => movePathsTo(cutPaths, path),
-        },
-        {
-          label: "Check catalog for moved files",
-          icon: "🔎",
-          disabled: scanning,
-          action: () => runCatalogScan({ announce: true }),
-        },
-        ...(missingHere === null
-          ? []
-          : [{
-              label: missingHere.length ? `Remove ${missingHere.length} missing item${missingHere.length === 1 ? "" : "s"}…` : "Remove missing items…",
-              icon: "⌫",
-              danger: missingHere.length > 0,
-              action: () => removeMissingUnder(path),
-            }]),
-        {
-          // The old toolbar "Prepare" (also in Settings → Speed & storage):
-          // worth it on slow cards and disks only.
-          label: preparing ? "Preparing previews…" : "Prepare this folder (build previews)",
-          icon: "⚡",
-          disabled: preparing,
-          action: async () => {
-            if (!isOpen) await openFolder(path);
-            void prepareFolder();
-          },
-        },
-        { separator: true },
-        { label: revealLabel, icon: "↗", action: () => api.reveal(path) },
-        { label: "Copy folder path", icon: "⧉", action: () => copyPath(path) },
-        { separator: true },
-        settings.s.pinned?.some((p) => samePath(p, path))
-          ? { label: "Unpin from the sidebar", icon: "−", action: () => void settings.set({ pinned: settings.s.pinned.filter((p) => !samePath(p, path)) }) }
-          : { label: "Pin to the sidebar", icon: "＋", action: () => void settings.set({ pinned: [...(settings.s.pinned ?? []), path] }) },
-        {
-          label: "Exclude from scans",
-          icon: "⊘",
-          // A whole drive can't be excluded from itself; untick groups instead.
-          disabled: drives.some((d) => samePath(d.path, path)),
-          action: () => excludeFolder(path),
-        },
-        {
-          label: settings.s.includeSub ? "Stop including subfolders" : "Include subfolders",
-          icon: "⊞",
-          action: () => toggleSub(),
-        },
-      ];
+      },
+      // A whole drive can't be excluded from itself; untick groups instead.
+      ...(drives.some((d) => samePath(d.path, path)) ? [] : [{ label: "Exclude from scans", icon: "⊘", action: () => excludeFolder(path) } as MenuEntry]),
+      { separator: true },
+      { label: REVEAL, icon: "⤴", action: () => api.reveal(path) },
+      { label: "Copy folder path", icon: "⧉", action: () => copyPath(path) },
+      { separator: true },
+      // Reconnects marks to files moved outside FoxCull while it was open.
+      { label: "Look for moved files", icon: "🔎", disabled: scanning, action: () => runCatalogScan({ announce: true }) },
+      // Last, because the count can arrive while the menu is already open.
+      ...(missingHere?.length ? [{ label: `Remove ${missingHere.length} missing file${missingHere.length === 1 ? "" : "s"} from the catalog…`, icon: "⌫", danger: true, action: () => removeMissingUnder(path) } as MenuEntry] : []),
+    ];
   }
 
   /** Suppress the webview's native menu everywhere except real text inputs. */
@@ -4439,7 +4371,7 @@
             <i class="sbDot" style="background:var(--reject)"></i><span class="sbName">Rejected</span><em>{rejectedCount}</em>
           </button>
           <button class="sbItem" class:on={flagFilter === "unflagged"} onclick={() => (flagFilter = flagFilter === "unflagged" ? "all" : "unflagged")} title="Show only what you haven't picked or rejected yet">
-            <i class="sbDot ring"></i><span class="sbName">Not decided</span><em>{undecidedCount}</em>
+            <i class="sbDot ring"></i><span class="sbName">Undecided</span><em>{undecidedCount}</em>
           </button>
           {#if missingRels.length}
             <button class="sbItem" onclick={() => (missingOpen = true)} title="Catalog entries on this drive whose files are gone">
@@ -4450,7 +4382,7 @@
         {#if allEvents.length}
           <div class="sbHead">Events</div>
           {#each allEvents as ev (ev.id)}
-            <button class="sbItem" class:on={eventFilter === ev.name} onclick={() => (eventFilter = eventFilter === ev.name ? null : ev.name)} title={`Show only ${ev.name}`}>
+            <button class="sbItem" class:on={eventFilter === ev.name} onclick={() => (eventFilter = eventFilter === ev.name ? null : ev.name)} oncontextmenu={(e) => openEventMenu(e, ev)} title={`Show only ${ev.name}. Right-click to rename or delete it.`}>
               <svg class="sbIco" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 13.8 10.2 20.5 12l-6.7 1.8L12 20.5l-1.8-6.7L3.5 12l6.7-1.8z"/></svg>
               <span class="sbName">{ev.name}</span><em>{ev.count}</em>
             </button>
@@ -4539,7 +4471,7 @@
         {#if arrangeOpen}
           <div class="arrangeMenu" use:keepInView>
             <div class="fm-row">
-              <span class="fm-lbl"><span class="fm-ico">⇅</span>Sort</span>
+              <span class="fm-lbl">Sort</span>
               <select class="sel wide" title="Sort order" bind:value={settings.s.sortBy} onchange={() => { settings.set({ sortBy: settings.s.sortBy }); maybeFetchCaptures(); }}>
                 <option value="name">Name</option>
                 <option value="date">Modified</option>
@@ -4556,7 +4488,7 @@
               </button>
             </div>
             <div class="fm-row">
-              <span class="fm-lbl"><span class="fm-ico">▦</span>Group</span>
+              <span class="fm-lbl">Group</span>
               <select class="sel wide" title="Primary grouped section" bind:value={settings.s.groupBy} onchange={() => { settings.set({ groupBy: settings.s.groupBy }); maybeFetchCaptures(); }}>
                 <option value="none">No groups</option>
                 <option value="folder">Folder</option>
@@ -4568,7 +4500,7 @@
               </select>
             </div>
             <div class="fm-row">
-              <span class="fm-lbl"><span class="fm-ico sub">▤</span>Subgroup</span>
+              <span class="fm-lbl">Subgroup</span>
               <select class="sel wide" title="Nested second grouping level" bind:value={settings.s.subgroupBy} onchange={() => { settings.set({ subgroupBy: settings.s.subgroupBy }); maybeFetchCaptures(); }}>
                 <option value="none">None</option>
                 <option value="folder">Folder</option>
@@ -4584,7 +4516,7 @@
                  ordering, where one trip's photos are scattered and a
                  "continuous" band would be a lie. -->
             <div class="fm-row evtRow" class:off={!eventRailPossible}>
-              <span class="fm-lbl"><span class="fm-ico">✦</span>Events</span>
+              <span class="fm-lbl">Events</span>
               <label
                 class="chk"
                 title={eventRailPossible
@@ -4607,19 +4539,6 @@
                 </button>
               {/if}
             </div>
-            {#if allEvents.length}
-              <div class="evtList">
-                {#each allEvents as ev (ev.id)}
-                  <div class="evtManageRow">
-                    <button class="evtName" class:on={eventFilter === ev.name} title="Show only this event" onclick={() => (eventFilter = eventFilter === ev.name ? null : ev.name)}>
-                      <span>{ev.name}</span><span class="cnt">{ev.count}</span>
-                    </button>
-                    <button class="ico xs" title="Rename event" aria-label="Rename event" onclick={() => renameEventPrompt(ev)}>✎</button>
-                    <button class="ico xs" title="Delete event (photos are untouched)" aria-label="Delete event" onclick={() => deleteEventPrompt(ev)}>×</button>
-                  </div>
-                {/each}
-              </div>
-            {/if}
           </div>
         {/if}
       </div>
@@ -4657,7 +4576,7 @@
                 <button class="chip" class:on={flagFilter === "all"} onclick={() => (flagFilter = "all")}>All</button>
                 <button class="chip pick" class:on={flagFilter === "pick"} onclick={() => (flagFilter = "pick")}>Picks</button>
                 <button class="chip rej" class:on={flagFilter === "reject"} onclick={() => (flagFilter = "reject")}>Rejected</button>
-                <button class="chip" class:on={flagFilter === "unflagged"} onclick={() => (flagFilter = "unflagged")}>Unflagged</button>
+                <button class="chip" class:on={flagFilter === "unflagged"} onclick={() => (flagFilter = "unflagged")}>Undecided</button>
               </div>
             </div>
             <div class="fm-row">
@@ -4689,42 +4608,45 @@
                 </button>
               </div>
             </div>
-            <div class="fm-row col">
-              <span class="fm-lbl">Tag</span>
-              <div class="fm-tags">
-                <button class="tagrow" class:on={tagFilter === null} onclick={() => (tagFilter = null)}>Any tag</button>
-                {#if allTags.length}
+            {#if allTags.length}
+              <div class="fm-row col">
+                <span class="fm-lbl">Tag</span>
+                <div class="fm-tags">
+                  <button class="tagrow" class:on={tagFilter === null} onclick={() => (tagFilter = null)}>Any tag</button>
                   {#each allTags as [t, n]}
                     <button class="tagrow" class:on={tagFilter === t} onclick={() => (tagFilter = t)}>
                       <span>{t}</span><span class="cnt">{n}</span>
                     </button>
                   {/each}
-                {:else}
-                  <p class="tagempty">No tags yet.</p>
-                {/if}
+                </div>
               </div>
-            </div>
+            {/if}
             <!-- Events are a peer of tags here: one click isolates a trip across
-                 every subfolder in view. Grouping (Arrange ▸ Event) is the other
-                 read of the same metadata — blocks instead of a filter. -->
-            <div class="fm-row col">
-              <span class="fm-lbl">Event</span>
-              <div class="fm-tags">
-                <button class="tagrow" class:on={eventFilter === null} onclick={() => (eventFilter = null)}>Any event</button>
-                {#if allEvents.length}
+                 every subfolder in view. Arrange's event banners are the other
+                 read of the same metadata: in date order, not alone. -->
+            {#if allEvents.length}
+              <div class="fm-row col">
+                <span class="fm-lbl">Event</span>
+                <div class="fm-tags">
+                  <button class="tagrow" class:on={eventFilter === null} onclick={() => (eventFilter = null)}>Any event</button>
                   {#each allEvents as ev (ev.id)}
-                    <button class="tagrow" class:on={eventFilter === ev.name} onclick={() => (eventFilter = eventFilter === ev.name ? null : ev.name)}>
-                      <span>{ev.name}</span><span class="cnt">{ev.count}</span>
-                    </button>
+                    <div class="evtManageRow">
+                      <button class="tagrow" class:on={eventFilter === ev.name} onclick={() => (eventFilter = eventFilter === ev.name ? null : ev.name)} oncontextmenu={(e) => openEventMenu(e, ev)}>
+                        <span>{ev.name}</span><span class="cnt">{ev.count}</span>
+                      </button>
+                      <button class="ico xs" title="Rename the event" aria-label="Rename the event" onclick={() => renameEventPrompt(ev)}>{@html glyphSvg("✎", 14)}</button>
+                      <button class="ico xs" title="Delete the event (its photos stay)" aria-label="Delete the event" onclick={() => deleteEventPrompt(ev)}>{@html glyphSvg("×", 14)}</button>
+                    </div>
                   {/each}
-                {:else}
-                  <p class="tagempty">No events yet — select photos and use “New event…” from the right-click menu.</p>
-                {/if}
+                </div>
               </div>
-            </div>
+            {/if}
             <div class="fm-row">
-              <span class="fm-lbl">Scope</span>
-              <button class="chip" class:on={settings.s.includeSub} onclick={toggleSub} title="Include photos from subfolders">⊞ Include subfolders</button>
+              <span class="fm-lbl">Folders</span>
+              <label class="chk" title="Show what's in the folders inside this one too">
+                <input type="checkbox" checked={settings.s.includeSub} onchange={() => void toggleSub()} />
+                <span>Include subfolders</span>
+              </label>
             </div>
             {#if missingRels.length || missingInView}
               {@const n = Math.max(missingRels.length, missingInView)}
@@ -5473,7 +5395,7 @@
   .arrange,
   .filterwrap { position: relative; }
   .arrangeMenu,
-  /* Sized so the widest row (Status: All/Picks/Rejected/Unflagged) fits, and
+  /* Sized so the widest row (Status: All/Picks/Rejected/Undecided) fits, and
      rows WRAP as a backstop — a chip must never clip past the popover edge. */
   .filtermenu { position: absolute; top: 34px; left: 0; z-index: 120; width: 316px; max-width: min(316px, 90vw); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow); padding: 11px; display: flex; flex-direction: column; gap: 11px; }
   .filtermenu .seg { flex-wrap: wrap; min-width: 0; }
@@ -5506,20 +5428,13 @@
      column starts at the same x — mismatched indents read as misalignment. */
   .fm-lbl { flex: 0 0 58px; font-size: var(--fs-sm); color: var(--text-dim); }
   /* Arrange rows carry a glyph so Sort / Group / Subgroup are scannable
-     without reading. Wider basis than a plain label to fit glyph + word. */
+     without reading. Wide enough for "Subgroup". */
   .arrangeMenu .fm-lbl {
     flex: 0 0 82px;
     display: flex;
     align-items: center;
     gap: 6px;
   }
-  .arrangeMenu .fm-ico {
-    font-size: var(--fs-md);
-    line-height: 1;
-    color: var(--text-faint);
-  }
-  /* Subgroup is a nested level — its glyph is indented to read that way. */
-  .arrangeMenu .fm-ico.sub { margin-left: 5px; font-size: var(--fs-xs); }
   /* The direction arrow is the one control here you flip constantly, so it
      reads as a real button rather than a muted hint. */
   .arrangeMenu .dirbtn {
@@ -5564,14 +5479,9 @@
   .chk { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--text-dim); cursor: pointer; }
   .chk input { accent-color: var(--accent); }
   .chk input:disabled { cursor: default; }
-  .evtList { display: flex; flex-direction: column; gap: 2px; max-height: 190px; overflow-y: auto; margin-top: 2px; border-top: 1px solid var(--border-soft); padding-top: 6px; }
-  .evtManageRow { display: flex; align-items: center; gap: 3px; }
-  .evtName { flex: 1; min-width: 0; display: flex; justify-content: space-between; gap: 10px; text-align: left; padding: 5px 8px; border-radius: var(--radius-xs); font-size: var(--fs-md); color: var(--text); }
-  .evtName:hover { background: var(--bg-hover); }
-  .evtName.on { background: var(--accent); color: var(--accent-on); }
-  .evtName span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .evtName .cnt { color: var(--text-faint); }
-  .evtName.on .cnt { color: var(--accent-on); }
+  .evtManageRow { display: flex; align-items: center; gap: 1px; }
+  .evtManageRow .tagrow { flex: 1; min-width: 0; }
+  .evtManageRow .tagrow span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ico.xs { width: 22px; height: 22px; font-size: var(--fs-sm); flex: 0 0 auto; }
 
   .hold { position: relative; overflow: hidden; }
@@ -6244,8 +6154,7 @@
   .tagrow { border-radius: var(--radius-sm); }
   /* Scrolling lists inside menus: rows keep their height, the list scrolls. */
   .fm-tags > *,
-  .missList > *,
-  .evtList > * { flex-shrink: 0; }
+  .missList > * { flex-shrink: 0; }
   .sel { min-height: 29px; border-color: var(--border-soft); }
 
   .welcome { gap: 0; padding: 42px; }

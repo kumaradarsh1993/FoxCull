@@ -113,7 +113,7 @@ culling. P2 = polish. "Done in" names the nightly that addressed it.
 
 | ID | P | Finding | Change | Done in |
 |---|---|---|---|---|
-| A1 | P1 | Colour labels are colour only | Names on hover and in menus | names on hover already existed; menus later |
+| A1 | P1 | Colour labels are colour only | Names on hover and in menus | names on hover already existed; in the menu since nightly.22 (December) |
 | A2 | P2 | 22–26 px targets | 28 px minimum on Mac | .11 |
 | A3 | P2 | Uneven animation | One set of durations | .10 (tokens) |
 | A4 | P2 | Windows fonts first in the stack | Platform face first | .10 |

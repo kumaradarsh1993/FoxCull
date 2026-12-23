@@ -1084,3 +1084,7 @@ clips that can lie over it, songs you can hear, and undo for all of it. The wind
 and the export now read the same list, so they can't disagree. The last difference
 was the oldest: some looks had been a quarter more colourful on screen than in the
 file, because browsers and ffmpeg mean different things by "contrast".
+
+Last, the menus. The one on a photo had grown to nearly thirty rows, because every
+feature had added its own and nothing had ever left. Stars and colours went in, the
+rows that weren't about the photo went out.
