@@ -57,7 +57,7 @@
     casting = s.casting;
     castState = s.castState;
     if (moved || marksChanged) flashBar();
-    for (const p of s.next) prefetchLoupe(p, display.loupeEdge);
+    prefetchLoupe(s.next, display.loupeEdge);
   }
 
   // ── driving the player ────────────────────────────────────────────────────

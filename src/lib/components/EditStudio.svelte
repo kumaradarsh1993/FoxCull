@@ -1215,6 +1215,7 @@
     const v = previewVideo;
     if (!v) return;
     const clip = productionPreview ? selectedClip : segAt(playheadS)?.clip ?? null;
+    if (clip && v.videoWidth === 0) onPreviewError(); // sound only: see Loupe's onMeta
     if (clip) {
       videoW = v.videoWidth || probes[clip.path]?.width || videoW;
       videoH = v.videoHeight || probes[clip.path]?.height || videoH;

@@ -30,28 +30,59 @@ pub const TIERS: [u32; 6] = [192, 320, 480, 640, LOUPE_HD, LOUPE_4K];
 pub const LOUPE_HD: u32 = 1920;
 pub const LOUPE_4K: u32 = 3840;
 
+/// Where Focus previews made the old way (see `FOCUS_RENDER`) would be, so that
+/// deleting a photo takes those along too.
+pub fn retired_paths(cache_dir: &Path, path: &Path) -> Vec<PathBuf> {
+    let Ok(meta) = std::fs::metadata(path) else { return Vec::new() };
+    let mtime = mtime_secs(&meta);
+    let abs = path.to_string_lossy();
+    [LOUPE_HD, LOUPE_4K]
+        .map(|max| cache_dir.join(format!("{}.jpg", hashed_name(&abs, mtime, meta.len(), max, None))))
+        .to_vec()
+}
+
+fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// The cache file path for `path` at long-edge `max` (whether or not it exists
 /// yet). Used both by `ensure` and by cleanup-on-delete to find the exact file
 /// to remove. Reads the file's metadata (a cheap stat), so call it while the file
 /// still exists — but never opens the file, so it stays fast on a spinning disk.
 pub fn cache_path(cache_dir: &Path, path: &Path, max: u32) -> Option<PathBuf> {
     let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime = mtime_secs(&meta);
     let abs = path.to_string_lossy().to_string();
     Some(cache_dir.join(format!("{}.jpg", cache_key(&abs, mtime, meta.len(), max))))
 }
 
+/// Focus previews are named by how they were made as well. Until 24-Dec-2026
+/// they were shrunk by skipping pixels, which measured 33 dB against a careful
+/// shrink of the same photo where today's reach 43, and these are the pictures
+/// focus is judged on. A new number makes every photo get a fresh one the next
+/// time it is opened; `ensure` removes the one it replaces.
+const FOCUS_RENDER: u32 = 2;
+
 fn cache_key(abs: &str, mtime: i64, size: u64, max: u32) -> String {
+    if max >= LOUPE_HD {
+        return hashed_name(abs, mtime, size, max, Some(FOCUS_RENDER));
+    }
+    hashed_name(abs, mtime, size, max, None)
+}
+
+fn hashed_name(abs: &str, mtime: i64, size: u64, max: u32, render: Option<u32>) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     abs.hash(&mut h);
     mtime.hash(&mut h);
     size.hash(&mut h);
     max.hash(&mut h);
+    if let Some(v) = render {
+        v.hash(&mut h);
+    }
     format!("{:016x}", h.finish())
 }
 
@@ -69,6 +100,29 @@ pub fn apply_orientation(img: DynamicImage, o: u16) -> DynamicImage {
         8 => img.rotate270(),
         _ => img,
     }
+}
+
+/// Read a JPEG that will be shown `max` pixels wide.
+///
+/// For a tile, the scaled decoder is quickest. For a Focus preview it is not:
+/// that needs most of the photo's pixels anyway, and the `image` crate's
+/// vectorised decoder reads ALL of a 12-24 MP photo in 67 ms where the scaled one
+/// takes 100-120 (measured 24-Dec-2026). Very large photos stay on the scaled
+/// path, because a full 200 MP phone photo is 600 MB of pixels.
+fn decode_jpeg(bytes: &[u8], max: u32) -> Option<DynamicImage> {
+    const FULL_DECODE_MAX_PX: u64 = 40_000_000;
+    let full = || image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok();
+    let small_enough = || {
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+            .into_dimensions()
+            .is_ok_and(|(w, h)| w as u64 * h as u64 <= FULL_DECODE_MAX_PX)
+    };
+    if max >= LOUPE_HD && small_enough() {
+        if let Some(img) = full() {
+            return Some(img);
+        }
+    }
+    decode_jpeg_scaled(bytes, max).or_else(full)
 }
 
 /// DCT-scaled JPEG decode: ask the decoder for the smallest 1/1·1/2·1/4·1/8
@@ -125,16 +179,11 @@ fn load_source(path: &Path, kind: Kind, max: u32) -> Result<(DynamicImage, Optio
         // and DCT-scale that preview too. The profile (sRGB or — if the camera
         // was set to AdobeRGB — that) rides along in the preview's APP2.
         Kind::Raw => {
-            let data = std::fs::read(path).map_err(|e| e.to_string())?;
-            let jpg = media::largest_embedded_jpeg(&data)
-                .ok_or_else(|| "no embedded JPEG preview found in RAW file".to_string())?;
-            let icc = media::icc_from_jpeg(jpg);
-            if let Some(img) = decode_jpeg_scaled(jpg, max) {
-                return Ok((img, icc));
-            }
-            image::load_from_memory(jpg)
+            let jpg = crate::raw::read_preview(path, max)?;
+            let icc = media::icc_from_jpeg(&jpg);
+            decode_jpeg(&jpg, max)
                 .map(|i| (i, icc))
-                .map_err(|e| e.to_string())
+                .ok_or_else(|| "the RAW file's embedded preview could not be read".to_string())
         }
         _ => {
             // Fast path for the dominant case (95% of the user's library is
@@ -142,10 +191,7 @@ fn load_source(path: &Path, kind: Kind, max: u32) -> Result<(DynamicImage, Optio
             if matches!(media::ext_lower(path).as_str(), "jpg" | "jpeg") {
                 if let Ok(bytes) = std::fs::read(path) {
                     let icc = media::icc_from_jpeg(&bytes);
-                    if let Some(img) = decode_jpeg_scaled(&bytes, max) {
-                        return Ok((img, icc));
-                    }
-                    if let Ok(img) = image::load_from_memory(&bytes) {
+                    if let Some(img) = decode_jpeg(&bytes, max) {
                         return Ok((img, icc));
                     }
                 }
@@ -235,6 +281,52 @@ mod tests {
     /// Round-trip: encode a JPEG, splice a profile in, read it back out, and
     /// confirm the image still decodes.
     #[test]
+    fn a_file_is_built_once_and_never_half_written() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("foxcull-once-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("a.jpg");
+        let built = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    build_file(&out, |tmp| {
+                        assert!(!out.exists(), "the finished name only appears when it is finished");
+                        built.fetch_add(1, Ordering::SeqCst);
+                        std::fs::write(tmp, b"half").unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        std::fs::write(tmp, b"whole").map_err(|e| e.to_string())
+                    })
+                    .unwrap();
+                    assert_eq!(std::fs::read(&out).unwrap(), b"whole");
+                });
+            }
+        });
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+
+        // A build that starts another one for the same file must not wait for itself.
+        let inner = dir.join("b.jpg");
+        build_file(&inner, |tmp| {
+            build_file(&inner, |t| std::fs::write(t, b"in").map_err(|e| e.to_string()))?;
+            std::fs::write(tmp, b"out").map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        // A failure says so, leaves nothing behind, and can be tried again.
+        let bad = dir.join("c.jpg");
+        let fail = build_file(&bad, |tmp| {
+            std::fs::write(tmp, b"x").unwrap();
+            Err("no".into())
+        });
+        assert_eq!(fail, Err("no".to_string()));
+        assert!(!bad.exists());
+        build_file(&bad, |tmp| std::fs::write(tmp, b"y").map_err(|e| e.to_string())).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn icc_embed_roundtrip() {
         let dir = std::env::temp_dir().join("foxcull-icc-test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -255,36 +347,110 @@ mod tests {
     }
 }
 
-/// Write beside the target and rename into place. Two windows (or the prefetch
-/// and the view) can ask for the same picture at once, and "the file exists" is
-/// the only test for "it's ready": a half-written JPEG must never be there.
-fn write_jpeg(out: &Path, rgb: &image::RgbImage, quality: u8, icc: Option<&[u8]>) -> Result<(), String> {
+/// Shrink to `max` on the long edge, never enlarge. `thumbnail` also enlarges,
+/// so an 800 px WhatsApp photo was blown up to 1920, cached at that size and
+/// looked no better for it.
+///
+/// `fast_image_resize` uses the CPU's vector instructions; the `image` crate's
+/// own `thumbnail` does not, and took 166 ms of a 4K preview where this takes 58.
+fn shrink(img: DynamicImage, max: u32) -> Result<image::RgbImage, String> {
+    use fast_image_resize as fr;
+    let src = img.into_rgb8();
+    let (w, h) = src.dimensions();
+    let long = w.max(h);
+    if long <= max {
+        return Ok(src);
+    }
+    let fit = |v: u32| ((v as f64 * max as f64 / long as f64).round() as u32).max(1);
+    let (nw, nh) = (fit(w), fit(h));
+    let src = fr::images::Image::from_vec_u8(w, h, src.into_raw(), fr::PixelType::U8x3)
+        .map_err(|e| e.to_string())?;
+    let mut dst = fr::images::Image::new(nw, nh, fr::PixelType::U8x3);
+    let how = fr::ResizeOptions::new()
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom));
+    fr::Resizer::new().resize(&src, &mut dst, &how).map_err(|e| e.to_string())?;
+    image::RgbImage::from_raw(nw, nh, dst.into_vec()).ok_or_else(|| "resize size mismatch".into())
+}
+
+/// Tiles are stored at 75. A picture that fills the screen is what focus and
+/// noise get judged on, so it is stored better than that; its colour goes at
+/// half resolution, as in the camera's own files, which saves a third of the time.
+fn write_jpeg(tmp: &Path, rgb: &image::RgbImage, max: u32, icc: Option<&[u8]>) -> Result<(), String> {
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    let (quality, sampling) = if max >= LOUPE_HD {
+        (88, SamplingFactor::F_2_2)
+    } else {
+        (75, SamplingFactor::F_1_1)
+    };
+    let side = |v: u32| u16::try_from(v).map_err(|_| "picture too large for a preview".to_string());
+    let mut bytes = Vec::with_capacity(rgb.as_raw().len() / 8);
+    let mut enc = Encoder::new(&mut bytes, quality);
+    enc.set_sampling_factor(sampling);
+    enc.encode(rgb.as_raw(), side(rgb.width())?, side(rgb.height())?, ColorType::Rgb)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(tmp, &bytes).map_err(|e| e.to_string())?;
+    if let Some(icc) = icc {
+        let _ = embed_icc(tmp, icc); // best-effort: an untagged preview beats none
+    }
+    Ok(())
+}
+
+/// Make the cache file `out` exactly once, however many places ask for it.
+///
+/// Stepping onto a photo whose preview was already being built ahead of time
+/// used to start a second full decode from zero; now it waits for the first.
+/// `build` writes to a temporary path that is renamed when it is complete, so
+/// nobody can open a half-written picture and a crash can't leave one behind.
+pub fn build_file(out: &Path, build: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    use parking_lot::Mutex;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock};
+    static BUSY: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
+    thread_local!(static BUILDING: Cell<bool> = const { Cell::new(false) });
+
+    if out.exists() {
+        return Ok(());
+    }
+    // The JPEG decoder splits its work over the calling thread's rayon pool, and
+    // a warming thread waiting for its share can pick up another file meanwhile.
+    // Waiting for a lock there could be waiting for itself, so that inner build
+    // just runs: at worst one file is made twice.
+    if BUILDING.get() {
+        return write_then_rename(out, build);
+    }
+    let lock = BUSY.lock().entry(out.to_path_buf()).or_default().clone();
+    let held = lock.lock();
+    BUILDING.set(true);
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            BUILDING.set(false);
+        }
+    }
+    let done = Done;
+    let result = if out.exists() { Ok(()) } else { write_then_rename(out, build) };
+    drop(done);
+    drop(held);
+    let mut busy = BUSY.lock();
+    if Arc::strong_count(&lock) == 2 {
+        busy.remove(out); // the map's and ours: nobody is waiting
+    }
+    result
+}
+
+fn write_then_rename(out: &Path, build: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = out.with_extension(format!("{}-{n}.part", std::process::id()));
-    let write = || -> Result<(), String> {
-        let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut w = std::io::BufWriter::new(f);
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality)
-            .encode_image(rgb)
-            .map_err(|e| e.to_string())?;
-        std::io::Write::flush(&mut w).map_err(|e| e.to_string())?;
-        drop(w);
-        if let Some(icc) = icc {
-            let _ = embed_icc(&tmp, icc);
-        }
-        Ok(())
-    };
-    match write().and_then(|_| std::fs::rename(&tmp, out).map_err(|e| e.to_string())) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            // Somebody else finished the same picture first and it is being
-            // read right now (Windows won't replace an open file): theirs is
-            // identical.
-            if out.exists() { Ok(()) } else { Err(e) }
+    let r = build(&tmp).and_then(|_| std::fs::rename(&tmp, out).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        if out.exists() {
+            return Ok(()); // another build finished first
         }
     }
+    r
 }
 
 /// Ensure a cached, orientation-corrected JPEG (long edge <= `max`) exists for
@@ -292,25 +458,46 @@ fn write_jpeg(out: &Path, rgb: &image::RgbImage, quality: u8, icc: Option<&[u8]>
 /// keyed file already exists.
 pub fn ensure(cache_dir: &Path, path: &Path, kind: Kind, max: u32) -> Result<PathBuf, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime = mtime_secs(&meta);
     let abs = path.to_string_lossy().to_string();
     let out = cache_dir.join(format!("{}.jpg", cache_key(&abs, mtime, meta.len(), max)));
-    if out.exists() {
-        return Ok(out);
-    }
+    build_file(&out, |tmp| {
+        render(path, kind, max, tmp)?;
+        if max >= LOUPE_HD {
+            let old = hashed_name(&abs, mtime, meta.len(), max, None);
+            let _ = std::fs::remove_file(cache_dir.join(format!("{old}.jpg")));
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Width and height from the picture's own header: a file still being built is
+/// called `.part`, which says nothing about its format.
+fn picture_size(p: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+/// Decode, shrink, turn upright and write one thumbnail or preview to `tmp`.
+fn render(path: &Path, kind: Kind, max: u32, tmp: &Path) -> Result<(), String> {
     // HEIC/HEIF: the webview and the `image` crate can't decode these — hand
     // the whole job (decode + container rotation + scale + JPEG encode) to the
     // bundled ffmpeg. ICC is not carried over (ffmpeg writes an untagged JPEG).
     if matches!(media::ext_lower(path).as_str(), "heic" | "heif") {
         let ff = crate::video::ffmpeg_path()
             .ok_or_else(|| "HEIC preview needs the bundled ffmpeg".to_string())?;
-        crate::video::decode_still(&ff, path, &out, max)?;
-        return Ok(out);
+        // Same rule as the JPEG fast path below: tiles only, and only when the
+        // stored picture fills at least 75 % of the size asked for.
+        if max <= 512 {
+            if let Some(item) = media::heif_thumbnail_item(path) {
+                let big_enough = crate::video::decode_still_thumb(&ff, path, tmp, max, item).is_ok()
+                    && picture_size(tmp).is_some_and(|(w, h)| w.max(h) * 4 >= max * 3);
+                if big_enough {
+                    return Ok(());
+                }
+            }
+        }
+        return crate::video::decode_still(&ff, path, tmp, max);
     }
     // Only now — for a thumbnail we actually have to build — do we open the
     // original to read its EXIF orientation (so it gets baked into the pixels).
@@ -341,18 +528,12 @@ pub fn ensure(cache_dir: &Path, path: &Path, kind: Kind, max: u32) -> Result<Pat
     let t1 = Instant::now();
     // Downscale FIRST, then bake orientation into the small image — rotating a
     // full 12MP buffer before downscaling was a big chunk of the resize cost.
-    // Never UP: `thumbnail` also enlarges, so an 800 px WhatsApp photo was
-    // blown up to 1920, cached at that size and looked no better for it.
-    let img = if sw.max(sh) > max { img.thumbnail(max, max) } else { img };
-    let img = apply_orientation(img, o);
-    // JPEG has no alpha channel; flatten to RGB before encoding.
-    let rgb = img.to_rgb8();
-    // Tiles keep the encoder's default (75). A picture that fills the screen is
-    // what focus and noise get judged on, so it is stored better than that.
-    let quality = if max >= LOUPE_HD { 88 } else { 75 };
+    // JPEG has no alpha channel, so this also flattens to RGB.
+    let img = shrink(img, max)?;
+    let rgb = apply_orientation(DynamicImage::ImageRgb8(img), o).into_rgb8();
     // The source's color profile (wide-gamut phone shots / AdobeRGB camera
     // previews) goes back in, so the cached JPEG renders with the right colors.
-    write_jpeg(&out, &rgb, quality, icc.as_deref())?;
+    write_jpeg(tmp, &rgb, max, icc.as_deref())?;
     crate::log::line(&format!(
         "THUMB-GEN {} {}x{} max={} src={} decode={}ms resize+enc={}ms",
         name,
@@ -363,5 +544,5 @@ pub fn ensure(cache_dir: &Path, path: &Path, kind: Kind, max: u32) -> Result<Pat
         decode_ms,
         t1.elapsed().as_millis()
     ));
-    Ok(out)
+    Ok(())
 }

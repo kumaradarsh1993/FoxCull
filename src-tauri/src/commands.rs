@@ -84,6 +84,11 @@ pub struct AppState {
     /// Bumped on every folder switch so an in-flight background warming pass for
     /// the previous folder abandons itself instead of fighting for cores.
     pub warm_gen: Arc<AtomicU64>,
+    /// Bumped by every folder open and by nothing else, so a newer open makes
+    /// the older scan give up. It used to be `warm_gen`, which warming, entering
+    /// Focus and "Build previews" bump too: any of those landing during a scan
+    /// cancelled it, and a full folder came up as "No photos or videos".
+    pub scan_gen: Arc<AtomicU64>,
     /// Bumped by `cancel_edit_export` (and by each new export) so the in-flight
     /// export's ffmpeg child gets killed and its partial output deleted.
     pub export_gen: Arc<AtomicU64>,
@@ -1584,14 +1589,15 @@ pub async fn list_folder_media(
     }
     // Cancel any in-flight warming for the folder we're leaving, so a rapid
     // folder switch can't leave two warm floods thrashing the disk at once.
-    // The same generation doubles as this walk's cancellation token: the NEXT
-    // folder open bumps it, and this walk notices and abandons itself.
-    let my_gen = state.warm_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.warm_gen.fetch_add(1, Ordering::SeqCst);
+    // This walk's own cancellation token: the NEXT folder open bumps it, and
+    // this walk notices and abandons itself.
+    let my_gen = state.scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let root = state.root.lock().clone();
 
     let t0 = Instant::now();
     let walk_dir = p.to_path_buf();
-    let gen_handle = state.warm_gen.clone();
+    let gen_handle = state.scan_gen.clone();
     let scan_label = format!(
         "Scanning {}",
         p.file_name()
@@ -1633,14 +1639,14 @@ pub async fn list_folder_media(
     })
     .await
     .map_err(|e| e.to_string())?;
-    // Abandoned mid-walk because the user moved on — return nothing rather than
-    // a half-scanned folder the frontend would render as the truth. The frontend
-    // discards it anyway (it guards on the folder still being current), but a
-    // partial list must never leave this function looking authoritative.
-    if state.warm_gen.load(Ordering::SeqCst) != my_gen {
+    // Abandoned mid-walk because the user moved on. An error, never an empty
+    // list: "nothing here" is a statement about the folder, and this walk
+    // doesn't know that. (The frontend ignores the answer; a newer open owns
+    // the view.)
+    if state.scan_gen.load(Ordering::SeqCst) != my_gen {
         emit_activity(&app, "scan-folder", &scan_label, 1, 1, "done");
         crate::log::line(&format!("SCAN cancelled dir={dir:?} after {}ms", t0.elapsed().as_millis()));
-        return Ok(Vec::new());
+        return Err("superseded by a newer folder open".into());
     }
     let walk_ms = t0.elapsed().as_millis();
     let file_count = paths.len();
@@ -2082,7 +2088,9 @@ pub async fn thumbnail(
     // thumbnail requests genuinely parallelize across cores instead of
     // serializing on a runtime worker.
     tauri::async_runtime::spawn_blocking(move || {
-        thumbs::ensure(&cache_dir, &p, kind, max).map(|o| o.to_string_lossy().to_string())
+        thumbs::ensure(&cache_dir, &p, kind, max)
+            .map(|o| o.to_string_lossy().to_string())
+            .inspect_err(|e| crate::log::line(&format!("THUMB-FAIL {p:?} max={max}: {e}")))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2103,6 +2111,7 @@ pub async fn loupe_src(state: State<'_, AppState>, path: String, max: Option<u32
             tauri::async_runtime::spawn_blocking(move || {
                 thumbs::ensure(&cache_dir, &p, kind, loupe_edge(max))
                     .map(|o| o.to_string_lossy().to_string())
+                    .inspect_err(|e| crate::log::line(&format!("PREVIEW-FAIL {p:?}: {e}")))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -6916,12 +6925,10 @@ fn stamp_capture_time(src: &Path, out: &Path) {
 /// re-encoded once at quality 92 so they don't come out sideways (the embedded
 /// preview carries no orientation tag of its own).
 fn export_raw_as_jpeg(src: &Path, dest: &Path) -> Result<(), String> {
-    let data = std::fs::read(src).map_err(|e| e.to_string())?;
-    let jpg = media::largest_embedded_jpeg(&data)
-        .ok_or_else(|| "no embedded JPEG preview in this RAW file".to_string())?;
+    let jpg = crate::raw::read_preview(src, u32::MAX)?;
     // Sanity: a real preview, not a postage-stamp thumbnail.
     let (w, h) =
-        image::ImageReader::with_format(std::io::Cursor::new(jpg), image::ImageFormat::Jpeg)
+        image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
             .into_dimensions()
             .map_err(|e| format!("embedded preview unreadable: {e}"))?;
     if w.max(h) < 1024 {
@@ -6932,11 +6939,11 @@ fn export_raw_as_jpeg(src: &Path, dest: &Path) -> Result<(), String> {
     let o = media::orientation(src);
     let out = export_target(dest, src, Some("jpg"));
     if o == 1 {
-        std::fs::write(&out, jpg).map_err(|e| e.to_string())?;
+        std::fs::write(&out, &jpg).map_err(|e| e.to_string())?;
     } else {
-        let img = image::load_from_memory(jpg).map_err(|e| e.to_string())?;
+        let img = image::load_from_memory(&jpg).map_err(|e| e.to_string())?;
         let img = thumbs::apply_orientation(img, o);
-        let icc = media::icc_from_jpeg(jpg);
+        let icc = media::icc_from_jpeg(&jpg);
         let f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
             std::io::BufWriter::new(f),
@@ -6987,7 +6994,9 @@ fn cache_files_for(cache_dir: &Path, src: &str) -> Vec<PathBuf> {
             out.push(cp);
         }
     }
+    out.extend(thumbs::retired_paths(cache_dir, p));
     out.push(video::poster_path(cache_dir, p));
+    out.push(video::poster_hires_path(cache_dir, p));
     // Filmstrip sprite + its geometry sidecar, so a deleted clip leaves no orphan.
     let strip = video::filmstrip_path(cache_dir, p);
     out.push(strip.with_extension("json"));

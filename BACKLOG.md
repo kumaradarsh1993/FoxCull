@@ -28,6 +28,11 @@ Priorities: **P0** do next · **P1** high value soon · **P2** scheduled ·
 
 ## P1 — high value
 
+- [ ] **ffmpeg outlives the app.** Closing FoxCull while it converts a clip or
+      builds a poster leaves ffmpeg running to the end, and its result is thrown
+      away. End the children on exit (a Windows job object for ffmpeg only, so
+      players opened from FoxCull stay).
+
 - [ ] **Persist media probes in the catalog** (PERF-4 follow-up): `probes`
       table keyed rel+mtime+size (mirror `captures`); reuse at export time so
       each clip isn't probed 2–3× per session.
@@ -36,7 +41,8 @@ Priorities: **P0** do next · **P1** high value soon · **P2** scheduled ·
       the slowest path in the app. Keep the software fallback ladder.
 - [ ] **Filename/text search** in the library toolbar (works with existing
       filters; at 10k files filters alone don't isolate a shot).
-- [ ] **Measure & tame mark-keystroke reactivity on huge folders** (PERF-6):
+- [x] DONE 2026-12-24 (a mark takes 2 ms of script at 3,000 files; stacks
+      527 → 5 ms at 4,000). **Measure & tame mark-keystroke reactivity on huge folders** (PERF-6):
       log `relatedIndex`/sort timings via the existing logEvent plumbing; if
       >10 ms at 5k items, cache sort keys and memoize stack grouping
       independently of mark changes.

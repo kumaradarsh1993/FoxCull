@@ -51,18 +51,33 @@ pub fn is_media(path: &Path) -> bool {
     !matches!(classify(path), Kind::Other)
 }
 
+/// How much of a RAW file is read first. Its index and EXIF block end within
+/// 270 KB on the Nikons tested.
+pub const RAW_HEAD: u64 = 512 * 1024;
+
+/// A file's EXIF block. The library reads a TIFF-based RAW to its very end to
+/// parse the first few hundred bytes, which is 25 MB for a date; so those get
+/// only the head, and the rest of the file only if that didn't parse.
+fn read_exif(path: &Path) -> Option<exif::Exif> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    if classify(path) == Kind::Raw {
+        let mut head = Vec::new();
+        (&mut file).take(RAW_HEAD).read_to_end(&mut head).ok()?;
+        if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
+            if let Ok(e) = exif::Reader::new().read_raw(head) {
+                return Some(e);
+            }
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+    }
+    exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()
+}
+
 /// EXIF orientation tag (1..=8). Defaults to 1 (normal) when absent/unreadable.
 /// Works for JPEG and TIFF-based RAW (NEF) via the kamadak-exif container reader.
 pub fn orientation(path: &Path) -> u16 {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return 1,
-    };
-    let mut reader = std::io::BufReader::new(file);
-    let exif = match exif::Reader::new().read_from_container(&mut reader) {
-        Ok(e) => e,
-        Err(_) => return 1,
-    };
+    let Some(exif) = read_exif(path) else { return 1 };
     exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|f| f.value.get_uint(0))
         .map(|v| v as u16)
@@ -76,9 +91,7 @@ pub fn orientation(path: &Path) -> u16 {
 /// the filesystem mtime). The EXIF time has no timezone, so it's interpreted as
 /// UTC — fine for grouping shots into the month they were taken.
 pub fn capture_date(path: &Path) -> Option<i64> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    let exif = read_exif(path)?;
     for tag in [
         exif::Tag::DateTimeOriginal,
         exif::Tag::DateTimeDigitized,
@@ -138,6 +151,12 @@ pub fn largest_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
     let mut i = 0usize;
     while i + 1 < data.len() {
         if data[i] == 0xFF && data[i + 1] == 0xD8 {
+            // Two bytes are not proof: sensor data holds them by chance, and a long
+            // enough stretch of it used to win over the camera's real picture.
+            if jpeg_size(&data[i..]).is_none() {
+                i += 2;
+                continue;
+            }
             if let Some(end) = find_eoi(data, i + 2) {
                 let len = end - i;
                 let better = best.map_or(true, |(s, e)| len > (e - s));
@@ -151,6 +170,32 @@ pub fn largest_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
         i += 1;
     }
     best.map(|(s, e)| &data[s..e])
+}
+
+/// Width and height from a JPEG's header. `None` when the bytes aren't one.
+pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        let head = data.get(i..i + 4)?;
+        if head[0] != 0xFF {
+            return None;
+        }
+        match head[1] {
+            0xFF => i += 1, // padding between segments
+            // The frame header, in any of its forms (C4, C8 and CC are not one).
+            0xC0..=0xCF if !matches!(head[1], 0xC4 | 0xC8 | 0xCC) => {
+                let s = data.get(i + 5..i + 9)?;
+                let (h, w) = (u16::from_be_bytes([s[0], s[1]]), u16::from_be_bytes([s[2], s[3]]));
+                return (w > 0 && h > 0).then_some((w as u32, h as u32));
+            }
+            // The picture data or its end, with no size before it.
+            0xD0..=0xDA | 0x00 | 0x01 => return None,
+            _ => i += 2 + u16::from_be_bytes([head[2], head[3]]).max(2) as usize,
+        }
+    }
 }
 
 /// Extract the EXIF-embedded **thumbnail** JPEG (the small preview phones/cameras
@@ -227,4 +272,126 @@ fn find_eoi(data: &[u8], start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// The item number of the small picture a phone stores beside the photo in a
+/// HEIC/HEIF file, read from the file's index (the `meta` box, which Samsung
+/// writes after the picture data). `None` when there isn't one.
+pub fn heif_thumbnail_item(path: &Path) -> Option<u32> {
+    let mut f = std::fs::File::open(path).ok()?;
+    heif_thumbnail_item_in(&mut f)
+}
+
+fn heif_thumbnail_item_in<R: std::io::Read + std::io::Seek>(f: &mut R) -> Option<u32> {
+    use std::io::SeekFrom;
+    /// Far more than any real index; a damaged length must not fill the memory.
+    const MAX_META: u64 = 4 * 1024 * 1024;
+    let end = f.seek(SeekFrom::End(0)).ok()?;
+    let mut at = 0u64;
+    while at + 8 <= end {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut head = [0u8; 16];
+        f.read_exact(&mut head[..8]).ok()?;
+        let mut size = u32::from_be_bytes(head[..4].try_into().ok()?) as u64;
+        let mut header = 8u64;
+        if size == 1 {
+            f.read_exact(&mut head[8..]).ok()?;
+            size = u64::from_be_bytes(head[8..].try_into().ok()?);
+            header = 16;
+        } else if size == 0 {
+            size = end - at;
+        }
+        if size < header || size > end - at {
+            return None;
+        }
+        if &head[4..8] == b"meta" {
+            if size - header > MAX_META {
+                return None;
+            }
+            let mut meta = vec![0u8; (size - header) as usize];
+            f.read_exact(&mut meta).ok()?;
+            return thumbnail_item_in_meta(meta.get(4..)?);
+        }
+        at += size;
+    }
+    None
+}
+
+/// The boxes inside `data`, as (type, contents). Stops at the first bad length.
+fn heif_boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+        let (kind, body) = (data.get(4..8)?, data.get(8..size)?);
+        data = &data[size..];
+        Some((kind, body))
+    })
+}
+
+fn thumbnail_item_in_meta(meta: &[u8]) -> Option<u32> {
+    // Item numbers are 2 bytes wide, or 4 when the box's version says so.
+    let id = |b: &[u8], at: usize, wide: bool| -> Option<u32> {
+        if wide {
+            Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+        } else {
+            Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?) as u32)
+        }
+    };
+    let pitm = heif_boxes(meta).find(|(k, _)| *k == b"pitm")?.1;
+    let primary = id(pitm, 4, *pitm.first()? > 0)?;
+    let iref = heif_boxes(meta).find(|(k, _)| *k == b"iref")?.1;
+    let wide = *iref.first()? > 0;
+    let w = if wide { 4 } else { 2 };
+    heif_boxes(iref.get(4..)?).filter(|(k, _)| *k == b"thmb").find_map(|(_, r)| {
+        let count = u16::from_be_bytes(r.get(w..w + 2)?.try_into().ok()?) as usize;
+        let of_primary = (0..count).any(|n| id(r, w + 2 + n * w, wide) == Some(primary));
+        if of_primary { id(r, 0, wide) } else { None }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// A file laid out as Samsung's are: the picture data first, the index last.
+    fn heic(refs: &[(u16, u16)]) -> Vec<u8> {
+        let mut iref = vec![0u8; 4];
+        for (thumb, of) in refs {
+            let mut r = thumb.to_be_bytes().to_vec();
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&of.to_be_bytes());
+            iref.extend(bx(b"thmb", &r));
+        }
+        let mut meta = vec![0u8; 4];
+        meta.extend(bx(b"pitm", &[0, 0, 0, 0, 0, 49]));
+        meta.extend(bx(b"iref", &iref));
+        let mut f = bx(b"ftyp", b"heic0000");
+        f.extend(bx(b"mdat", &[7u8; 300]));
+        f.extend(bx(b"meta", &meta));
+        f
+    }
+
+    #[test]
+    fn finds_the_small_picture_in_a_heic() {
+        let of = |b: Vec<u8>| heif_thumbnail_item_in(&mut Cursor::new(b));
+        assert_eq!(of(heic(&[(50, 49)])), Some(50));
+        // Another picture's thumbnail is not this photo's.
+        assert_eq!(of(heic(&[(12, 11), (50, 49)])), Some(50));
+        assert_eq!(of(heic(&[(12, 11)])), None);
+        assert_eq!(of(heic(&[])), None);
+        // Cut short, or not a HEIC at all: no answer, and no panic.
+        let whole = heic(&[(50, 49)]);
+        for n in 0..whole.len() {
+            assert_eq!(of(whole[..n].to_vec()), None, "cut at {n}");
+        }
+        assert_eq!(of(vec![0xFF; 64]), None);
+        assert_eq!(of(Vec::new()), None);
+    }
 }

@@ -463,7 +463,7 @@
   // work through the backend (open_tool_window) and hears back through events.
   /** Video lengths (seconds) by path: the tile badge and the selection summary.
    *  Filled per folder from the per-drive cache (MP4/MOV headers, so cheap). */
-  let durations = $state<Record<string, number>>({});
+  let durations = $state.raw<Record<string, number>>({}); // always replaced whole
   let durationsDir: string | null = null;
   let padHelpOpen = $state(false);
   let shortcutsOpen = $state(false);
@@ -504,12 +504,16 @@
   // Folder-grouped, human-numeric path order (IMG_2 < IMG_10, and each
   // subfolder's shots stay together instead of interleaving by bare filename —
   // that interleaving was the "random order" on recursive folder loads).
+  /** The order "sort by type" puts them in. */
+  const KIND_ORDER = ["image", "other", "raw", "video"];
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
   // Real capture timestamps (path → Unix secs), filled lazily after a folder
   // loads so folder-open stays instant. Falls back to file mtime until/unless a
   // file's EXIF/creation_time is known.
-  let captureMap = $state<Record<string, number>>({});
+  // `.raw`: it is only ever replaced whole, and one tracked entry per photo made
+  // every sort by date several times slower.
+  let captureMap = $state.raw<Record<string, number>>({});
   const captureOf = (it: MediaItem) => captureMap[it.path] ?? it.mtime;
 
   // Grouping that needs real capture dates (the date-based sections); folder/type
@@ -777,12 +781,12 @@
     // in the same parent that it prefix-matches on a separator boundary. The
     // R.length >= 4 guard avoids degenerate short-prefix collisions.
     {
-      const rootsByParent = new Map<string, string[]>();
+      const rootsByParent = new Map<string, Set<string>>();
       const rootCounts = new Map<string, number>(); // parent\0root → files sharing it
       for (const e of entries) {
-        const list = rootsByParent.get(e.stem.parent) ?? [];
-        if (!list.includes(e.stem.root)) list.push(e.stem.root);
-        rootsByParent.set(e.stem.parent, list);
+        const known = rootsByParent.get(e.stem.parent);
+        if (known) known.add(e.stem.root);
+        else rootsByParent.set(e.stem.parent, new Set([e.stem.root]));
         const k = relatedKey(e.stem);
         rootCounts.set(k, (rootCounts.get(k) ?? 0) + 1);
       }
@@ -793,11 +797,13 @@
         if ((rootCounts.get(relatedKey(e.stem)) ?? 0) > 1) continue;
         const roots = rootsByParent.get(e.stem.parent);
         if (!roots) continue;
+        // Look up each prefix that ends at a separator, longest first. (Trying
+        // every file's root against every other file's was fine at 300 photos
+        // and took a sixth of a second at 3,000.)
+        const own = e.stem.root;
         let best: string | null = null;
-        for (const R of roots) {
-          if (R.length < 4 || R.length >= e.stem.root.length) continue;
-          if (!e.stem.root.startsWith(R) || !isSep(e.stem.root[R.length])) continue;
-          if (!best || R.length > best.length) best = R;
+        for (let k = own.length - 1; k >= 4 && !best; k--) {
+          if (isSep(own[k]) && roots.has(own.slice(0, k))) best = own.slice(0, k);
         }
         if (best) {
           e.stem.root = best;
@@ -930,6 +936,11 @@
     if (g === "day") return `${base}-${String(d.getUTCDate()).padStart(2, "0")}`;
     return base; // month
   }
+  // Made once: building a date formatter costs more than using it, and a folder
+  // grouped by day needs one label per day.
+  const dayInMonth = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", timeZone: "UTC" });
+  const fullDay = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const wholeMonth = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
   function sectionPartLabel(it: MediaItem, g: typeof settings.s.groupBy): string {
     if (g === "folder") return parentName(it.path);
     if (g === "type") return TYPE_LABEL[it.kind] ?? it.kind;
@@ -940,10 +951,10 @@
       // Under a month/week parent the month is already said: "Fri 26".
       const parentHasMonth = settings.s.groupBy === "month" || settings.s.groupBy === "week";
       return parentHasMonth && settings.s.subgroupBy === "day"
-        ? d.toLocaleString(undefined, { weekday: "short", day: "numeric", timeZone: "UTC" })
-        : d.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+        ? dayInMonth.format(d)
+        : fullDay.format(d);
     }
-    const mon = d.toLocaleString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
+    const mon = wholeMonth.format(d);
     if (g === "week") return `${mon} · Week ${Math.floor((d.getUTCDate() - 1) / 7) + 1}`;
     return mon;
   }
@@ -994,22 +1005,29 @@
     // need); folder/type keep their groups contiguous via a direction-independent
     // primary key, then order within each group by the chosen sort.
     const by = DATE_GROUPS.has(g) || DATE_GROUPS.has(settings.s.subgroupBy) ? "capture" : settings.s.sortBy;
-    return [...arr].sort((a, b) => {
-      if (hasGrouping) {
-        const p = collator.compare(sectionKey(a), sectionKey(b));
-        if (p !== 0) return p;
-      }
-      let c = 0;
+    const sortValue = (it: MediaItem): number => {
       // Wall-clock time, so a DJI video and the DJI photo shot a minute
       // later sort in shooting order (see wallTime).
-      if (by === "capture") c = wallTime(a) - wallTime(b);
-      else if (by === "date") c = a.mtime - b.mtime;
-      else if (by === "size") c = a.size - b.size;
-      else if (by === "type") c = collator.compare(a.kind, b.kind);
-      // "name" (and every tie) resolves to folder-grouped numeric path order.
-      if (c === 0) c = collator.compare(a.path, b.path);
-      return c * dir;
-    });
+      if (by === "capture") return wallTime(it);
+      if (by === "date") return it.mtime;
+      if (by === "size") return it.size;
+      if (by === "type") return KIND_ORDER.indexOf(it.kind);
+      return 0;
+    };
+    // Work each file's section and sort value out ONCE, then compare plain
+    // numbers. Doing it inside the comparison meant a date and two strings built
+    // for both files some thirty thousand times for a folder of 3,000.
+    const rows = arr.map((it) => ({ it, path: it.path, value: sortValue(it), key: hasGrouping ? sectionKey(it) : "" }));
+    const rank = new Map([...new Set(rows.map((r) => r.key))].sort(collator.compare).map((key, i) => [key, i]));
+    const keyed = rows.map((r) => ({ ...r, section: rank.get(r.key) ?? 0 }));
+    return keyed
+      .sort(
+        (a, b) =>
+          a.section - b.section ||
+          // "name" (and every tie) resolves to folder-grouped numeric path order.
+          (a.value - b.value || collator.compare(a.path, b.path)) * dir,
+      )
+      .map((r) => r.it);
   });
 
   let relatedIndex = $derived(buildRelatedIndex(baseView));
@@ -1081,7 +1099,6 @@
   let grouped = $derived((settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none") && viewMode === "grid" && !inTrashFolder);
 
   let active = $derived(view.length ? view[Math.min(activeIndex, view.length - 1)] : null);
-  let selectedItems = $derived(items.filter((i) => selected.has(i.path)));
   let actionTargets = $derived.by(() => {
     if (selected.size > 1) return items.filter((i) => selected.has(i.path));
     return active ? [active] : [];
@@ -1089,11 +1106,22 @@
   let allTargetsRejected = $derived(actionTargets.length > 0 && actionTargets.every((i) => i.flag === "reject"));
   // "?" entries are excluded from the counts that drive the delete sweep — a
   // rejected mark on a file that is already gone is not something to dispose of.
-  let rejectedCount = $derived(items.filter((i) => i.flag === "reject" && !i.missing).length);
-  let pickCount = $derived(items.filter((i) => i.flag === "pick" && !i.missing).length);
-  let undecidedCount = $derived(items.filter((i) => !i.flag && !i.missing).length);
+  // One pass for all of them: this runs on every pick and reject.
+  let tally = $derived.by(() => {
+    const n = { reject: 0, pick: 0, undecided: 0, missing: 0 };
+    for (const i of items) {
+      if (i.missing) n.missing++;
+      else if (i.flag === "reject") n.reject++;
+      else if (i.flag === "pick") n.pick++;
+      else if (!i.flag) n.undecided++;
+    }
+    return n;
+  });
+  let rejectedCount = $derived(tally.reject);
+  let pickCount = $derived(tally.pick);
+  let undecidedCount = $derived(tally.undecided);
   /** Catalog entries in this folder view whose file was not found. */
-  let missingInView = $derived(items.filter((i) => i.missing).length);
+  let missingInView = $derived(tally.missing);
   let stripCell = $derived(Math.max(64, settings.s.filmstripSize - 24));
   // Thumbnail decode sizes, matched to how big the cells are actually drawn.
   let gridThumbTier = $derived(thumbTier(settings.s.gridSize, display.dpr));
@@ -1229,30 +1257,25 @@
   });
 
   // ── Compositor (paint) liveness ────────────────────────────────────────────
-  // The heartbeat above is a setInterval — it proves only that the JS TIMER
-  // queue still runs, NOT that WebView2 is still presenting frames. Those two
-  // diverge in exactly the failure we are chasing: a fast scroll can wedge the
-  // GPU/compositor process, leaving the screen frozen black and input dead while
-  // setInterval keeps firing. This rAF loop advances `rafFrames`, which the MEM
-  // tick prints as `raf=N`. If two consecutive ticks show the SAME raf count,
-  // the compositor was dead for that whole 20 s window while the renderer lived
-  // — the decisive signal separating a compositor stall from a wedged renderer
-  // (both ticks stop) or a pure present-path failure (both keep advancing). A
-  // resume after a long gap is logged too, for the case where it recovers.
-  let rafFrames = 0;
+  // The heartbeat above proves only that the JS TIMER queue still runs, NOT that
+  // WebView2 is still presenting frames, and the two diverge in a compositor
+  // stall: the screen frozen, input dead, timers firing. So ask for one frame
+  // every two seconds and note how long it takes. (This was a frame loop that
+  // never stopped, which kept the graphics chip awake all day to watch it.)
+  let paintProbes = 0;
   $effect(() => {
-    let handle = 0;
-    let last = performance.now();
-    const tick = () => {
-      rafFrames++;
-      const now = performance.now();
-      const gap = now - last;
-      if (gap > 1500) void api.logNote(`PAINT-RESUME gap=${Math.round(gap)}ms frames=${rafFrames}`);
-      last = now;
-      handle = requestAnimationFrame(tick);
-    };
-    handle = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(handle);
+    let asked = 0;
+    const probe = setInterval(() => {
+      if (asked || document.hidden) return;
+      asked = performance.now();
+      requestAnimationFrame(() => {
+        const gap = performance.now() - asked;
+        asked = 0;
+        paintProbes++;
+        if (gap > 1500) void api.logNote(`PAINT-RESUME gap=${Math.round(gap)}ms`);
+      });
+    }, 2000);
+    return () => clearInterval(probe);
   });
 
   /** The volume a path is on, by the backend's rule (`drive_root`): what
@@ -1304,7 +1327,7 @@
         ? `heapMB=${Math.round(mem.usedJSHeapSize / 1048576)}/${Math.round(mem.jsHeapSizeLimit / 1048576)}`
         : "heap=n/a";
       api.logEvent(
-        `MEM ${tag} ${heap} memo=${s.memo} loupe=${s.loupe} pending=${s.pending} queue=${s.queue}/${s.queueStorage} inflight=${s.inflight}/${s.heavyInflight} raf=${rafFrames}`,
+        `MEM ${tag} ${heap} memo=${s.memo} loupe=${s.loupe} pending=${s.pending} queue=${s.queue}/${s.queueStorage} inflight=${s.inflight}/${s.heavyInflight} paints=${paintProbes}`,
       );
     } catch {
       /* diagnostics only — never throw */
@@ -1363,12 +1386,15 @@
     if (!same) resetThumbs(); // on a re-read the queue is still about what's on screen
     selected = new Set();
     selectionAnchor = null;
-    captureMap = {};
-    capturesDir = null;
+    capturesDir = null; // look again: files may have come or gone
     try {
       libInfo = await api.setLibraryRoot(rootForDir(dir));
       const found = await api.listFolderMedia(dir, settings.s.includeSub);
       if (gen !== openGen) return; // superseded — the newer open owns the view
+      // With the new list, not before it: clearing the dates first sorted the
+      // folder being left all over again. A re-read (after a delete) keeps them,
+      // or everything would fall back to file dates until they came in again.
+      if (!same) captureMap = {};
       items = found;
       folderRefreshKey++;
       writable = await api.folderWritable(dir);
@@ -1408,7 +1434,7 @@
     const order = baseView.filter((i) => i.kind === "image" && !i.missing).slice(0, 600).map((i) => i.path);
     const tier = gridThumbTier;
     setTimeout(() => {
-      if (currentDir === dir) api.warmThumbnails(order, tier);
+      if (gen === openGen) api.warmThumbnails(order, tier);
     }, 500);
     logMem(`open ${basename(dir)} n=${items.length}`);
     refreshTags();
@@ -1504,8 +1530,12 @@
       const res = await api.captureDates(dir, paths);
       if (currentDir !== dir) return;
       const m: Record<string, number> = {};
-      for (const r of res) m[r.path] = r.captured;
-      captureMap = m;
+      let news = false;
+      for (const r of res) {
+        m[r.path] = r.captured;
+        news ||= captureMap[r.path] !== r.captured;
+      }
+      if (news) captureMap = m; // else the order on screen is already right
     } catch {
       capturesDir = null; // allow a retry
     }
@@ -2126,14 +2156,16 @@
     if (viewMode !== "loupe" || !view.length) return;
     const dir = activeIndex >= lastPrefetchIndex ? 1 : -1;
     lastPrefetchIndex = activeIndex;
+    const near: string[] = [];
     const tryAt = (i: number) => {
       const it = view[i];
-      if (it && (it.kind === "image" || it.kind === "raw")) prefetchLoupe(it.path, display.loupeEdge);
+      if (it && (it.kind === "image" || it.kind === "raw")) near.push(it.path);
     };
     for (let k = 1; k <= PREFETCH_AHEAD; k++) tryAt(activeIndex + dir * k);
     // 4K previews are four times the memory, so only the last one stays warm.
     const behind = display.loupeEdge > 1920 ? 1 : PREFETCH_BEHIND;
     for (let k = 1; k <= behind; k++) tryAt(activeIndex - dir * k);
+    prefetchLoupe(near, display.loupeEdge);
   }
   // Fire whenever the active shot or the view changes while in Focus.
   $effect(() => {
@@ -2294,13 +2326,25 @@
     clearTimeout(undoToastTimer);
     undoToastTimer = setTimeout(() => (undoToast = null), 2600);
   }
+  /** The open folder's items at `paths` (indexing the whole folder to find the
+   *  one photo just marked was most of what a keystroke cost). */
+  function itemsByPath(paths: string[]): Map<string, MediaItem> {
+    const want = new Set(paths);
+    const out = new Map<string, MediaItem>();
+    for (const i of items) {
+      if (!want.has(i.path)) continue;
+      out.set(i.path, i);
+      if (out.size === want.size) break;
+    }
+    return out;
+  }
   function snapMarks(ts: MediaItem[]): MarkSnap[] {
     return ts.map((i) => ({ path: i.path, rating: i.rating, label: i.label, flag: i.flag, tags: [...i.tags] }));
   }
   /** Call AFTER a mutation, with the pre-mutation snapshot: pushes an undo entry
    *  (skipping no-ops) and doubles as the action log the user asked for. */
   function commitUndo(label: string, before: MarkSnap[]) {
-    const byPath = new Map(items.map((i) => [i.path, i]));
+    const byPath = itemsByPath(before.map((s) => s.path));
     const after = snapMarks(before.map((s) => byPath.get(s.path)).filter((i): i is MediaItem => !!i));
     if (JSON.stringify(before) === JSON.stringify(after)) return;
     undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "marks", label, before, after }];
@@ -2317,7 +2361,7 @@
   /** Re-apply a snapshot: reconcile each item's marks to it and persist only the
    *  fields that actually differ. Items gone from the open folder are skipped. */
   async function applySnaps(snaps: MarkSnap[]) {
-    const byPath = new Map(items.map((i) => [i.path, i]));
+    const byPath = itemsByPath(snaps.map((s) => s.path));
     let tagsTouched = false;
     for (const s of snaps) {
       const it = byPath.get(s.path);

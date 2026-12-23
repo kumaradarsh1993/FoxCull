@@ -309,9 +309,13 @@ fn materialize(data: &[u8], cand: &Candidate) -> Option<Vec<u8>> {
 /// EXIF IFD (0x8769). A visited-offset set skips repeats (guards against a
 /// cyclic/self-referential chain in a corrupt file) and `MAX_IFDS` bounds the
 /// total work even against an adversarial input.
-fn collect_candidates(data: &[u8], le: bool, ifd0_offset: usize) -> Vec<Candidate> {
+///
+/// `data` may be only the head of the file: the second value is false when part
+/// of the index lay beyond it.
+fn collect_candidates(data: &[u8], le: bool, ifd0_offset: usize) -> (Vec<Candidate>, bool) {
     const MAX_IFDS: usize = 64;
     let mut candidates = Vec::new();
+    let mut complete = true;
     let mut visited: HashSet<usize> = HashSet::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
     queue.push_back(ifd0_offset);
@@ -325,7 +329,10 @@ fn collect_candidates(data: &[u8], le: bool, ifd0_offset: usize) -> Vec<Candidat
         }
         let ifd = match parse_ifd(data, offset, le) {
             Some(i) => i,
-            None => continue,
+            None => {
+                complete = false;
+                continue;
+            }
         };
         if ifd.next != 0 {
             queue.push_back(ifd.next as usize);
@@ -379,7 +386,9 @@ fn collect_candidates(data: &[u8], le: bool, ifd0_offset: usize) -> Vec<Candidat
             if let (Some(offs), Some(cnts)) = (&strip_offsets, &strip_counts) {
                 if !offs.is_empty() && offs.len() == cnts.len() {
                     let first_off = offs[0] as usize;
-                    if data.get(first_off..first_off.saturating_add(2)) == Some(&[0xFF, 0xD8]) {
+                    // Out of reach (only the head was read) is not a "no": whoever
+                    // reads the bytes checks them again.
+                    if data.get(first_off..first_off.saturating_add(2)).map_or(true, |b| b == [0xFF, 0xD8]) {
                         if offs.len() == 1 {
                             candidates.push(Candidate::span(offs[0] as usize, cnts[0] as usize));
                         } else {
@@ -396,14 +405,11 @@ fn collect_candidates(data: &[u8], le: bool, ifd0_offset: usize) -> Vec<Candidat
         }
     }
 
-    candidates
+    (candidates, complete)
 }
 
-/// Extract the largest embedded JPEG preview from a TIFF-based RAW file's raw
-/// bytes. Walks the tagged IFD structure first (see module docs); if that
-/// finds nothing valid, falls back to a brute-force scan for the largest
-/// `FFD8..FFD9` span in the file (≥100 KB, to skip the tiny EXIF thumbnail).
-pub fn best_embedded_preview(data: &[u8]) -> Result<Vec<u8>, String> {
+/// Byte order and the offset of the first directory, or why there is none.
+fn tiff_header(data: &[u8]) -> Result<(bool, usize), String> {
     if data.len() < 8 {
         return Err("file too small to be a TIFF-based RAW".to_string());
     }
@@ -415,12 +421,79 @@ pub fn best_embedded_preview(data: &[u8]) -> Result<Vec<u8>, String> {
     if read_u16_at(data, 2, le) != Some(42) {
         return Err("not a TIFF-based RAW (bad TIFF magic number)".to_string());
     }
-    let ifd0 = match read_u32_at(data, 4, le) {
-        Some(o) => o as usize,
-        None => return Err("truncated TIFF header".to_string()),
-    };
+    let ifd0 = read_u32_at(data, 4, le).ok_or_else(|| "truncated TIFF header".to_string())?;
+    Ok((le, ifd0 as usize))
+}
 
-    let candidates = collect_candidates(data, le, ifd0);
+/// The camera's own JPEG from a RAW file, reading as little as possible: the
+/// index at the start of the file, then only the picture chosen. That is the
+/// smallest one at least `want` pixels long, or the largest there is when `want`
+/// is `u32::MAX` (exports).
+///
+/// A Nikon D5200 NEF is 25 MB and holds a 1620x1080 picture of about 700 KB and
+/// the full 6000x4000 one of 1 to 3 MB. Reading the whole file and taking the
+/// longest stretch that looked like a JPEG was slow, and wrong for one file in
+/// eight: the sensor data had a longer stretch by chance, and the photo never
+/// got a picture at all.
+pub fn read_preview(path: &Path, want: u32) -> Result<Vec<u8>, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if let Some(jpg) = tagged_preview(&mut f, want) {
+        return Ok(jpg);
+    }
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    best_embedded_preview(&data).or_else(|e| {
+        // Not TIFF-based (Fuji RAF, Panasonic RW2, Olympus ORF).
+        media::largest_embedded_jpeg(&data).map(|j| j.to_vec()).ok_or(e)
+    })
+}
+
+fn tagged_preview<R: std::io::Read + std::io::Seek>(f: &mut R, want: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    /// No preview comes near this; a damaged length must not fill the memory.
+    const MAX_PREVIEW: usize = 128 * 1024 * 1024;
+    let mut head = Vec::new();
+    f.by_ref().take(media::RAW_HEAD).read_to_end(&mut head).ok()?;
+    let (le, ifd0) = tiff_header(&head).ok()?;
+    let (mut found, complete) = collect_candidates(&head, le, ifd0);
+    let largest = want == u32::MAX;
+    if largest && !complete {
+        return None;
+    }
+    found.sort_by_key(|c| c.approx_len);
+    if largest {
+        found.reverse();
+    }
+    for c in &found {
+        if c.approx_len > MAX_PREVIEW {
+            continue;
+        }
+        let pieces: &[(usize, usize)] = match &c.source {
+            PreviewSource::Span(at, len) => &[(*at, *len)],
+            PreviewSource::Strips(p) => p,
+        };
+        let mut jpg = Vec::with_capacity(c.approx_len);
+        let read = pieces.iter().all(|(at, len)| {
+            f.seek(std::io::SeekFrom::Start(*at as u64)).is_ok()
+                && f.by_ref().take(*len as u64).read_to_end(&mut jpg).is_ok_and(|n| n == *len)
+        });
+        // Drop the padding some cameras count into the length.
+        let Some(end) = jpg.windows(2).rposition(|w| w == [0xFF, 0xD9]) else { continue };
+        jpg.truncate(end + 2);
+        let Some((w, h)) = media::jpeg_size(&jpg).filter(|_| read) else { continue };
+        if largest || w.max(h) >= want {
+            return Some(jpg);
+        }
+    }
+    None
+}
+
+/// Extract the largest embedded JPEG preview from a TIFF-based RAW file's raw
+/// bytes. Walks the tagged IFD structure first (see module docs); if that
+/// finds nothing valid, falls back to a brute-force scan for the largest
+/// `FFD8..FFD9` span in the file (≥100 KB, to skip the tiny EXIF thumbnail).
+pub fn best_embedded_preview(data: &[u8]) -> Result<Vec<u8>, String> {
+    let (le, ifd0) = tiff_header(data)?;
+    let (candidates, _) = collect_candidates(data, le, ifd0);
     let mut best: Option<Vec<u8>> = None;
     for cand in &candidates {
         if let Some(bytes) = materialize(data, cand) {
@@ -491,8 +564,7 @@ pub struct RawPreviewInfo {
 #[tauri::command]
 pub fn raw_embedded_probe(path: String) -> Result<RawPreviewInfo, String> {
     let src = Path::new(&path);
-    let data = std::fs::read(src).map_err(|e| format!("read {path}: {e}"))?;
-    let jpg = best_embedded_preview(&data)?;
+    let jpg = read_preview(src, u32::MAX).map_err(|e| format!("read {path}: {e}"))?;
     let (w, h) =
         image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
             .into_dimensions()
@@ -515,8 +587,7 @@ pub fn raw_embedded_probe(path: String) -> Result<RawPreviewInfo, String> {
 /// way (`embed_icc` is a no-op for the verbatim path — nothing to add, the
 /// bytes already have whatever profile the camera embedded).
 fn export_one_raw(src: &Path) -> Result<PathBuf, String> {
-    let data = std::fs::read(src).map_err(|e| format!("read: {e}"))?;
-    let jpg = best_embedded_preview(&data)?;
+    let jpg = read_preview(src, u32::MAX)?;
     let o = media::orientation(src);
 
     let stem = src
@@ -654,12 +725,15 @@ mod tests {
     }
 
     /// A minimal but complete `FFD8 .. FFD9` JPEG stream of exactly `len`
-    /// bytes (filler in between) — enough to exercise the SOI/EOI validation
-    /// without a real JPEG encoder.
+    /// bytes (a size header, then filler) — enough to exercise the SOI/EOI and
+    /// size checks without a real JPEG encoder.
     fn fake_jpeg(len: usize) -> Vec<u8> {
+        sized_jpeg(len, 1620, 1080)
+    }
+    fn sized_jpeg(len: usize, w: u16, h: u16) -> Vec<u8> {
         let mut v = vec![0u8; len];
-        v[0] = 0xFF;
-        v[1] = 0xD8;
+        v[..9].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, (h >> 8) as u8, h as u8]);
+        v[9..11].copy_from_slice(&w.to_be_bytes());
         let n = v.len();
         v[n - 2] = 0xFF;
         v[n - 1] = 0xD9;
@@ -712,6 +786,50 @@ mod tests {
         buf[jpeg_off_ptr_pos..jpeg_off_ptr_pos + 4].copy_from_slice(&le_u32(jpeg_offset));
         buf.extend_from_slice(jpeg);
         buf
+    }
+
+    /// Two pictures as a NEF has them (each directory points to the next), then
+    /// sensor data holding a longer stretch that only looks like a JPEG: the
+    /// layout that left one photo in eight without a picture.
+    fn nef_with_a_decoy(small: &[u8], full: &[u8]) -> Vec<u8> {
+        let ifd = |off: u32, len: u32, next: u32| {
+            let mut v = le_u16(2).to_vec();
+            for (tag, val) in [(0x0201u16, off), (0x0202, len)] {
+                v.extend_from_slice(&le_u16(tag));
+                v.extend_from_slice(&le_u16(4));
+                v.extend_from_slice(&le_u32(1));
+                v.extend_from_slice(&le_u32(val));
+            }
+            v.extend_from_slice(&le_u32(next));
+            v
+        };
+        let (one, two) = (8u32, 8 + 30);
+        let small_at = two + 30;
+        let full_at = small_at + small.len() as u32;
+        let mut b = b"II".to_vec();
+        b.extend_from_slice(&le_u16(42));
+        b.extend_from_slice(&le_u32(one));
+        b.extend(ifd(full_at, full.len() as u32, two));
+        b.extend(ifd(small_at, small.len() as u32, 0));
+        b.extend_from_slice(small);
+        b.extend_from_slice(full);
+        b.extend_from_slice(&[0xFF, 0xD8]);
+        b.extend(std::iter::repeat(0x55u8).take(full.len() * 3));
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    #[test]
+    fn reads_only_the_picture_it_needs() {
+        let (small, full) = (sized_jpeg(60_000, 1620, 1080), sized_jpeg(900_000, 6000, 4000));
+        let nef = nef_with_a_decoy(&small, &full);
+        let get = |want| tagged_preview(&mut std::io::Cursor::new(&nef), want);
+        assert_eq!(get(320), Some(small.clone()));
+        assert_eq!(get(1920), Some(full.clone()));
+        assert_eq!(get(u32::MAX), Some(full.clone()));
+        assert_eq!(get(9000), None, "nothing that large: the caller reads the rest");
+        // The stretch that only looks like a JPEG has no size, so it is no picture.
+        assert_eq!(media::largest_embedded_jpeg(&nef), Some(&full[..]));
     }
 
     #[test]

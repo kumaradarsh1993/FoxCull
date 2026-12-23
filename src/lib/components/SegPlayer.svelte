@@ -82,6 +82,10 @@
   function onMeta() {
     if (!video) return;
     if (Number.isFinite(video.duration)) metaDur = video.duration;
+    if (video.videoWidth === 0) {
+      failed = true; // sound only: no decoder for its picture (see Loupe's onMeta)
+      return;
+    }
     seek(firstIn);
   }
 

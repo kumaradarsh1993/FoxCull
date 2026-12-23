@@ -1,26 +1,32 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Second screen: the picture on one monitor, the library on the other
+## Faster and sharper, with a few old bugs gone
 
-- **Press S, or the new button at the top right.** The photo or video you're on fills your
-  larger monitor, and the library moves to the other one with its grid, folders, filmstrip
-  and marks. Press S again and everything goes back where it was.
-- **A video's controls are on the library's side**: play, a bar to scrub with, the time and
-  your in and out points. Double-click a clip to play it on the big screen.
-- **Every shortcut works from either window**, so it doesn't matter which one you clicked
-  last. Stars, colours, pick and reject show briefly on the big picture as you set them.
-- **Swap screens** exchanges the two. **F** turns the big picture into an ordinary window you
-  can move and resize, and back. With one screen connected, it opens as a window.
-- Unplug the monitor and the mode ends by itself.
+Nothing new to learn here. This build is the result of measuring FoxCull with real photos and
+videos on both a laptop screen and a 4K monitor.
 
-## Compare 2 to 4 shots side by side
+**Bugs fixed**
 
-- Select two to four and press **C** (or right-click). They fill the second screen, or the
-  library when you have one screen, in whichever arrangement shows them largest; four
-  landscape photos make a 2x2.
-- The arrow keys move between them. Stars, colours, pick and reject go only to the outlined
-  one. Esc goes back.
+- **Some RAW photos never showed a picture.** In a test set it was 3 out of 24. They all do now,
+  and exporting them to JPEG works too.
+- **A full folder could open as "No photos or videos in this folder"** if something else was
+  running in the background, such as "Build previews".
+- **Very old phone videos played their sound over a frozen picture.** FoxCull now offers to make
+  a playable copy, and small clips are no longer enlarged on the way.
+- **"Play segments" stops exactly at each out point.** It could run up to a quarter of a second
+  over.
+- Dragging the timeline of an HDR clip no longer sticks for a moment the first time.
 
-Everything from the previous build (4K previews, FoxCull reopening where you left it, and the
-Windows freeze in Edit, Merge and Reel) is in this one too.
+**Faster**
+
+- **RAW folders:** FoxCull was reading each 25 MB file three times. It now reads about 1 MB, which
+  matters most on an external drive or a card.
+- **Moving through photos in Focus** is about three times quicker on a 4K screen when you go
+  faster than the previews are made. Letting go of the arrow key stops the leftover work at once.
+- **Big folders:** opening and grouping thousands of photos takes a fraction of the time.
+- **HEIC photos** appear in the grid sooner.
+- **Idle means idle.** FoxCull no longer uses the processor when you aren't touching it.
+
+**Sharper:** the large previews in Focus are closer to the original photo, and slightly smaller on
+disk. Each one is remade the first time you open that photo again.

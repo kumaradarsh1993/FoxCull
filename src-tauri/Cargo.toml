@@ -31,8 +31,14 @@ serde_json = "1"
 # Culling catalog (ratings/labels/reject flags). Bundled SQLite — no system dep.
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-# Thumbnail decode/resize/encode. Default features cover jpeg/png/tiff/webp.
-image = "0.25"
+# Reading photos. Only the formats `media::classify` calls images: the default
+# set also builds an AV1 encoder and an OpenEXR reader nothing here uses, which
+# were the slowest crates in the whole build.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff", "gif"] }
+# Shrinking and saving previews with the CPU's vector instructions (pure Rust).
+# A 4K preview costs a third of what it did on `image`'s own versions.
+fast_image_resize = "5"
+jpeg-encoder = { version = "0.6", features = ["simd"] }
 # Direct JPEG decoder with DCT-scaled (1/2, 1/4, 1/8) decoding — the perf
 # centerpiece: a 50MP phone JPEG decoded at 1/8 does ~64x less IDCT work, so
 # grid thumbnails on the user's Samsung library go from ~120ms to a few ms.
@@ -89,22 +95,12 @@ tauri-plugin-single-instance = "2"
 panic = "abort"
 codegen-units = 16
 lto = "thin"
-opt-level = "s"
+# Built for speed, not size. This was "s" with the image crates overridden to 3,
+# but their hot loops are generic code, so they are compiled into THIS crate and
+# the override missed them: decoding was 15-20 % slower than it needed to be. The
+# app's size is 95 % ffmpeg, so "s" saved nothing anyone could notice.
+opt-level = 3
 strip = true
-
-# The shipped build is opt-level="s" (size) everywhere EXCEPT the image-decode
-# hot path — those crates get full speed optimization so thumbnail/preview decode
-# is as fast in the release binary as it is in dev. Mirrors the dev overrides.
-[profile.release.package.image]
-opt-level = 3
-[profile.release.package.jpeg-decoder]
-opt-level = 3
-[profile.release.package.zune-jpeg]
-opt-level = 3
-[profile.release.package.zune-core]
-opt-level = 3
-[profile.release.package.png]
-opt-level = 3
 
 # `tauri dev` builds Rust unoptimized, which makes image decode/resize 30-50x
 # slower (~5.7s per 12MP thumbnail observed). Optimize ONLY the image-decoding
@@ -120,5 +116,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.png]
 opt-level = 3
-[profile.dev.package.exr]
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+[profile.dev.package.jpeg-encoder]
 opt-level = 3

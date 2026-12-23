@@ -64,7 +64,8 @@ pub fn poster_hires_path(cache_dir: &Path, src: &Path) -> PathBuf {
 }
 
 /// Extract one frame `at_s` seconds in, scaled to fit a `box_px` box, and write
-/// it to `out`. Idempotent. Works for any codec the bundled ffmpeg supports —
+/// it to `out` (a temporary path: `-f image2` because its extension says
+/// nothing). Works for any codec the bundled ffmpeg supports —
 /// crucially including HEVC (the Osmo Pocket 3 footage the webview can't
 /// decode).
 ///
@@ -83,9 +84,6 @@ pub fn make_poster(
     box_px: u32,
     at_s: f64,
 ) -> Result<(), String> {
-    if out.exists() {
-        return Ok(());
-    }
     // q:v 3 keeps the still crisp — the previous default quantizer made the
     // Focus/full-screen first frame look pixelated even at full resolution.
     //
@@ -115,7 +113,7 @@ pub fn make_poster(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-ss", &format!("{at_s:.3}"), "-skip_frame", "nokey", "-i"])
         .arg(src)
-        .args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-y"])
+        .args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "-update", "1", "-y"])
         .arg(out)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -135,7 +133,7 @@ pub fn make_poster(
         let mut cmd2 = Command::new(ffmpeg);
         cmd2.args(["-v", "error", "-i"])
             .arg(src)
-            .args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-y"])
+            .args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "-update", "1", "-y"])
             .arg(out)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -231,10 +229,26 @@ pub fn trim(
 /// tile-stitch graph and is equally fine for single-tile HEIFs.
 pub fn decode_still(ffmpeg: &Path, src: &Path, out: &Path, max: u32) -> Result<(), String> {
     let fc = format!("scale=w={max}:h={max}:force_original_aspect_ratio=decrease");
+    still_with(ffmpeg, src, out, &["-filter_complex", &fc])
+}
+
+/// The small picture a phone stores beside the photo in a HEIC (`item` is its
+/// number, from `media::heif_thumbnail_item`), instead of all of the photo's
+/// tiles: a grid thumbnail in about a quarter of the time. Never enlarged, so
+/// the caller can see from the result whether it was big enough.
+pub fn decode_still_thumb(ffmpeg: &Path, src: &Path, out: &Path, max: u32, item: u32) -> Result<(), String> {
+    let map = format!("0:i:{item}");
+    let vf = format!("scale=w='min({max},iw)':h='min({max},ih)':force_original_aspect_ratio=decrease");
+    still_with(ffmpeg, src, out, &["-map", &map, "-vf", &vf])
+}
+
+fn still_with(ffmpeg: &Path, src: &Path, out: &Path, pick: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-i"])
         .arg(src)
-        .args(["-frames:v", "1", "-filter_complex", &fc, "-q:v", "3", "-y"])
+        .args(["-frames:v", "1"])
+        .args(pick)
+        .args(["-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "-update", "1", "-y"])
         .arg(out)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -316,7 +330,9 @@ pub fn ensure_proxy(
         .args([
             "-map", "0:v:0", "-map", "0:a:0?",
             "-vf",
-            "scale=w=1920:h=1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            // `min`: a 640x480 clip from an old phone used to be blown up to
+            // 1920x1440, nine times the work and the disk space.
+            "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k",
@@ -369,7 +385,7 @@ pub fn ensure_poster(cache_dir: &Path, ffmpeg: Option<&Path>, src: &Path) -> Res
     }
     let ff = ffmpeg.ok_or("ffmpeg not available")?;
     // ~1 s in: a representative tile, since frame 0 is often black.
-    make_poster(ff, src, &out, 480, 1.0)?;
+    crate::thumbs::build_file(&out, |tmp| make_poster(ff, src, tmp, 480, 1.0))?;
     Ok(out)
 }
 
@@ -386,7 +402,7 @@ pub fn ensure_poster_hires(
         return Ok(out);
     }
     let ff = ffmpeg.ok_or("ffmpeg not available")?;
-    make_poster(ff, src, &out, 1280, 0.0)?;
+    crate::thumbs::build_file(&out, |tmp| make_poster(ff, src, tmp, 1280, 0.0))?;
     Ok(out)
 }
 

@@ -273,18 +273,27 @@ class Pad {
     };
   }
 
-  /** Install the page's dispatcher and start polling. Idempotent. */
+  /** Install the page's dispatcher. Idempotent.
+   *
+   *  Reading a pad means asking on every frame, but only while there is one:
+   *  this loop used to run for everybody, all day, and a page that asks for
+   *  frames never lets the graphics chip rest. The browser announces a pad when
+   *  a button on it is first pressed, which is also the first time we could see
+   *  it anyway. */
   start(handler: PadHandler) {
     this.handler = handler;
-    if (this.raf) return;
-    const tick = () => {
-      this.raf = requestAnimationFrame(tick);
-      this.poll();
-    };
-    this.raf = requestAnimationFrame(tick);
+    window.addEventListener("gamepadconnected", this.wake);
+    this.wake(); // one that is connected already
   }
+  private wake = () => {
+    if (!this.raf) this.raf = requestAnimationFrame(this.tick);
+  };
+  private tick = () => {
+    this.raf = this.poll() ? requestAnimationFrame(this.tick) : 0;
+  };
 
   stop() {
+    window.removeEventListener("gamepadconnected", this.wake);
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.handler = null;
@@ -311,7 +320,8 @@ class Pad {
     return out;
   }
 
-  private poll() {
+  /** Handle one frame of input. False when no pad is connected. */
+  private poll(): boolean {
     const pads = typeof navigator !== "undefined" && navigator.getGamepads ? navigator.getGamepads() : [];
     let gp: Gamepad | null = null;
     for (const p of pads) {
@@ -327,7 +337,7 @@ class Pad {
       }
       this.prev.clear();
       if (this.pressedNow.length) this.pressedNow = [];
-      return;
+      return false;
     }
     if (!this.connected) {
       this.connected = true;
@@ -336,7 +346,7 @@ class Pad {
     if (!settings.s.padEnabled && !this.captureCb) {
       this.prev.clear();
       if (this.pressedNow.length) this.pressedNow = [];
-      return;
+      return true;
     }
 
     const now = performance.now();
@@ -385,6 +395,7 @@ class Pad {
     if (held.length !== this.pressedNow.length || held.some((v, i) => v !== this.pressedNow[i])) {
       this.pressedNow = held;
     }
+    return true;
   }
 }
 

@@ -40,6 +40,9 @@
   let sentAt = 0;
   let pos = $derived(drag ?? (live && live.dur > 0 ? live.cur / live.dur : 0));
 
+  // The position arrives four times a second: glide between, as in Focus.
+  let gliding = $derived(!!live && !live.paused && drag == null);
+
   function frac(e: PointerEvent) {
     const r = trackEl!.getBoundingClientRect();
     return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
@@ -90,8 +93,8 @@
         {/each}
         {#if live.open != null}<div class="openIn" style="left:{(live.open / live.dur) * 100}%"></div>{/if}
       {/if}
-      <div class="done" style="width:{pos * 100}%"></div>
-      <div class="knob" style="left:{pos * 100}%"></div>
+      <div class="done" class:glide={gliding} style="width:{pos * 100}%"></div>
+      <div class="knob" class:glide={gliding} style="left:{pos * 100}%"></div>
     </div>
   {:else}
     <span class="hint">
@@ -212,6 +215,8 @@
     inset-inline: 0;
     background: color-mix(in srgb, var(--text-faint) 32%, transparent);
   }
+  .glide { transition: left 260ms linear, width 260ms linear; }
+  @media (prefers-reduced-motion: reduce) { .glide { transition: none; } }
   .done {
     left: 0;
     background: var(--accent);

@@ -1,5 +1,22 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 — second pass: performance and old bugs (nightly.18)
+
+Ledger: `docs/changes/2026-12-24-second-pass-performance.md` (17 findings with
+their numbers). Stable waits for the owner's word.
+
+- **RAW pictures come from `raw::read_preview`,** never from scanning the file.
+  EXIF of a RAW goes through `media::read_exif`, which reads only its head.
+- **Every cache file is built through `thumbs::build_file`** (built once,
+  renamed when complete). Changing how Focus previews are made means raising
+  `FOCUS_RENDER`.
+- `scan_gen` cancels folder scans, `warm_gen` everything else. Don't merge them.
+- A clip whose `videoWidth` is 0 at `loadedmetadata` has no decodable picture;
+  the element reports no error.
+- NVENC in the bundled ffmpeg needs NVIDIA driver 610 since the December builds;
+  the owner's GTX 1070 has 582.28, so exports there fall back to the CPU. Next
+  up: pin ffmpeg 8.1 in `release.yml`.
+
 ## 2026-12-23 (later) — second screen and compare (nightly.17)
 
 Ledger: `docs/changes/2026-12-23-second-screen.md`. S puts the active item on

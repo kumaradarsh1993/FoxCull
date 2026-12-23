@@ -1053,3 +1053,14 @@ stays on the laptop; press it again and both go back. The library stayed the
 one place that decides anything, which kept every shortcut working from either
 window. Compare came with it: two to four shots side by side, marks going to
 the outlined one.
+
+## 2026-12-24 — measuring instead of guessing
+
+The owner liked the redesign and the two screens, and asked for a second pass:
+the engine, the bugs, "try playing videos and all". FoxCull was run against
+copies of their own files on both screens with a stopwatch on everything. The
+stopwatch found the slow parts, but it was the readings that made no sense that
+found the bugs. A photo that never appeared turned out to be one RAW file in
+eight, invisible for months because nothing said so. A video that was "playing"
+with a width of zero was an old phone clip whose sound ran over a still. RAW
+files were being read three times over; now they're read once, and barely.

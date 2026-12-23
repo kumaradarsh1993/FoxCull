@@ -58,7 +58,7 @@ by hand.
 | Artifact | File | Built by | Size | Purpose |
 |---|---|---|---|---|
 | Image/RAW thumbnail | `<hash>.jpg` (one per requested tier) | `thumbs::ensure` | 192 / 320 / 480 / 640 px long edge, by tile size × the window's scale (`thumbTier`) | grid + filmstrip tiles |
-| Image/RAW Focus preview | `<hash>.jpg` at tier 1920 or 3840 | `thumbs::ensure` | 1920 px; 3840 when the window's long edge exceeds 2208 device px (`display.loupeEdge`). Never larger than the photo | Focus/full-screen picture |
+| Image/RAW Focus preview | `<hash>.jpg` at tier 1920 or 3840; the hash also takes `FOCUS_RENDER`, a number that says how it was made | `thumbs::ensure` | 1920 px; 3840 when the window's long edge exceeds 2208 device px (`display.loupeEdge`). Never larger than the photo | Focus/full-screen picture |
 | Video poster (grid) | `v<hash>.jpg` | `video::ensure_poster` | 480 px box | grid + filmstrip video tiles |
 | Video poster (Focus) | `w<hash>.jpg` | `video::ensure_poster_hires` | 1280 px box | Focus first frame before playback |
 | **Scrub sprite** | `f<hash>.jpg` + `f<hash>.json` | `video::ensure_filmstrip` | 10 cols × 240 px tiles, 16–48 frames | grid/Focus **fallback only** when live decode cannot take the clip |
@@ -66,6 +66,30 @@ by hand.
 | ~~Hover scrub strip~~ (legacy) | `s<hash>.jpg` + `s<hash>.json` | `video::ensure_scrubstrip` | 8 cols × 160 px tiles, 12–40 frames | read-only: still painted if cached, never built |
 | H.264 proxy | `p<hash>.mp4` | `video::ensure_proxy` | ≤1920 long edge, CRF 22 | clips the webview cannot decode |
 | Video length | catalog table `durations` (rel, seconds, mtime, size), not a cache file | `video_durations` → `video::mp4_duration` (MP4/MOV header: a few small reads, ~0.4 ms per 4 GB Osmo clip) or the ffmpeg banner for other containers | one row per clip | grid length badge, multi-selection total, merge dialog. Fetched on folder open in batches of 64 on the warm pool; validated by (mtime, size) like `captures` |
+
+**How a picture is made (changed 2026-12-24).** Tiles: the DCT-scaled decoder,
+or the camera's embedded thumbnail up to 512 px. Focus previews: the whole photo
+is decoded (up to 40 MP; larger ones stay on the scaled decoder, a 200 MP photo
+is 600 MB of pixels), then shrunk with `fast_image_resize` and saved with
+`jpeg-encoder`, both using the CPU's vector instructions. Six 4K previews at a
+time went from 1,224 to 388 ms each, and against a careful shrink of the original
+they went from 33 to 43 dB. `FOCUS_RENDER` = 2 gives every photo a fresh preview
+the next time it is opened; `ensure` deletes the one it replaces, and
+`cache_files_for` lists the old names too (`retired_paths`).
+
+**What is read from the original.** RAW: the first 512 KB (index and EXIF), then
+one embedded picture: the smallest that covers the size asked for, so a tile from
+a D5200 NEF reads about 1 MB of 25 (`raw::read_preview`). HEIC tiles up to 512 px:
+only the small picture stored beside the photo (`media::heif_thumbnail_item`),
+when it fills at least 75 % of the tile.
+
+**Every file is built once and appears complete (2026-12-24).** All image and
+poster builds go through `thumbs::build_file`: a second request for a file that
+is being built waits for it, and the build writes a `.part` that is renamed at
+the end. Before, stepping onto a photo whose preview was being prefetched
+decoded it again from zero, and an ffmpeg-made file (HEIC, posters) could be
+opened half-written or stay broken after a crash. A thread that is already
+building never waits (rayon can hand it a second file mid-decode).
 
 **One sprite, not two (changed 2026-07-21).** The grid tile and the Focus
 timeline used to build *different* sprite sheets from the same clip. That was
@@ -97,7 +121,7 @@ the "trigger" column as the *complete* list — nothing else builds these.
 | Image thumbnail | a grid/strip cell becomes visible | on-demand, viewport-bounded |
 | Image thumbnail | folder open → `warm_thumbnails(heavy=false)` | images only, first `WARM_CAP` = 600 |
 | Focus preview | entering Focus on that item | on-demand |
-| Focus preview | Focus prefetch: 3 ahead / 2 behind (1 behind at 3840), biased by travel direction | images + RAW only |
+| Focus preview | Focus prefetch: 3 ahead / 2 behind (1 behind at 3840), biased by travel direction, nearest first | images + RAW only. Each step drops the waiting ones that are no longer near (`prefetchLoupe`) |
 | Focus preview, RAW thumbnail, video poster | **Prepare this folder** (Settings → Speed & storage, or folder right-click; was the toolbar's Prepare until 2026-10-04) (`heavy=true`) | explicit user-requested bulk pass; no sprites |
 | Video poster (grid) | a video cell becomes visible | on-demand |
 | Video poster (Focus) | opening a video in Focus | on-demand |
@@ -259,12 +283,13 @@ Consequences for anyone optimising this next:
 | Warm pool threads | `(cores / 4).clamp(1, 2)` | `commands.rs::warm_threads` | shallow read queue on HDD, still uses both heads of an SSD; never monopolizes cores the foreground needs |
 | Warm batch cap | `WARM_CAP` = 600 | `commands.rs` | a folder-open warm can't become an unbounded job |
 | Frontend decode slots | `MAX_INFLIGHT` = 6 | `thumbnail-loader.ts` | enough to fill a viewport, gentle on a USB SSD |
+| Focus previews being built ahead | `MAX_PREVIEW_INFLIGHT` = 3 | `thumbnail-loader.ts` | six at once made each take six times as long, the one just stepped onto included |
 | Frontend queue order | **LIFO**, O(1) cancellation, 240 live max | `thumbnail-loader.ts` | the most recently requested cell is the one on screen now; stale priority entries are tombstones and compacted |
 | Frontend dispatch pace | max 12 starts / animation frame | `thumbnail-loader.ts::schedulePump` | cached hits also assign `<img src>`; pacing prevents a settle from becoming one long JS task |
 | Sprite builds | 1 at a time process-wide | `video.rs::SPRITE_BUILD_LOCK` | a second hover queues instead of racing for the disk |
 | Frames per sprite build | `sprite_parallel()` = `(cores/3).clamp(2,4)` | `video.rs` | measured, see §5.1 — this work is CPU-bound, not I/O-bound |
 | Proxy transcodes | 1 at a time | `video.rs::PROXY_LOCK` | two would thrash the disk and halve both |
-| Warm Focus previews held in JS | `LOUPE_RETAIN` = 6 | `thumbnail-loader.ts` | ~66 MB ceiling; grid bitmaps are deliberately **not** pinned |
+| Warm Focus previews held in JS | `loupeRetain(edge)`: 6 at 1920, 4 at 3840 | `thumbnail-loader.ts` | ~66 / ~160 MB ceiling; grid bitmaps are deliberately **not** pinned |
 | Resolved-URL memo | `MEMO_CAP` = 4000 | `thumbnail-loader.ts` | bounds a long session |
 
 **Cancellation points** (all of these abandon in-flight work):
@@ -273,6 +298,11 @@ folder switch (`resetThumbs` → `cancelAllSprites`), entering Focus
 (`cancelWarm`), disposing files (`cancelAllSprites` + `cancelWarm`, then a
 350 ms drain so no ffmpeg still holds a handle), and a newer warm generation
 superseding an older one.
+
+**A folder scan is cancelled by a newer folder open and by nothing else**
+(`scan_gen`). It shared `warm_gen` until 2026-12-24, so a warm-up starting,
+entering Focus, a timeline drag or each batch of "Build previews" could cancel a
+scan in progress, and the folder came up as empty.
 
 **Fast-scroll contract (changed 2026-08-03).** A fast fling defers new tile
 dispatch; pass-through items do no image/decode work. Cancellation removes old
@@ -286,7 +316,7 @@ Virtualization keeps ~2 screens of `<img>` alive and the browser evicts as it
 sees fit; scroll-back is fast because the asset URL is still in the WebView's
 resource cache. An earlier build pinned a large LRU of decoded bitmaps (~350 MB)
 and that is what produced the "progressively worse, then not responding" bug.
-Only Focus previews are pinned, and only 6 of them.
+Only Focus previews are pinned, and only 6 of them (4 at 3840).
 
 ---
 
@@ -404,7 +434,8 @@ limits:
   sprite_builds_concurrent: 1
   sprite_frames_concurrent: "(cores/3).clamp(2,4)"
   proxy_concurrent: 1
-  loupe_bitmaps_pinned: 6
+  focus_previews_building_ahead: 3
+  loupe_bitmaps_pinned: {1920: 6, 3840: 4}
   grid_bitmaps_pinned: 0
 cancel_on:
   [folder_switch, enter_focus, timeline_drag_start, dispose_files, newer_warm_generation]

@@ -131,6 +131,7 @@ pub fn run() {
                 recycle_dir: Mutex::new(recycle_dir),
                 ffmpeg: video::ffmpeg_path(),
                 warm_gen: Arc::new(AtomicU64::new(0)),
+                scan_gen: Arc::new(AtomicU64::new(0)),
                 export_gen: Arc::new(AtomicU64::new(0)),
             });
 

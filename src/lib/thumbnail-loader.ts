@@ -32,6 +32,17 @@ const MAX_INFLIGHT = 6; // parallel decodes — enough to fill a viewport, gentl
 // image thumbnail. Six concurrent ffmpeg processes made video-grid scrolling
 // hitch even though every command was correctly off the UI thread.
 const MAX_HEAVY_INFLIGHT = 2;
+// Focus previews built ahead of time. Six 4K ones at once made each take six
+// times as long, including the one you had just stepped onto.
+const MAX_PREVIEW_INFLIGHT = 3;
+/** What kind of work a request is; each kind but `light` has its own limit. */
+type Lane = "light" | "heavy" | "preview";
+const laneCap: Record<Lane, number> = {
+  light: MAX_INFLIGHT,
+  heavy: MAX_HEAVY_INFLIGHT,
+  preview: MAX_PREVIEW_INFLIGHT,
+};
+const laneBusy: Record<Lane, number> = { light: 0, heavy: 0, preview: 0 };
 const MEMO_CAP = 4000; // bound the URL cache so a long session can't grow it unbounded
 
 const memo = new Map<string, string>(); // key -> asset url (LRU, bounded)
@@ -40,7 +51,7 @@ const stripMemo = new Map<string, FilmstripInfo>(); // key -> filmstrip geometry
 const stripPending = new Map<string, Promise<FilmstripInfo | null>>();
 type QItem = {
   key: string;
-  heavy: boolean;
+  lane: Lane;
   run: () => void;
   drop: () => void;
   revision: number;
@@ -77,7 +88,6 @@ function trimQueue() {
   if (queue.length > MAX_QUEUE_STORAGE) compactQueue();
 }
 let inflight = 0;
-let heavyInflight = 0;
 let generation = 0;
 
 // A cached hit still resolves a promise and changes an <img src>, so it counts
@@ -99,7 +109,7 @@ function takeRunnable(): QItem | null {
       queue.splice(i, 1);
       continue;
     }
-    if (item.heavy && heavyInflight >= MAX_HEAVY_INFLIGHT) continue;
+    if (laneBusy[item.lane] >= laneCap[item.lane]) continue;
     queue.splice(i, 1);
     queued.delete(item.key);
     return item;
@@ -117,7 +127,7 @@ function schedulePump() {
     while (dispatched < MAX_DISPATCH_PER_FRAME && inflight < MAX_INFLIGHT && queued.size > 0) {
       const next = takeRunnable();
       if (!next) {
-        // The remaining work is heavy and already at its own concurrency cap.
+        // The remaining work is of a kind already at its own concurrency cap.
         // Its completion callback will wake the pump; do not scan again every
         // animation frame while video posters or filmstrips are still decoding.
         return;
@@ -315,7 +325,7 @@ export function loaderStats() {
     queue: queued.size,
     queueStorage: queue.length,
     inflight,
-    heavyInflight,
+    heavyInflight: laneBusy.heavy,
   };
 }
 
@@ -329,11 +339,24 @@ export function loaderStats() {
 const loupeRetain = (edge: number) => (edge > 1920 ? 4 : 6);
 const loupeDecoded = new Map<string, HTMLImageElement>(); // edge:path -> decoded image (LRU)
 const loupeInflight = new Set<string>(); // edge:path currently being prefetched
+let loupeWanted = new Set<string>(); // edge:path around the photo on screen now
 
-/** Pre-generate + pre-decode the large Focus preview for `path` at `edge` (the
- *  window's `display.loupeEdge`), and keep it warm. Cheap to call repeatedly
- *  (deduped + memoized). Images/RAW only. */
-export function prefetchLoupe(path: string, edge: number): void {
+/** Pre-generate + pre-decode the large Focus previews around the photo on
+ *  screen, `paths` in the order they'll be needed, at `edge` (the window's
+ *  `display.loupeEdge`), and keep them warm. Images/RAW only.
+ *
+ *  Anything still waiting from an earlier call and no longer wanted is dropped:
+ *  holding an arrow key through a folder used to leave a preview build behind
+ *  for every photo you passed, and the computer worked them off for ten seconds
+ *  and more after you had stopped. */
+export function prefetchLoupe(paths: string[], edge: number): void {
+  loupeWanted = new Set(paths.map((p) => `${edge}:${p}`));
+  for (const id of loupeInflight) if (!loupeWanted.has(id)) cancel(`loupe:${id}`);
+  // The queue serves the newest request first, so ask for the nearest last.
+  for (let i = paths.length - 1; i >= 0; i--) prefetchOne(paths[i], edge);
+}
+
+function prefetchOne(path: string, edge: number): void {
   const id = `${edge}:${path}`;
   const have = loupeDecoded.get(id);
   if (have) {
@@ -343,9 +366,11 @@ export function prefetchLoupe(path: string, edge: number): void {
   }
   if (loupeInflight.has(id)) return;
   loupeInflight.add(id);
-  enqueue(`loupe:${id}`, () => api.loupeSrc(path, edge))
+  enqueue(`loupe:${id}`, () => api.loupeSrc(path, edge), "preview")
     .then((url) => {
-      if (!url) return;
+      // Finished too late to be next to anything: the file is made, which is
+      // what costs time, but it must not push out a picture that's needed.
+      if (!url || !loupeWanted.has(id)) return;
       const img = new Image();
       img.decoding = "async";
       img.src = url;
@@ -361,7 +386,7 @@ export function prefetchLoupe(path: string, edge: number): void {
 
 /** Shared queue/dedup/cap machinery. `fetchFsPath` resolves to a filesystem path
  *  the backend produced; we convert it to an asset URL and memoize it. */
-function enqueue(key: string, fetchFsPath: () => Promise<string>, heavy = false): Promise<string | null> {
+function enqueue(key: string, fetchFsPath: () => Promise<string>, lane: Lane = "light"): Promise<string | null> {
   // A memo hit normally resolves instantly — but NOT during a fast scroll, where
   // instant resolution can still create an unbounded main-thread src/decode
   // burst. When scrolling, fall through to the queue so it is held until settle;
@@ -386,7 +411,7 @@ function enqueue(key: string, fetchFsPath: () => Promise<string>, heavy = false)
   pending.set(key, promise);
   const item: QItem = {
     key,
-    heavy,
+    lane,
     revision: 0,
     run: () => {
       if (myGen !== generation) {
@@ -405,7 +430,7 @@ function enqueue(key: string, fetchFsPath: () => Promise<string>, heavy = false)
         return;
       }
       inflight++;
-      if (heavy) heavyInflight++;
+      laneBusy[lane]++;
       fetchFsPath()
         .then((fsPath) => {
           const url = api.fileSrc(fsPath);
@@ -415,7 +440,7 @@ function enqueue(key: string, fetchFsPath: () => Promise<string>, heavy = false)
         .catch(() => resolvePromise(null))
         .finally(() => {
           inflight--;
-          if (heavy) heavyInflight--;
+          laneBusy[lane]--;
           if (pending.get(key) === promise) pending.delete(key);
           jobFinished();
           schedulePump();
@@ -455,7 +480,7 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
   stripPending.set(key, promise);
   const item: QItem = {
     key,
-    heavy: true,
+    lane: "heavy",
     revision: 0,
     run: () => {
       if (myGen !== generation) {
@@ -466,7 +491,7 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
         return;
       }
       inflight++;
-      heavyInflight++;
+      laneBusy.heavy++;
       fetchInfo()
         .then((info) => {
           const hydrated = { ...info, src: api.fileSrc(info.src) };
@@ -476,7 +501,7 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
         .catch(() => resolvePromise(null))
         .finally(() => {
           inflight--;
-          heavyInflight--;
+          laneBusy.heavy--;
           if (stripPending.get(key) === promise) stripPending.delete(key);
           jobFinished();
           schedulePump();
@@ -504,11 +529,11 @@ export function cancelThumb(path: string, size: number): void {
 
 /** Cached video poster frame (bundled ffmpeg), through the same capped queue. */
 export function loadVideoPoster(path: string): Promise<string | null> {
-  return enqueue(`vid:${path}`, () => api.videoPoster(path), true);
+  return enqueue(`vid:${path}`, () => api.videoPoster(path), "heavy");
 }
 /** Sharp ~1280px poster for Focus view — same queue, separate cache key. */
 export function loadVideoPosterHires(path: string): Promise<string | null> {
-  return enqueue(`vidhi:${path}`, () => api.videoPosterHires(path), true);
+  return enqueue(`vidhi:${path}`, () => api.videoPosterHires(path), "heavy");
 }
 export function cancelVideoPoster(path: string): void {
   cancel(`vid:${path}`);

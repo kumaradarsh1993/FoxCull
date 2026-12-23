@@ -223,6 +223,22 @@
       canvasHold = true;
     });
   }
+  /** Draw one frame while nobody is looking. The first HDR frame put on a canvas
+   *  makes the graphics driver build its colour conversion, which froze the
+   *  picture for 0.4 to 1.2 s just as you took hold of the timeline (measured on
+   *  a Galaxy HDR10 clip; every later frame takes 20 ms). Only while paused: the
+   *  same pause during playback would show. */
+  let warmTimer: ReturnType<typeof setTimeout> | undefined;
+  function warmStage(e: ScrubEngine) {
+    clearTimeout(warmTimer);
+    warmTimer = setTimeout(() => {
+      if (engine !== e || canvasHold || scrubbing || glimpsing || !vid?.paused) return;
+      e.request(cur, false, (f) => {
+        if (engine === e && stageCanvas && !canvasHold) paintFrame(stageCanvas, f, stageW, stageH, e.index.rotation);
+      });
+    }, 350);
+  }
+
   // ── Glimpse: sweep the clip by its keyframes ──────────────────────────────
   // The culling problem this solves: a long clip's cover frame tells you almost
   // nothing, and dragging the playhead by hand to find out is work. Glimpse
@@ -501,6 +517,7 @@
             engine = e;
             engineReady = true;
             enginePending = false;
+            warmStage(e);
             // One line per clip, so any machine's log says plainly whether the
             // hardware decoder took it. This is the only way to answer "does
             // live scrub work on that other laptop" without being sat at it —
@@ -650,7 +667,34 @@
   });
 
   function onMeta() {
-    if (vid) dur = vid.duration || 0;
+    if (!vid) return;
+    dur = vid.duration || 0;
+    // Sound but no picture: the video half is in a format the webview has no
+    // decoder for (MPEG-4 Part 2, from phones of about 2005 to 2012). It isn't
+    // an error to the element, which plays the sound over the poster.
+    if (vid.videoWidth === 0) {
+      vid.pause();
+      cannotPlay();
+    }
+  }
+
+  /** The original can't be shown. A converted preview cached earlier takes its
+   *  place silently; otherwise the card offers to make one. */
+  function cannotPlay() {
+    if (!item || usingProxy) {
+      videoErr = true;
+      return;
+    }
+    const my = epoch;
+    api.videoProxyCached(item.path).then((cached) => {
+      if (my !== epoch) return;
+      if (cached) {
+        usingProxy = true;
+        vsrc = api.fileSrc(cached);
+      } else {
+        videoErr = true;
+      }
+    });
   }
 
   // ── playback (exposed to the page's global key handler) ──
@@ -998,6 +1042,20 @@
     }
   });
 
+  // `timeupdate` comes four times a second, so an out point was passed by up to
+  // a quarter of one. While the segments play, look at every frame shown.
+  $effect(() => {
+    const v = vid;
+    if (!playingSegs || !v?.requestVideoFrameCallback) return;
+    let id = 0;
+    const look = () => {
+      cur = v.currentTime;
+      id = v.requestVideoFrameCallback(look);
+    };
+    id = v.requestVideoFrameCallback(look);
+    return () => v.cancelVideoFrameCallback(id);
+  });
+
   // Marker drag: frame-accurate, showing the exact frame as it moves.
   let markDrag: { seg: number; edge: "in" | "out"; id: number } | null = null;
   function onMarkDown(e: PointerEvent, seg: number, edge: "in" | "out") {
@@ -1123,6 +1181,9 @@
     if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
+  /** The position is reported four times a second; the playhead glides between
+   *  the reports instead of jumping (30 px at a time on a short clip in 4K). */
+  let gliding = $derived(!displayPaused && !casting && !scrubbing && !glimpsing);
   let pct = (s: number) => (dur > 0 ? (s / dur) * 100 : 0);
   let infoRows = $derived.by(() => {
     if (!item) return [];
@@ -1156,12 +1217,12 @@
     {#if videoErr}
       <div class="empty vfail">
         <p class="vt">{item.name}</p>
-        <p>This clip can't play in-app — likely HEVC/H.265 this machine has no codec for.</p>
+        <p>This computer has no decoder for this clip's format, so it can't play as it is.</p>
         <button class="obtn" onclick={convertAndPlay} disabled={converting}>
           {converting ? `⏳ Converting…${proxyPct ? ` ${proxyPct}` : ""}` : "▶ Convert & play here"}
         </button>
         <p class="subnote">
-          One-time: the bundled ffmpeg makes an H.264 preview, cached on the drive.
+          Done once: FoxCull makes a playable copy and keeps it with the previews.
           The original file is never touched.
         </p>
         <button class="obtn ghost" onclick={() => item && api.openExternal(item.path)}>
@@ -1208,23 +1269,7 @@
             // every clip that was actually about to play fine.
             const code = vid?.error?.code;
             if (!code || code === MediaError.MEDIA_ERR_ABORTED) return;
-            // If a converted H.264 preview is already cached for this clip,
-            // switch to it silently instead of asking again.
-            if (item && !usingProxy) {
-              const my = epoch;
-              const p = item.path;
-              api.videoProxyCached(p).then((cached) => {
-                if (my !== epoch) return;
-                if (cached) {
-                  usingProxy = true;
-                  vsrc = api.fileSrc(cached);
-                } else {
-                  videoErr = true;
-                }
-              });
-            } else {
-              videoErr = true;
-            }
+            cannotPlay();
           }}
         ></video>
         <!-- Live-decode scrub surface. Always in the DOM (so there is always a
@@ -1281,7 +1326,7 @@
         {#if minimalBar && !showTransport}
           <div class="thinline">
             {#each segments as sg, i (i)}<div class="thinseg" style="left:{pct(sg.in_s)}%; width:{Math.max(0.4, pct(sg.out_s) - pct(sg.in_s))}%"></div>{/each}
-            <div class="thinfill" style="width:{pct(cur)}%"></div>
+            <div class="thinfill" class:glide={gliding} style="transform:scaleX({pct(cur) / 100})"></div>
           </div>
         {/if}
         <div class="trim" class:shown={showTransport}>
@@ -1360,7 +1405,7 @@
                   oncontextmenu={(e) => openMarkMenu(e, -1, "in")}
                 ></div>
               {/if}
-              <div class="cursor" style="left:{pct(cur)}%"></div>
+              <div class="cursor" class:glide={gliding} style="left:{pct(cur)}%"></div>
               {#if preview != null && !scrubbing && engineReady}
                 <!-- Hover thumbnail, decoded on demand (no sprite sheet). -->
                 <div
@@ -1664,8 +1709,11 @@
     z-index: 5;
     pointer-events: none;
   }
+  .glide { transition: transform 260ms linear, left 260ms linear; }
+  @media (prefers-reduced-motion: reduce) { .glide { transition: none; } }
   .thinfill {
     height: 100%;
+    transform-origin: 0 50%;
     background: rgba(255, 255, 255, 0.5);
   }
   /* Controls read on a dark scrim now, not the panel background. */

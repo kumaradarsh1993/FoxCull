@@ -243,3 +243,18 @@ show each time (`viewer-show`), and the viewer sends back only what it alone
 knows: the video's position, and keys pressed or shots clicked over there.
 There is one selection, one undo stack and one writer of settings, so nothing
 can drift apart. It also leaves one video decoder and one sound.
+
+## 2026-12-24 · The whole app is built for speed, not size
+
+**Decided:** `opt-level = 3` for everything in the release profile. It was `"s"`
+with the image crates set to 3, but their inner loops are generic, so they are
+compiled inside our crate, where that override doesn't reach. ffmpeg is about
+94 % of what FoxCull takes up on disk; the few MB saved were costing half the
+decoding speed.
+
+## 2026-12-24 · Read a RAW by its index, never by scanning it
+
+**Decided:** a RAW file's picture, orientation and date come from its TIFF
+directories. Scanning for the longest JPEG-looking stretch needed the whole file
+and was wrong for one NEF in eight. The scan stays only for formats without that
+index, and insists on a real JPEG header.
