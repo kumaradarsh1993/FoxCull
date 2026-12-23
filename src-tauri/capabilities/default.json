@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Core capability for FoxCull's windows: the library (main), Edit, Merge and Reel",
+  "description": "Core capability for FoxCull's windows: the library (main), Edit, Merge, Reel and the second screen (viewer)",
   "windows": [
     "main",
     "edit",
     "merge",
-    "reel"
+    "reel",
+    "viewer"
   ],
   "permissions": [
     "core:default",

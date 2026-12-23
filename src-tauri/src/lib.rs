@@ -7,10 +7,12 @@ mod log;
 mod media;
 mod procs;
 mod raw;
+mod second_screen;
 mod thumbs;
 mod tool_windows;
 mod updates;
 mod video;
+mod window_state;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -142,6 +144,7 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_title("FoxCull");
             }
+            window_state::restore(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -225,6 +228,11 @@ pub fn run() {
             tool_windows::quit_app,
             tool_windows::stash_set,
             tool_windows::stash_get,
+            second_screen::viewer_open,
+            second_screen::viewer_close,
+            second_screen::viewer_swap,
+            second_screen::viewer_fullscreen,
+            second_screen::viewer_check,
             commands::path_exists,
             commands::edit_snapshot,
             commands::list_rejected,
@@ -287,8 +295,32 @@ pub fn run() {
                 }
             }
         }
-        // However the app ends, no ffmpeg is left writing behind it.
-        tauri::RunEvent::Exit => procs::kill_all_and_clean(),
+        tauri::RunEvent::WindowEvent { label, event, .. } => match (label.as_str(), event) {
+            ("main", tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) => {
+                if !second_screen::moved_the_library() {
+                    window_state::note(app);
+                }
+            }
+            // You switched to another program, perhaps to back this drive up:
+            // fold the write-ahead log in now, so the catalog file on its own
+            // is complete (see `Exit` below).
+            ("main", tauri::WindowEvent::Focused(false)) => {
+                let app = app.clone();
+                std::thread::spawn(move || app.state::<Catalog>().checkpoint());
+            }
+            (second_screen::LABEL, tauri::WindowEvent::Destroyed) => second_screen::ended(app),
+            _ => {}
+        },
+        tauri::RunEvent::Exit => {
+            // However the app ends, no ffmpeg is left writing behind it.
+            procs::kill_all_and_clean();
+            window_state::save(app);
+            // Tauri ends the process without dropping the connection, so
+            // SQLite never got its closing checkpoint: the last ~1 MB of marks
+            // stayed in `catalog.sqlite-wal`, and a backup that copied only
+            // `catalog.sqlite` saved an almost empty file (seen on P:).
+            app.state::<Catalog>().checkpoint();
+        }
         _ => {}
     });
 }

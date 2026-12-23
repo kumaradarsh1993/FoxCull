@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api } from "$lib/api";
   import { cast, type CastDevice, type CastStatus } from "$lib/cast";
@@ -33,6 +33,7 @@
   import { updates, primeUpdateCheck } from "$lib/updates.svelte";
   import { glyphSvg } from "$lib/icons";
   const MOUSE_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="6.5" y="3.5" width="11" height="17" rx="5.5"/><path d="M12 7v3"/></svg>`;
+  import { display, thumbTier, BIG_CSS_WIDTH } from "$lib/display.svelte";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -43,17 +44,7 @@
   // wasted decode + memory. Snapping the request to a few tiers (so dragging the
   // zoom slider doesn't spawn dozens of cache variants) keeps the cached files,
   // the decoded bitmaps and the transfer all proportional to what's on screen.
-  // Capped at 2 so a HiDPI panel doesn't quadruple memory.
-  const DPR = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-  function tierFor(cssPx: number): number {
-    const t = cssPx * DPR;
-    if (t <= 200) return 192;
-    if (t <= 340) return 320;
-    return 480;
-  }
-  // Long edge of the full Focus preview (matches the backend LOUPE_MAX). Used by
-  // "Prepare folder" to pre-generate every shot's big preview, not just the thumb.
-  const LOUPE_MAX = 1920;
+  // Both follow the window from screen to screen (display.svelte.ts).
   // How many shots ahead/behind the active one to keep warm in Focus view.
   const PREFETCH_AHEAD = 3;
   const PREFETCH_BEHIND = 2;
@@ -1110,8 +1101,16 @@
   let missingInView = $derived(items.filter((i) => i.missing).length);
   let stripCell = $derived(Math.max(64, settings.s.filmstripSize - 24));
   // Thumbnail decode sizes, matched to how big the cells are actually drawn.
-  let gridThumbTier = $derived(tierFor(settings.s.gridSize));
-  let stripThumbTier = $derived(tierFor(stripCell));
+  let gridThumbTier = $derived(thumbTier(settings.s.gridSize, display.dpr));
+  let stripThumbTier = $derived(thumbTier(stripCell, display.dpr));
+
+  // The window's screen changed (or was measured for the first time): that
+  // screen's own sidebar, strip and tile sizes come back.
+  $effect(() => {
+    const key = display.screen;
+    const width = display.screenW;
+    if (settings.ready) untrack(() => settings.useScreen(key, width));
+  });
 
   $effect(() => {
     if (activeIndex > view.length - 1) activeIndex = Math.max(0, view.length - 1);
@@ -1359,13 +1358,14 @@
     opts: { selectPath?: string | null; selectIndex?: number } = {},
   ) {
     const gen = ++openGen;
-    if (dir !== currentDir) durations = {};
+    const same = dir === currentDir; // a re-read: after a delete, a refresh, a catalog check
+    if (!same) durations = {};
     if (!libInfo || dir.replace(/[\\/]+$/, "").toLowerCase() !== libInfo.recycle.replace(/[\\/]+$/, "").toLowerCase()) trashReturn = null;
     durationsDir = null;
     currentDir = dir;
     resumeDir = null;
     loading = true;
-    resetThumbs();
+    if (!same) resetThumbs(); // on a re-read the queue is still about what's on screen
     selected = new Set();
     selectionAnchor = null;
     captureMap = {};
@@ -1951,10 +1951,12 @@
     lastPrefetchIndex = activeIndex;
     const tryAt = (i: number) => {
       const it = view[i];
-      if (it && (it.kind === "image" || it.kind === "raw")) prefetchLoupe(it.path);
+      if (it && (it.kind === "image" || it.kind === "raw")) prefetchLoupe(it.path, display.loupeEdge);
     };
     for (let k = 1; k <= PREFETCH_AHEAD; k++) tryAt(activeIndex + dir * k);
-    for (let k = 1; k <= PREFETCH_BEHIND; k++) tryAt(activeIndex - dir * k);
+    // 4K previews are four times the memory, so only the last one stays warm.
+    const behind = display.loupeEdge > 1920 ? 1 : PREFETCH_BEHIND;
+    for (let k = 1; k <= behind; k++) tryAt(activeIndex - dir * k);
   }
   // Fire whenever the active shot or the view changes while in Focus.
   $effect(() => {
@@ -2029,12 +2031,15 @@
     });
     const CHUNK = 16;
     let done = 0;
+    // Built for the best screen this app is used on right now: preparing on
+    // the laptop with the big screen open must not leave it soft.
+    const loupeEdge = display.loupeEdge;
     try {
       for (let i = 0; i < order.length; i += CHUNK) {
         if (prepStop || currentDir !== dir) break; // stopped, or folder switched
         // heavy=true: RAW previews and video posters too (the automatic
         // folder-open warmer skips them by design).
-        await api.warmThumbnails(order.slice(i, i + CHUNK), LOUPE_MAX, true);
+        await api.warmThumbnails(order.slice(i, i + CHUNK), loupeEdge, true);
         done = Math.min(order.length, i + CHUNK);
         activity.update("prepare", { done });
       }
@@ -3328,8 +3333,18 @@
     if (!dest) return;
     const rawCount = ts.filter((i) => i.kind === "raw").length;
     const imageCount = ts.length - rawCount;
-    const msg = `Export ${ts.length} file${ts.length === 1 ? "" : "s"} to ${dest}?\n\nRAW files will be saved as camera-rendered JPEGs. JPEG/HEIC/photo files will be copied without changing the originals.`;
-    if (!confirm(msg + `\n\nRAW: ${rawCount}  Photos: ${imageCount}`)) return;
+    openAsk({
+      title: `Export ${ts.length} file${ts.length === 1 ? "" : "s"}?`,
+      body:
+        `To ${dest}. ` +
+        (rawCount ? `${rawCount} RAW file${rawCount === 1 ? "" : "s"} become JPEGs as the camera rendered them. ` : "") +
+        (imageCount ? `${imageCount} photo${imageCount === 1 ? " is" : "s are"} copied as ${imageCount === 1 ? "it is" : "they are"}. ` : "") +
+        `The originals don't change.`,
+      confirmLabel: "Export",
+      onconfirm: () => runExport(ts, dest),
+    });
+  }
+  async function runExport(ts: MediaItem[], dest: string) {
     try {
       const r = await api.exportJpegs(ts.map((i) => i.path), dest);
       if (r.failed.length) {
@@ -3862,7 +3877,7 @@
 {/snippet}
 
 {#snippet gearButton()}
-        <button class="ico gear" class:on={settingsOpen} class:dot={updates.available} onclick={() => (settingsOpen ? closeSettings() : openSettings())} title={updates.available ? "Settings (⌘,) · an update is available" : "Settings (⌘,)"} aria-label="Settings">
+        <button class="ico gear" class:on={settingsOpen} class:hasUpdate={updates.available} onclick={() => (settingsOpen ? closeSettings() : openSettings())} title={updates.available ? `Settings (${isMac ? "⌘," : "Ctrl+,"}) · an update is available` : `Settings (${isMac ? "⌘," : "Ctrl+,"})`} aria-label="Settings">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.03-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.03 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1.02-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.02H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03z"/></svg>
         </button>
 {/snippet}
@@ -4138,7 +4153,7 @@
       <!-- Trash mode's own bar: a way back, what you're looking at, and the
            two things you can do here. Nothing from culling or editing. -->
       <div class="bar trashBar" data-tauri-drag-region>
-        <button class="btn sm backBtn" onclick={leaveTrash} title="Back to {trashBackLabel} (⌘[ or Esc)">
+        <button class="btn sm backBtn" onclick={leaveTrash} title="Back to {trashBackLabel} ({isMac ? '⌘[' : 'Alt+←'} or Esc)">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg>
           <span class="backLabel">{trashBackLabel}</span>
         </button>
@@ -4385,7 +4400,7 @@
         <span class="div"></span>
         <div class="grp zoom" title="Thumbnail size">
           <span class="mini">▦</span>
-          <input type="range" min="110" max="360" bind:value={settings.s.gridSize} onchange={() => settings.set({ gridSize: settings.s.gridSize })} />
+          <input type="range" min="110" max={display.screenW >= BIG_CSS_WIDTH ? 560 : 360} bind:value={settings.s.gridSize} onchange={() => settings.set({ gridSize: settings.s.gridSize })} />
         </div>
       {/if}
 
@@ -5041,8 +5056,8 @@
   .ico:hover { background: var(--bg-hover); }
   .ico.on { border-color: var(--accent); color: var(--accent); }
   /* A newer build exists: a small dot on the gear (details in Settings → About). */
-  .ico.gear.dot { position: relative; }
-  .ico.gear.dot::after { content: ""; position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg-panel); }
+  .ico.gear.hasUpdate { position: relative; }
+  .ico.gear.hasUpdate::after { content: ""; position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg-panel); }
   .panelGlyph { display: block; opacity: 0.9; }
   .refreshIcon { display: block; width: 15px; height: 15px; }
   .chip { padding: 4px 9px; border-radius: var(--radius-xs); font-size: var(--fs-sm); color: var(--text-dim); border: 1px solid transparent; white-space: nowrap; }
@@ -5938,6 +5953,12 @@
     .zoom input { width: 62px; }
   }
 
+  /* A 32-inch monitor: the bottom bar has room for the whole file name. */
+  @media (min-width: 2100px) {
+    .info .name { max-width: 620px; }
+    .backBtn { max-width: 420px; }
+  }
+
   /* XPS split-screen / small window: preserve every control in two calm rows
      instead of clipping the destructive actions off-screen. */
   @media (max-width: 1400px) {
@@ -6029,6 +6050,7 @@
   .tree-head { overflow: hidden; }
   @container (max-width: 270px) { .openLbl { display: none; } }
   .delRejects {
+    flex: none; /* the tags give way, not the button */
     margin-left: 6px;
     color: var(--text-dim);
     background: transparent;

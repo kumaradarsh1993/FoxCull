@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api } from "$lib/api";
   import { activity } from "$lib/activity.svelte";
   import {
@@ -13,8 +14,10 @@
     cancelVideoFilmstrip,
   } from "$lib/thumbnail-loader";
   import { settings } from "$lib/settings.svelte";
+  import { display } from "$lib/display.svelte";
   import { ScrubEngine, paintFrame } from "$lib/scrub-engine";
   import type { MediaItem, FilmstripInfo, MediaProbe, VideoSegment, ClipRef } from "$lib/types";
+  import type { PlayerState } from "$lib/second-screen";
   import ContextMenu, { type MenuEntry } from "./ContextMenu.svelte";
   import {
     emptyMarks,
@@ -41,6 +44,7 @@
     castPlayerState = null,
     oncasttoggle = () => {},
     onranges = () => {},
+    onstate,
   }: {
     item: MediaItem | null;
     showInfo?: boolean;
@@ -54,6 +58,9 @@
     /** The clip's marked in/out ranges changed (the library's ✂ badge and
      *  what a drag to the Edit window carries). */
     onranges?: (path: string, ranges: VideoSegment[]) => void;
+    /** Where the video is, for a host that draws its own controls (the
+     *  library's strip while this plays on the second screen). */
+    onstate?: (s: PlayerState) => void;
   } = $props();
 
   function reportRanges() {
@@ -72,6 +79,27 @@
   let failed = $state(false);
   let videoErr = $state(false);
   let epoch = 0; // bumps on every item change; stale async work checks it
+  let curEdge = 0; // long edge `curSrc` was asked for (see the upgrade effect)
+
+  // Holding an arrow key changes the item ~30 times a second. Every change used
+  // to start its own preview build, so on a cold folder the backend was handed
+  // dozens of full-photo decodes nobody would see, and the one you stopped on
+  // waited behind them. Two at a time, plus only the NEWEST waiting.
+  let imgBusy = 0;
+  let imgNext: (() => Promise<void>) | null = null;
+  function runImage(job: () => Promise<void>) {
+    if (imgBusy >= 2) {
+      imgNext = job;
+      return;
+    }
+    imgBusy++;
+    void job().finally(() => {
+      imgBusy--;
+      const next = imgNext;
+      imgNext = null;
+      if (next) runImage(next);
+    });
+  }
   const SLOW_MS = 180; // how long a sharp load may take before we blur-up
 
   // ── H.264 proxy playback (clips the webview can't decode) ──
@@ -500,7 +528,7 @@
         if (my === epoch && f) strip = hydrate(f);
       });
       api
-        .loupeSrc(it.path)
+        .loupeSrc(it.path) // a video plays from the original, whatever the size
         .then((p) => {
           if (my === epoch) vsrc = api.fileSrc(p);
         })
@@ -543,9 +571,11 @@
         }
       });
     }, SLOW_MS);
-    (async () => {
+    const edge = untrack(() => display.loupeEdge);
+    runImage(async () => {
+      if (my !== epoch) return; // already stepped past it
       try {
-        const p = await api.loupeSrc(it.path);
+        const p = await api.loupeSrc(it.path, edge);
         if (my !== epoch) return;
         const url = api.fileSrc(p);
         const img = new Image();
@@ -559,6 +589,7 @@
         if (my !== epoch) return;
         sharpDone = true;
         curSrc = url;
+        curEdge = edge;
         showLow = false;
         lowSrc = null;
       } catch {
@@ -567,8 +598,29 @@
           failed = true;
         }
       }
-    })();
+    });
     return () => clearTimeout(slow);
+  });
+
+  // The window grew past what the picture was built for (moved to the 4K
+  // screen, or went full screen there): swap the sharper one in underneath.
+  $effect(() => {
+    const edge = display.loupeEdge;
+    if (!curSrc || edge <= curEdge) return;
+    const it = untrack(() => item);
+    if (!it || (it.kind !== "image" && it.kind !== "raw")) return;
+    const my = epoch;
+    curEdge = edge;
+    api
+      .loupeSrc(it.path, edge)
+      .then(async (p) => {
+        const url = api.fileSrc(p);
+        const img = new Image();
+        img.src = url;
+        await img.decode().catch(() => {});
+        if (my === epoch) curSrc = url;
+      })
+      .catch(() => {}); // the smaller one is still on screen
   });
 
   // With Live Scrub ON, the strip build starts the moment a clip OPENS — not
@@ -642,6 +694,36 @@
     clearTimeout(seekIdleTimer);
     seekIdleTimer = setTimeout(() => seekTo(t / max, true), 240);
   }
+  /** Scrub from outside (the library's strip): the same path as dragging the
+   *  timeline here. `final` = the hand let go. */
+  export function seekToFrac(frac: number, final = true) {
+    if (!vid) return;
+    if (!scrubbing) {
+      stopGlimpse(false);
+      selMark = null;
+      scrubbing = true;
+      resumeAfterScrub = !vid.paused;
+      vid.pause();
+    }
+    seekTo(frac, final);
+    if (!final) return;
+    scrubbing = false;
+    if (resumeAfterScrub) vid.play().catch(() => {});
+    resumeAfterScrub = false;
+  }
+  $effect(() => {
+    if (!onstate || !item || item.kind !== "video") return;
+    const s: PlayerState = {
+      path: item.path,
+      cur,
+      dur,
+      paused: displayPaused,
+      segments: marks.segments.map((x) => ({ ...x })),
+      open: marks.open,
+      picked: !!selMark,
+    };
+    untrack(() => onstate?.(s));
+  });
   export function setInPoint() {
     markInHere();
   }

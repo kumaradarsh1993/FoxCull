@@ -47,19 +47,48 @@
     { id: "name", label: "Name", width: 240, min: 150 },
     { id: "marks", label: "Marks", width: 140, min: 90, optional: true },
     { id: "kind", label: "Type", width: 82, min: 64 },
-    { id: "resolution", label: "Resolution", width: 120, min: 92, optional: true },
+    { id: "resolution", label: "Resolution", width: 150, min: 92, optional: true },
     { id: "fps", label: "FPS", width: 70, min: 54, optional: true },
     { id: "duration", label: "Duration", width: 86, min: 66, optional: true },
     { id: "codec", label: "Codec", width: 92, min: 68, optional: true },
     { id: "camera", label: "Camera", width: 140, min: 90, optional: true },
     { id: "size", label: "Size", width: 92, min: 72, align: "right" },
-    { id: "date", label: "Date", width: 144, min: 118 },
+    { id: "date", label: "Date", width: 178, min: 118 },
     { id: "folder", label: "Folder", width: 170, min: 100, optional: true },
     { id: "tags", label: "Tags", width: 170, min: 90, optional: true },
   ];
   // FPS and Codec are a click away under Columns; by default the table fits a
   // laptop window with the name first and widest (audit L10).
   const DEFAULT_COLS: ColId[] = ["thumb", "name", "marks", "kind", "resolution", "duration", "camera", "size", "date"];
+
+  // A small window or a wide sidebar: without these two the date fits.
+  const NARROW_COLS = DEFAULT_COLS.filter((c) => c !== "camera" && c !== "resolution");
+  // On a big monitor the same table has ~700 px to spare: show the rest too,
+  // rather than one very long name column.
+  const WIDE_COLS: ColId[] = ["thumb", "name", "marks", "kind", "resolution", "fps", "duration", "codec", "camera", "size", "date", "folder", "tags"];
+
+  // Which columns, and how wide, survive leaving the view and restarting. They
+  // were component state only, so every trip into Focus and back reset them.
+  const COLS_KEY = "foxcull-details-columns-v1";
+  type SavedCols = { shown: ColId[] | null; widths: Partial<Record<ColId, number>> };
+  function loadCols(): SavedCols {
+    try {
+      const v = JSON.parse(localStorage.getItem(COLS_KEY) ?? "null") as SavedCols | null;
+      const ids = new Set(COLUMNS.map((c) => c.id));
+      const list = v?.shown?.filter((c) => ids.has(c)) ?? null;
+      return { shown: list?.length ? list : null, widths: v?.widths ?? {} };
+    } catch {
+      return { shown: null, widths: {} };
+    }
+  }
+  const saved = loadCols();
+  function saveCols() {
+    try {
+      localStorage.setItem(COLS_KEY, JSON.stringify(saved));
+    } catch {
+      /* storage blocked: the choice lasts until the view closes */
+    }
+  }
 
   const ROW = 52;
   const OVERSCAN = 8;
@@ -68,8 +97,13 @@
   let viewport = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
   let vpHeight = $state(0);
-  let widths = $state<Record<ColId, number>>(Object.fromEntries(COLUMNS.map((c) => [c.id, c.width])) as Record<ColId, number>);
-  let shown = $state<Set<ColId>>(new Set(DEFAULT_COLS));
+  let widths = $state<Record<ColId, number>>(
+    Object.fromEntries(COLUMNS.map((c) => [c.id, Math.max(c.min, saved.widths[c.id] ?? c.width)])) as Record<ColId, number>,
+  );
+  let vpWidth = $state(0);
+  /** The owner's own choice of columns; until they make one, the room decides. */
+  let chosen = $state<ColId[] | null>(saved.shown);
+  let shown = $derived(new Set<ColId>(chosen ?? (vpWidth >= 1700 ? WIDE_COLS : vpWidth && vpWidth < 1200 ? NARROW_COLS : DEFAULT_COLS)));
   let columnsOpen = $state(false);
   let probes = $state<Record<string, MediaProbe>>({});
   const probing = new Set<string>();
@@ -117,7 +151,10 @@
   $effect(() => {
     const el = viewport;
     if (!el) return;
-    const measure = () => (vpHeight = el.clientHeight);
+    const measure = () => {
+      vpHeight = el.clientHeight;
+      vpWidth = el.clientWidth;
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -156,7 +193,9 @@
     } else {
       next.add(id);
     }
-    shown = next;
+    chosen = COLUMNS.filter((c) => next.has(c.id)).map((c) => c.id);
+    saved.shown = chosen;
+    saveCols();
   }
 
   function startResize(e: PointerEvent, col: Col) {
@@ -168,6 +207,8 @@
       widths = { ...widths, [col.id]: Math.max(col.min, startW + ev.clientX - startX) };
     };
     const up = () => {
+      saved.widths = { ...saved.widths, [col.id]: widths[col.id] };
+      saveCols();
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
@@ -331,6 +372,7 @@
   .txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 10px; color: var(--text-dim); font-size: var(--fs-md); }
   .row .txt:nth-child(2) { color: var(--text); font-weight: var(--fw-semibold); }
   .ar { justify-content: flex-end; text-align: right; }
+  .head > span.ar, .row > .ar { padding-right: 18px; }
   .c-marks { display: flex; align-items: center; gap: 5px; overflow: hidden; }
   .stars { color: var(--star); font-size: var(--fs-sm); }
   .dot { width: 11px; height: 11px; border-radius: var(--radius-xs); }

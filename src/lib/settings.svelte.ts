@@ -3,6 +3,7 @@
 // loads once and writes through to tauri-plugin-store on every change.
 import { Store } from "@tauri-apps/plugin-store";
 import type { ScanExcludes } from "$lib/types";
+import { BIG_CSS_WIDTH } from "$lib/display.svelte";
 
 /** Six themes (2026-10-04) plus "system", which follows the OS: Graphite at
  *  night, Daylight by day. The old ids migrate in `init` (neutral → graphite,
@@ -29,6 +30,12 @@ export type TypeFilter = "all" | "image" | "video" | "raw";
 export type DeleteMode = "recycle" | "folder";
 export type RelatedMode = "expanded" | "collapsed";
 
+export interface ScreenSizes {
+  treeWidth: number;
+  filmstripSize: number;
+  gridSize: number;
+}
+
 export interface AppSettings {
   theme: Theme;
   accent: Accent;
@@ -41,6 +48,11 @@ export interface AppSettings {
   treeWidth: number;
   filmstripSize: number;
   gridSize: number;
+  /** The three sizes above, remembered per screen (see display.svelte.ts):
+   *  what suits a 32-inch monitor is wrong on the laptop, and the window moves
+   *  between them. The plain fields always hold the current screen's values.
+   *  "*" is what the owner had before this existed, for the first small screen. */
+  screenSizes: Record<string, ScreenSizes>;
   sortBy: SortBy;
   sortDir: SortDir;
   /** Section the grid by real capture date (year, month, week or day), folder or type. */
@@ -130,6 +142,7 @@ const DEFAULTS: AppSettings = {
   treeWidth: 270,
   filmstripSize: 132,
   gridSize: 176,
+  screenSizes: {},
   sortBy: "name",
   sortDir: "asc",
   groupBy: "none",
@@ -169,6 +182,14 @@ export const GLIMPSE_MAX = 10;
  *  the 2026-07-22 TV-culling layout: touchpad enters Focus, shoulders mark
  *  in/out, the sticks carry ratings + labels. */
 export const PAD_BINDINGS_VERSION = 2;
+
+/** Starting sizes for a screen this wide (CSS px). The big-screen
+ *  set keeps about the same number of tiles across, each one larger. */
+export function defaultSizes(cssWidth: number): ScreenSizes {
+  return cssWidth >= BIG_CSS_WIDTH
+    ? { treeWidth: 320, filmstripSize: 172, gridSize: 236 }
+    : { treeWidth: DEFAULTS.treeWidth, filmstripSize: DEFAULTS.filmstripSize, gridSize: DEFAULTS.gridSize };
+}
 
 const FILE = "foxcull-settings.json";
 const KEY = "settings";
@@ -222,6 +243,7 @@ class Settings {
         // Fill in any exclude group added after this store was written, so a
         // new built-in group arrives switched on rather than undefined.
         migrated.scanExcludes = { ...defaultScanExcludes(), ...(loaded.scanExcludes ?? {}) };
+        migrated.screenSizes = { ...(loaded.screenSizes ?? {}) };
         migrated.tileInfo = { ...DEFAULTS.tileInfo, ...(loaded.tileInfo ?? {}) };
         this.s = { ...DEFAULTS, ...migrated };
       }
@@ -230,11 +252,12 @@ class Settings {
     }
     this.ready = true;
     // Appearance follows across windows: a theme picked in the library's
-    // Settings repaints Edit, Merge and Reel at once.
+    // Settings repaints Edit, Merge and Reel at once. The playback choices
+    // follow too, for the second screen's player.
     try {
       await this.store?.onKeyChange<AppSettings>(KEY, (v) => {
         if (!v) return;
-        for (const k of ["theme", "accent", "surround", "uiScale"] as const) {
+        for (const k of ["theme", "accent", "surround", "uiScale", "videoAutoplay", "minimalVideoBar", "glimpseSpeed", "liveScrub", "liveDecodeScrub"] as const) {
           if (v[k] !== undefined && v[k] !== this.s[k]) (this.s as unknown as Record<string, unknown>)[k] = v[k];
         }
       });
@@ -243,8 +266,30 @@ class Settings {
     }
   }
 
+  /** The screen the sizes in `s` belong to ("" until the first `useScreen`). */
+  private screen = "";
+
+  /** The window is on `key` now: bring that screen's sizes in. A big screen
+   *  seen for the first time gets the big-screen set; a small one keeps the
+   *  sizes the owner already had. */
+  useScreen(key: string, cssWidth: number) {
+    if (!this.ready || !key || key === this.screen) return;
+    const sizes = this.s.screenSizes;
+    if (!Object.keys(sizes).length) {
+      const { treeWidth, filmstripSize, gridSize } = this.s;
+      sizes["*"] = { treeWidth, filmstripSize, gridSize };
+    }
+    this.screen = key;
+    Object.assign(this.s, sizes[key] ?? (cssWidth < BIG_CSS_WIDTH ? sizes["*"] : undefined) ?? defaultSizes(cssWidth));
+    void this.set({});
+  }
+
   async set(patch: Partial<AppSettings>) {
     Object.assign(this.s, patch);
+    if (this.screen) {
+      const { treeWidth, filmstripSize, gridSize } = this.s;
+      this.s.screenSizes[this.screen] = { treeWidth, filmstripSize, gridSize };
+    }
     try {
       if (this.store) {
         await this.store.set(KEY, { ...this.s });

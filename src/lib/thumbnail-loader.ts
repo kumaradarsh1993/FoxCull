@@ -20,7 +20,7 @@
 //  - cap concurrent decodes; serve the CURRENT viewport first (LIFO); a cell that
 //    scrolls away before its decode starts CANCELS its request.
 //  - keep ONLY a tiny bounded set of decoded Focus previews warm (those are big,
-//    1920px, and re-decoding them IS visible as a blur — the grid is not).
+//    1920 or 3840px, and re-decoding them IS visible as a blur — the grid is not).
 //  - generation token abandons queued work for the old folder on a switch.
 
 import { api } from "./api";
@@ -290,6 +290,10 @@ export function resetThumbs() {
   api.cancelAllSprites();
 }
 
+/** Changes each time `resetThumbs` empties the queue: how a tile tells "dropped,
+ *  ask again" from "this file has no thumbnail". */
+export const loaderGeneration = () => generation;
+
 /** Drop a single not-yet-started request (a grid/strip cell scrolled out of
  *  view before its decode began). In-flight requests are cheap to let finish. */
 function cancel(key: string) {
@@ -317,39 +321,42 @@ export function loaderStats() {
 
 // ── loupe (Focus-view) preview prefetch — the ONLY place we pin bitmaps ──────
 //
-// Focus previews are large (1920px ≈ 11 MB decoded each) and re-decoding one IS
-// visible as a blur, so we keep a SMALL bounded set warm: the shots just
-// ahead/behind the one you're on. Kept tiny (6) so the held memory is bounded
-// (~66 MB max) and released entirely on a folder switch.
-const LOUPE_RETAIN = 6;
-const loupeDecoded = new Map<string, HTMLImageElement>(); // path -> decoded image (LRU)
-const loupeInflight = new Set<string>(); // paths currently being prefetched
+// Focus previews are large (1920px ≈ 11 MB decoded each, 3840px ≈ 39 MB) and
+// re-decoding one IS visible as a blur, so we keep a SMALL bounded set warm: the
+// shots just ahead/behind the one you're on. Kept tiny (6; 4 of the 4K ones, the
+// three ahead and the last one) so the held memory is bounded (~66 / ~160 MB)
+// and released entirely on a folder switch.
+const loupeRetain = (edge: number) => (edge > 1920 ? 4 : 6);
+const loupeDecoded = new Map<string, HTMLImageElement>(); // edge:path -> decoded image (LRU)
+const loupeInflight = new Set<string>(); // edge:path currently being prefetched
 
-/** Pre-generate + pre-decode the large Focus preview for `path`, and keep it
- *  warm. Cheap to call repeatedly (deduped + memoized). Images/RAW only. */
-export function prefetchLoupe(path: string): void {
-  const have = loupeDecoded.get(path);
+/** Pre-generate + pre-decode the large Focus preview for `path` at `edge` (the
+ *  window's `display.loupeEdge`), and keep it warm. Cheap to call repeatedly
+ *  (deduped + memoized). Images/RAW only. */
+export function prefetchLoupe(path: string, edge: number): void {
+  const id = `${edge}:${path}`;
+  const have = loupeDecoded.get(id);
   if (have) {
-    loupeDecoded.delete(path);
-    loupeDecoded.set(path, have); // mark most-recently-used
+    loupeDecoded.delete(id);
+    loupeDecoded.set(id, have); // mark most-recently-used
     return;
   }
-  if (loupeInflight.has(path)) return;
-  loupeInflight.add(path);
-  enqueue(`loupe:${path}`, () => api.loupeSrc(path))
+  if (loupeInflight.has(id)) return;
+  loupeInflight.add(id);
+  enqueue(`loupe:${id}`, () => api.loupeSrc(path, edge))
     .then((url) => {
       if (!url) return;
       const img = new Image();
       img.decoding = "async";
       img.src = url;
       img.decode?.().catch(() => {});
-      loupeDecoded.set(path, img);
-      while (loupeDecoded.size > LOUPE_RETAIN) {
+      loupeDecoded.set(id, img);
+      while (loupeDecoded.size > loupeRetain(edge)) {
         const oldest = loupeDecoded.keys().next().value as string;
         loupeDecoded.delete(oldest);
       }
     })
-    .finally(() => loupeInflight.delete(path));
+    .finally(() => loupeInflight.delete(id));
 }
 
 /** Shared queue/dedup/cap machinery. `fetchFsPath` resolves to a filesystem path

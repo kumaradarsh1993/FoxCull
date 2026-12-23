@@ -21,6 +21,15 @@ use image::DynamicImage;
 
 use crate::media::{self, Kind};
 
+/// Every long edge the app asks for: grid and strip tiles (`thumbTier` in
+/// `display.svelte.ts`), then the two Focus sizes. Deleting a file removes its
+/// cache at each of these; the list used to be 320 and 1920 only, so the 192
+/// and 480 px files of every deleted photo stayed behind for good.
+pub const TIERS: [u32; 6] = [192, 320, 480, 640, LOUPE_HD, LOUPE_4K];
+/// The picture for a whole window, on an ordinary screen and on a 4K one.
+pub const LOUPE_HD: u32 = 1920;
+pub const LOUPE_4K: u32 = 3840;
+
 /// The cache file path for `path` at long-edge `max` (whether or not it exists
 /// yet). Used both by `ensure` and by cleanup-on-delete to find the exact file
 /// to remove. Reads the file's metadata (a cheap stat), so call it while the file
@@ -195,6 +204,34 @@ pub fn embed_icc(out: &Path, icc: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// A small picture keeps its size, a large one is brought down to the edge
+    /// asked for, and no half-written file is left beside either.
+    #[test]
+    fn previews_shrink_but_never_grow() {
+        let dir = std::env::temp_dir().join(format!("foxcull-tier-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, w, h| {
+            let p = dir.join(name);
+            image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 90])).save(&p).unwrap();
+            p
+        };
+        let size = |p: &Path, max| {
+            let out = ensure(&dir, p, Kind::Image, max).unwrap();
+            assert_eq!(Some(&out), cache_path(&dir, p, max).as_ref(), "cleanup must find the same file");
+            image::image_dimensions(out).unwrap()
+        };
+        let small = make("small.png", 800, 600);
+        assert_eq!(size(&small, LOUPE_HD), (800, 600));
+        assert_eq!(size(&small, LOUPE_4K), (800, 600));
+        let large = make("large.png", 4200, 2800);
+        assert_eq!(size(&large, LOUPE_HD), (1920, 1280));
+        assert_eq!(size(&large, LOUPE_4K), (3840, 2560));
+        assert_eq!(size(&large, 640), (640, 427));
+        let parts = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "part")).count();
+        assert_eq!(parts, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Round-trip: encode a JPEG, splice a profile in, read it back out, and
     /// confirm the image still decodes.
     #[test]
@@ -215,6 +252,38 @@ mod tests {
         assert_eq!(got, profile);
         image::load_from_memory(&bytes).expect("JPEG still decodes after splice");
         let _ = std::fs::remove_file(&out);
+    }
+}
+
+/// Write beside the target and rename into place. Two windows (or the prefetch
+/// and the view) can ask for the same picture at once, and "the file exists" is
+/// the only test for "it's ready": a half-written JPEG must never be there.
+fn write_jpeg(out: &Path, rgb: &image::RgbImage, quality: u8, icc: Option<&[u8]>) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = out.with_extension(format!("{}-{n}.part", std::process::id()));
+    let write = || -> Result<(), String> {
+        let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut w = std::io::BufWriter::new(f);
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality)
+            .encode_image(rgb)
+            .map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut w).map_err(|e| e.to_string())?;
+        drop(w);
+        if let Some(icc) = icc {
+            let _ = embed_icc(&tmp, icc);
+        }
+        Ok(())
+    };
+    match write().and_then(|_| std::fs::rename(&tmp, out).map_err(|e| e.to_string())) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            // Somebody else finished the same picture first and it is being
+            // read right now (Windows won't replace an open file): theirs is
+            // identical.
+            if out.exists() { Ok(()) } else { Err(e) }
+        }
     }
 }
 
@@ -272,16 +341,18 @@ pub fn ensure(cache_dir: &Path, path: &Path, kind: Kind, max: u32) -> Result<Pat
     let t1 = Instant::now();
     // Downscale FIRST, then bake orientation into the small image — rotating a
     // full 12MP buffer before downscaling was a big chunk of the resize cost.
-    let img = img.thumbnail(max, max); // preserves aspect, fits within max x max
+    // Never UP: `thumbnail` also enlarges, so an 800 px WhatsApp photo was
+    // blown up to 1920, cached at that size and looked no better for it.
+    let img = if sw.max(sh) > max { img.thumbnail(max, max) } else { img };
     let img = apply_orientation(img, o);
     // JPEG has no alpha channel; flatten to RGB before encoding.
-    let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
-    rgb.save(&out).map_err(|e| e.to_string())?;
-    // Re-attach the source's color profile (wide-gamut phone shots / AdobeRGB
-    // camera previews) so the cached JPEG renders with the right colors.
-    if let Some(icc) = icc {
-        let _ = embed_icc(&out, &icc);
-    }
+    let rgb = img.to_rgb8();
+    // Tiles keep the encoder's default (75). A picture that fills the screen is
+    // what focus and noise get judged on, so it is stored better than that.
+    let quality = if max >= LOUPE_HD { 88 } else { 75 };
+    // The source's color profile (wide-gamut phone shots / AdobeRGB camera
+    // previews) goes back in, so the cached JPEG renders with the right colors.
+    write_jpeg(&out, &rgb, quality, icc.as_deref())?;
     crate::log::line(&format!(
         "THUMB-GEN {} {}x{} max={} src={} decode={}ms resize+enc={}ms",
         name,

@@ -90,6 +90,9 @@ impl Catalog {
     /// SSD, or back to the default). The in-flight connection is swapped under
     /// the lock; callers migrate/copy the file first if needed.
     pub fn reopen(&self, path: &Path) -> rusqlite::Result<()> {
+        // Leave the outgoing drive's catalog complete on its own: it may be
+        // unplugged next, or copied without its `-wal`.
+        self.checkpoint();
         let conn = Self::open_conn(path)?;
         *self.conn.lock() = conn;
         Ok(())

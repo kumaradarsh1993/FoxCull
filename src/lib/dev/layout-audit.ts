@@ -35,6 +35,9 @@ export function installLayoutAudit() {
     const leaves = [...root.querySelectorAll("*")].filter((el) => {
       if (!visible(el) || (!rootSel && floating(el))) return false;
       const tag = el.tagName;
+      // Focus's paused "Play" button is the whole stage by design; the
+      // transport sits on top of it.
+      if (el.matches(".playOverlay")) return false;
       if (["BUTTON", "INPUT", "SELECT", "TEXTAREA", "KBD"].includes(tag)) return true;
       if (tag === "svg" || el.closest("svg")) return false;
       // A small button is one unit; a big one (a grid/filmstrip tile) holds

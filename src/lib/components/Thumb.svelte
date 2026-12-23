@@ -7,6 +7,7 @@
     cancelVideoPoster,
     cancelVideoFilmstrip,
     isScrolling,
+    loaderGeneration,
   } from "$lib/thumbnail-loader";
   import { api } from "$lib/api";
   import { settings } from "$lib/settings.svelte";
@@ -138,8 +139,10 @@
   // frame extracted by the bundled ffmpeg. Optional Live Scrub is separate: the
   // sprite sheet is shared with Focus view and only requested once the tile is
   // armed and hovered.
+  let retry = $state(0);
   $effect(() => {
     void mediaLoadKey;
+    void retry;
     // `item` is deliberately untracked here. Virtual containers can refresh a
     // prop binding during scroll; only the primitive key above should restart
     // image state.
@@ -160,10 +163,16 @@
     // the IntersectionObserver above for why this matters so much in Edit mode.
     if (!visible) return;
     let alive = true;
+    let again: ReturnType<typeof setTimeout> | undefined;
+    const gen = loaderGeneration();
     const p = it.kind === "video" ? loadVideoPoster(it.path) : loadThumb(it.path, size);
     p.then((s) => {
       if (!alive) return;
       if (s) src = s;
+      // Nothing back because the queue was emptied (the folder was read again
+      // while this tile stayed put) is not a file that can't be shown: ask
+      // again. It used to keep the plain "JPG" plate until you scrolled away.
+      else if (gen !== loaderGeneration()) again = setTimeout(() => retry++, 250);
       else failed = true;
     });
     // Free instant skim for anything already extracted — never builds. Reads the
@@ -183,6 +192,7 @@
     }
     return () => {
       alive = false;
+      clearTimeout(again);
       if (it.kind === "video") {
         cancelVideoPoster(it.path);
         // Only an UNARMED tile abandons its build on teardown. The armed tile is

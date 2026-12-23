@@ -1,9 +1,10 @@
 // Which window this is. Every FoxCull window loads the same app; the label
-// decides what it shows: "main" (the library), "edit", "merge" or "reel". In the
+// decides what it shows: "main" (the library), "edit", "merge", "reel", or
+// "viewer" (the second screen). In the
 // browser harness, `?window=edit` stands in for the label.
 
-export type WindowKind = "main" | "edit" | "merge" | "reel";
-const TOOLS = ["edit", "merge", "reel"];
+export type WindowKind = "main" | "edit" | "merge" | "reel" | "viewer";
+const TOOLS = ["edit", "merge", "reel", "viewer"];
 
 export function windowKind(): WindowKind {
   try {

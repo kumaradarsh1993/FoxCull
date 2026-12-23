@@ -73,7 +73,7 @@ Priorities: **P0** do next · **P1** high value soon · **P2** scheduled ·
       release notes/about.
 - [ ] **Folder badges: skip system directories** (PERF-7) so expanding `C:\`
       doesn't recursively count Windows/Program Files on the warm pool.
-- [ ] **Loupe cap from display size** (PERF-8): derive the 1920 preview cap
+- [x] **Loupe cap from display size** (PERF-8, done 2026-12-23, nightly.14): derive the 1920 preview cap
       from the largest connected monitor (4K external looks soft today).
 - [ ] **Loupe photo zoom** (UX-audit 2026-07-19): 1:1 / zoom+pan in Focus
       (scroll-zoom around cursor, Z toggle) — the main Lightroom-parity gap

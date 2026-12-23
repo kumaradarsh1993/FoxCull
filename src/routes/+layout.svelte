@@ -3,6 +3,7 @@
   import { onMount } from "svelte";
   import { settings } from "$lib/settings.svelte";
   import { activity } from "$lib/activity.svelte";
+  import { display } from "$lib/display.svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { windowKind } from "$lib/windows";
   import EditWindow from "$lib/components/EditWindow.svelte";
@@ -19,6 +20,7 @@
   let { children } = $props();
 
   onMount(() => {
+    display.start(); // which screen this window is on, live
     settings.init();
     activity.init(); // start listening for backend `activity` events
   });

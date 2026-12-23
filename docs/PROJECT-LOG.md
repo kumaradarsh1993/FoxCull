@@ -1035,3 +1035,14 @@ of order (ten nightlies in one day put nightly.9 on top and .10 to .12 below
 .3), and FoxCull's update check believed the list rather than the version
 numbers. It now reads every version and picks the highest; nightly.13 carries
 that fix.
+
+## 2026-12-23 — a 4K monitor arrives
+
+The owner put a 32-inch 4K monitor next to the laptop and asked for FoxCull to
+use it properly, along with a broad look at everything else. Running the
+current code on that PC for the first time in months showed what nobody had
+seen: the Edit, Merge and Reel windows, built on the Mac in October, froze the
+whole app on Windows. That was one line. The rest was the big screen itself:
+photos prepared at half its resolution, a window that never remembered where it
+was, and one set of sizes shared by two very different screens. Each screen now
+has its own, and photos are prepared at the resolution of the screen they're on.

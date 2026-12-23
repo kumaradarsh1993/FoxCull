@@ -185,6 +185,25 @@ function lsSet(key: string, v: unknown) {
   }
 }
 
+// ── events between windows ──────────────────────────────────────────────────
+// Real tabs stand in for windows (`/` and `/?window=viewer`); a BroadcastChannel
+// carries emit / emit_to between them with Tauri's own delivery rules.
+const callbacks = new Map<number, (e: unknown) => void>();
+const listeners = new Map<number, { event: string; handler: number }>();
+const myLabel = new URLSearchParams(location.search).get("window") || "main";
+const bus = typeof BroadcastChannel === "function" ? new BroadcastChannel("foxcull-mock-events") : null;
+type BusMsg = { event: string; payload: unknown; to: string | null };
+function deliver(m: BusMsg) {
+  if (m.to && m.to !== myLabel) return;
+  for (const [id, l] of listeners) if (l.event === m.event) callbacks.get(l.handler)?.({ event: m.event, id, payload: m.payload });
+}
+bus?.addEventListener("message", (e) => deliver(e.data as BusMsg));
+export function mockEmit(event: string, payload: unknown, to: string | null = null) {
+  const m = { event, payload, to };
+  bus?.postMessage(m);
+  queueMicrotask(() => deliver(m));
+}
+
 /** Play a backend job into the job centre the way `activity` events would. */
 async function fakeJob(id: string, total: number, ms: number, o: { unit?: "bytes"; label?: string; detail?: (f: number) => string } = {}) {
   const { activity } = await import("$lib/activity.svelte");
@@ -264,8 +283,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
       .map(({ seed: _s, aspect: _a, ...rest }) => rest);
   },
   folder_writable: () => true,
-  thumbnail: (a) => artFor(a.path, Math.min(a.max ?? 320, 480)),
-  loupe_src: (a) => (/\.(mp4|mov)$/i.test(a.path) ? a.path : artFor(a.path, 1600)),
+  thumbnail: (a) => artFor(a.path, Math.min(a.max ?? 320, 640)),
+  loupe_src: (a) => (/\.(mp4|mov)$/i.test(a.path) ? a.path : artFor(a.path, a.max > 1920 ? 3840 : 1920)),
   video_poster: (a) => artFor(a.path, 480),
   video_poster_hires: (a) => artFor(a.path, 1600),
   capture_dates: (a) => (a.paths as string[]).map((path) => ({ path, captured: byPath.get(path)?.mtime ?? 0 })),
@@ -392,6 +411,24 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     return xs;
   },
   tile_windows: () => ({ tiled: true }),
+  // The second screen: open `/?window=viewer` in another tab and the two talk
+  // over the event bus above.
+  viewer_open: () => {
+    lsSet("foxcull-mock-viewer", { open: true, screens: 2, fullscreen: true, width: 3840, height: 2160 });
+    return lsGet("foxcull-mock-viewer");
+  },
+  viewer_check: () => lsGet("foxcull-mock-viewer") ?? { open: false, screens: 2, fullscreen: false, width: 0, height: 0 },
+  viewer_swap: () => lsGet("foxcull-mock-viewer"),
+  viewer_fullscreen: (a) => {
+    const v = lsGet("foxcull-mock-viewer");
+    v.fullscreen = a.on ?? !v.fullscreen;
+    lsSet("foxcull-mock-viewer", v);
+    return v;
+  },
+  viewer_close: () => {
+    lsSet("foxcull-mock-viewer", null);
+    mockEmit("viewer-closed", null, "main");
+  },
   show_in_library: (a) => {
     console.info(`[mock-ipc] show_in_library ${a.path}`);
     return null;
@@ -537,8 +574,17 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     storeWrite(s);
   },
   "plugin:store|save": () => null,
-  "plugin:event|listen": () => callbackId++,
-  "plugin:event|unlisten": () => null,
+  "plugin:event|listen": (a) => {
+    const id = callbackId++;
+    listeners.set(id, { event: a.event, handler: a.handler });
+    return id;
+  },
+  "plugin:event|unlisten": (a) => {
+    listeners.delete(a.eventId);
+    return null;
+  },
+  "plugin:event|emit": (a) => mockEmit(a.event, a.payload),
+  "plugin:event|emit_to": (a) => mockEmit(a.event, a.payload, a.target?.label ?? null),
   "plugin:dialog|open": () => `${SD}/DCIM`,
   "plugin:window|set_fullscreen": () => null,
   // Native page zoom can't be reproduced from page JS; audit a zoomed size by
@@ -555,15 +601,20 @@ export function installMockIpc() {
       console.debug("[mock-ipc] unhandled", cmd, args);
       return null;
     },
-    transformCallback: () => callbackId++,
-    unregisterCallback: () => {},
+    transformCallback: (cb: (e: unknown) => void) => {
+      const id = callbackId++;
+      if (cb) callbacks.set(id, cb);
+      return id;
+    },
+    unregisterCallback: (id: number) => callbacks.delete(id),
     // Videos play a local sample (static/dev-sample.mp4, generated for QA and
     // gitignored) so Focus, markers and the Edit preview can be exercised.
     // Songs play the sample's soundtrack; the sprite is static/dev-sprite.jpg
     // (also generated, 8×5 frames of the sample, gitignored).
     convertFileSrc: (p: string) => (/\.(mp4|mov|mp3|m4a|wav|aac|flac|ogg)$/i.test(p) ? "/dev-sample.mp4" : p),
-    metadata: { currentWindow: { label: "main" }, currentWebview: { windowLabel: "main", label: "main" } },
+    metadata: { currentWindow: { label: myLabel }, currentWebview: { windowLabel: myLabel, label: myLabel } },
   };
+  w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (_event: string, id: number) => listeners.delete(id) };
   // `__setSetting({ filmstripPos: "left" })` then reload: flip any persisted
   // setting for an audit permutation without clicking through Settings.
   w.__setSetting = (patch: Record<string, unknown>) => {

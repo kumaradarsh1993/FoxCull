@@ -1,5 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ViewerInfo } from "$lib/second-screen";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   TreeDir,
@@ -41,6 +42,15 @@ export const api = {
   onToolInbox: (cb: () => void): Promise<UnlistenFn> => listen("tool-inbox", () => cb()),
   /** Library left half, `kind` right half of the library's screen. */
   tileWindows: (kind: "edit" | "merge" | "reel") => invoke<{ tiled: boolean }>("tile_windows", { kind }),
+  // ── second screen (second_screen.rs) ──────────────────────────────────────
+  /** Open the viewer: full screen on the bigger monitor, the library on the
+   *  other; an ordinary window when only one screen is connected. */
+  viewerOpen: () => invoke<ViewerInfo>("viewer_open"),
+  viewerClose: () => invoke<void>("viewer_close").catch(() => {}),
+  viewerSwap: () => invoke<ViewerInfo>("viewer_swap"),
+  viewerFullscreen: (on: boolean | null = null) => invoke<ViewerInfo>("viewer_fullscreen", { on }),
+  /** Where things are; ends the mode if the viewer's screen was unplugged. */
+  viewerCheck: () => invoke<ViewerInfo>("viewer_check"),
   /** Shared scratchpad between windows (⌘C clips, the drag in progress). */
   stashSet: (key: string, value: unknown) =>
     invoke<void>("stash_set", { key, value: value == null ? null : JSON.stringify(value) }).catch(() => {}),
@@ -138,7 +148,9 @@ export const api = {
    *  chiefly whether the live scrub decoder took a clip — so a machine we can't
    *  sit in front of can still be diagnosed from its log. Never throws. */
   logNote: (msg: string) => invoke<void>("log_note", { msg }).catch(() => {}),
-  loupeSrc: (path: string) => invoke<string>("loupe_src", { path }),
+  /** The picture for a full window. `max` is the long edge wanted
+   *  (`display.loupeEdge`); the backend builds one of two sizes. */
+  loupeSrc: (path: string, max?: number) => invoke<string>("loupe_src", { path, max: max ?? null }),
   /** Cached poster frame (filesystem path) for a video, via bundled ffmpeg. */
   videoPoster: (path: string) => invoke<string>("video_poster", { path }),
   /** Sharp ~1280px poster for Focus view (grid uses videoPoster's 480px). */

@@ -57,8 +57,8 @@ by hand.
 
 | Artifact | File | Built by | Size | Purpose |
 |---|---|---|---|---|
-| Image/RAW thumbnail | `<hash>.jpg` (one per requested tier) | `thumbs::ensure` | 192 / 320 / 480 px long edge | grid + filmstrip tiles |
-| Image/RAW Focus preview | `<hash>.jpg` at tier 1920 | `thumbs::ensure` | `LOUPE_MAX` = 1920 px | Focus/full-screen picture |
+| Image/RAW thumbnail | `<hash>.jpg` (one per requested tier) | `thumbs::ensure` | 192 / 320 / 480 / 640 px long edge, by tile size × the window's scale (`thumbTier`) | grid + filmstrip tiles |
+| Image/RAW Focus preview | `<hash>.jpg` at tier 1920 or 3840 | `thumbs::ensure` | 1920 px; 3840 when the window's long edge exceeds 2208 device px (`display.loupeEdge`). Never larger than the photo | Focus/full-screen picture |
 | Video poster (grid) | `v<hash>.jpg` | `video::ensure_poster` | 480 px box | grid + filmstrip video tiles |
 | Video poster (Focus) | `w<hash>.jpg` | `video::ensure_poster_hires` | 1280 px box | Focus first frame before playback |
 | **Scrub sprite** | `f<hash>.jpg` + `f<hash>.json` | `video::ensure_filmstrip` | 10 cols × 240 px tiles, 16–48 frames | grid/Focus **fallback only** when live decode cannot take the clip |
@@ -97,7 +97,7 @@ the "trigger" column as the *complete* list — nothing else builds these.
 | Image thumbnail | a grid/strip cell becomes visible | on-demand, viewport-bounded |
 | Image thumbnail | folder open → `warm_thumbnails(heavy=false)` | images only, first `WARM_CAP` = 600 |
 | Focus preview | entering Focus on that item | on-demand |
-| Focus preview | Focus prefetch: 3 ahead / 2 behind, biased by travel direction | images + RAW only |
+| Focus preview | Focus prefetch: 3 ahead / 2 behind (1 behind at 3840), biased by travel direction | images + RAW only |
 | Focus preview, RAW thumbnail, video poster | **Prepare this folder** (Settings → Speed & storage, or folder right-click; was the toolbar's Prepare until 2026-10-04) (`heavy=true`) | explicit user-requested bulk pass; no sprites |
 | Video poster (grid) | a video cell becomes visible | on-demand |
 | Video poster (Focus) | opening a video in Focus | on-demand |
@@ -327,7 +327,7 @@ key_note: "thumb keys also hash the tier (max), so each size is its own entry"
 artifacts:
   - id: thumb
     file: "<hash>.jpg"
-    tiers: [192, 320, 480, 1920]       # 1920 == LOUPE_MAX (Focus preview)
+    tiers: [192, 320, 480, 640, 1920, 3840]  # thumbs::TIERS; the last two are Focus previews
     builder: "thumbs::ensure"
     triggers: [viewport_visible, folder_warm, focus_open, focus_prefetch, prepare]
   - id: poster_grid

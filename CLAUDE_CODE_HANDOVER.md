@@ -1,5 +1,26 @@
 # Agent Handover: FoxCull
 
+## 2026-12-23 — the 4K monitor, window memory, a Windows freeze (nightly.14)
+
+Ledger: `docs/changes/2026-12-23-4k-and-window-memory.md` (13 findings, each
+with its fix). The owner's main screen is now a Dell 32-inch 4K (150 %) beside
+the Alienware panel (100 %).
+
+- **Every `#[tauri::command]` that builds a window must be `async`.** A
+  synchronous one deadlocks WebView2 on Windows; Edit, Merge and Reel froze the
+  app there from October until now, unseen because they were built on the Mac.
+- **Check UI at 2560x1300 dpr 1.5 and 1920x950 dpr 1.** Ask
+  `display.svelte.ts` for scale and size; never read `devicePixelRatio` once.
+- Sidebar, strip and grid sizes are per screen (`settings.screenSizes`).
+- `resetThumbs()` is for a DIFFERENT folder. A re-read keeps the queue.
+- The catalog is checkpointed on exit and when the library loses focus, so
+  `catalog.sqlite` on its own is complete.
+- **The owner's PC still had the 5 August build (1.5.0-nightly.5) on
+  2026-12-23**, so none of the October redesign had been seen there.
+- Isolated test build: `TAURI_CONFIG='{"identifier":"com.foxcull.test"}' cargo
+  build`, then run it with the dev server up. It keeps its own settings and
+  catalog, away from the owner's.
+
 ## 2026-10-05 — the update check trusted GitHub's order (nightly.13)
 
 The owner couldn't see nightly.10–.12, on GitHub or in the PC's update panel.

@@ -15,13 +15,17 @@ use crate::catalog::{Catalog, VideoSegment};
 use crate::media::{self, Kind};
 use crate::{thumbs, video};
 
-/// Long edge (px) of grid/filmstrip thumbnails (matches the frontend <Thumb>).
-const GRID_MAX: u32 = 320;
-
-/// Long edge (px) of the capped loupe/focus preview. 1920 is sharp full-screen
-/// while letting the JPEG decoder pick a 1/2 DCT scale on 12MP phone shots
-/// (4000px → 2000px ≥ 1920), so the sharp decode is ~4x cheaper than full-res.
-const LOUPE_MAX: u32 = 1920;
+/// Long edge (px) of the Focus preview for a window that needs `want` pixels.
+/// Two sizes only, so a picture is built at most twice. 1920 is sharp on a
+/// laptop panel and lets the JPEG decoder pick a 1/2 DCT scale on 12MP phone
+/// shots (4000px → 2000px ≥ 1920), ~4x cheaper than full-res; on a 4K monitor
+/// it was stretched to twice its size, so a window that big gets 3840.
+fn loupe_edge(want: Option<u32>) -> u32 {
+    match want {
+        Some(w) if w > thumbs::LOUPE_HD => thumbs::LOUPE_4K,
+        _ => thumbs::LOUPE_HD,
+    }
+}
 
 /// Threads the background thumbnail warmer may use. Deliberately small and
 /// machine-aware: v0.3.0 warmed across ALL cores, and a dozen simultaneous
@@ -2085,19 +2089,19 @@ pub async fn thumbnail(
 }
 
 /// Source path for the large loupe/focus view. Images and RAW serve a generated,
-/// orientation-baked, **capped** preview (long edge <= LOUPE_MAX): RAW because the
+/// orientation-baked, **capped** preview (long edge: `loupe_edge(max)`): RAW because the
 /// webview can't render `.NEF`, and ordinary images because handing the webview a
 /// 50MP original makes it paint top-down over several seconds — the capped preview
 /// decodes via the DCT fast path and appears at once. Videos serve the original.
 #[tauri::command]
-pub async fn loupe_src(state: State<'_, AppState>, path: String) -> Result<String, String> {
+pub async fn loupe_src(state: State<'_, AppState>, path: String, max: Option<u32>) -> Result<String, String> {
     let p = PathBuf::from(&path);
     let kind = media::classify(&p);
     match kind {
         Kind::Raw | Kind::Image => {
             let cache_dir = state.cache_dir.lock().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                thumbs::ensure(&cache_dir, &p, kind, LOUPE_MAX)
+                thumbs::ensure(&cache_dir, &p, kind, loupe_edge(max))
                     .map(|o| o.to_string_lossy().to_string())
             })
             .await
@@ -6978,7 +6982,7 @@ pub fn list_rejected(state: State<'_, AppState>, catalog: State<'_, Catalog>) ->
 fn cache_files_for(cache_dir: &Path, src: &str) -> Vec<PathBuf> {
     let p = Path::new(src);
     let mut out = Vec::new();
-    for max in [GRID_MAX, LOUPE_MAX] {
+    for max in thumbs::TIERS {
         if let Some(cp) = thumbs::cache_path(cache_dir, p, max) {
             out.push(cp);
         }

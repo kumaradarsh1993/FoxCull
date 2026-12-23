@@ -533,7 +533,8 @@
     z-index: 301;
     transform: translate(-50%, -50%);
     width: min(940px, calc(100vw - 32px));
-    height: min(660px, calc(100vh - 40px));
+    /* Taller where there's room (a 4K monitor), so a page needs less scrolling. */
+    height: min(clamp(660px, 68vh, 900px), calc(100vh - 40px));
     display: grid;
     grid-template-columns: 216px minmax(0, 1fr);
     overflow: hidden;

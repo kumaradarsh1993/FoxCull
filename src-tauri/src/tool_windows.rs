@@ -32,8 +32,14 @@ fn spec(kind: &str) -> Option<(&'static str, &'static str, f64, f64, f64, f64)> 
 
 /// Queue `payload` (JSON the window understands) for a tool window, open or
 /// focus it, and tell it to look. `payload: None` just brings it forward.
+///
+/// `async` is load-bearing. Building a window inside a SYNCHRONOUS command
+/// deadlocks WebView2 on Windows (documented on `WebviewWindowBuilder::new`):
+/// the window appeared blank and every later command in the whole app went
+/// unanswered. It shipped that way from nightly.3 to .13 because these windows
+/// were built and tested on a Mac, where it works (measured 2026-12-23).
 #[tauri::command]
-pub fn open_tool_window(app: AppHandle, kind: String, payload: Option<String>) -> Result<(), String> {
+pub async fn open_tool_window(app: AppHandle, kind: String, payload: Option<String>) -> Result<(), String> {
     let (label, title, w, h, min_w, min_h) = spec(&kind).ok_or_else(|| format!("unknown window {kind}"))?;
     if let Some(p) = payload {
         INBOX.lock().entry(label.to_string()).or_default().push(p);
@@ -46,7 +52,8 @@ pub fn open_tool_window(app: AppHandle, kind: String, payload: Option<String>) -
         let mut b = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("index.html".into()))
             .title(title)
             .inner_size(w, h)
-            .min_inner_size(min_w, min_h);
+            .min_inner_size(min_w, min_h)
+            .visible(false);
         // macOS: the title bar folds into each window's own top bar (traffic
         // lights inset at the same spot as the library's), as Mac apps do now.
         #[cfg(target_os = "macos")]
@@ -64,7 +71,15 @@ pub fn open_tool_window(app: AppHandle, kind: String, payload: Option<String>) -
         if label != "reel" {
             b = b.disable_drag_drop_handler();
         }
-        b.build().map_err(|e| format!("couldn't open the {kind} window: {e}"))?;
+        let win = b.build().map_err(|e| format!("couldn't open the {kind} window: {e}"))?;
+        // On the library's screen, and larger where that screen is: left to
+        // Windows it opened at laptop size on the primary screen, even with
+        // the library on the 4K one.
+        if let Some(m) = app.get_webview_window("main").and_then(|m| m.current_monitor().ok().flatten()) {
+            crate::window_state::apply(&win, &crate::window_state::centred(&m, 0.72, (w, h)));
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
     }
     let _ = app.emit_to(label, "tool-inbox", ());
     Ok(())
