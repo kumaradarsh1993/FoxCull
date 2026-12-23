@@ -141,7 +141,11 @@ jobs:
         with:
           node-version: '20'
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        # Pinned: Cargo 1.100 moved build scripts' output folder, and tauri-build
+        # 2.6.2 finds target/release by counting folders up from it, so ffmpeg.exe
+        # no longer lands beside foxcull.exe (nightly.14 and .15 failed on this).
+        # Unpin once tauri-build handles the new layout.
+        uses: dtolnay/rust-toolchain@1.99.0
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
       - name: Rust cache
