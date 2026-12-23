@@ -1,27 +1,26 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Made for a 4K monitor, and a freeze fixed
+## Second screen: the picture on one monitor, the library on the other
 
-- **Photos in Focus are sharp on a big screen.** FoxCull prepared every photo at 1920
-  pixels, so a 4K monitor stretched it to twice its size. When the window is on a large
-  high-resolution screen it now prepares 3840 pixels. On a laptop nothing changes.
-- **Edit, Merge and Reel open on Windows again.** Opening any of them froze the whole app.
-  They now open at once, on the same screen as the library.
-- **FoxCull reopens where you left it**: same screen, same size, maximised if it was.
-- **Each screen keeps its own sizes.** The sidebar, filmstrip and grid tiles you set on the
-  monitor no longer follow you to the laptop, and the other way round.
-- **Filmstrip thumbnails no longer get stuck.** After a delete or a refresh, some tiles stayed
-  on a plain "JPG" or "MP4" label until you scrolled away.
-- **Details keeps your columns.** Which ones you show and how wide they are used to reset
-  every time you left the view. Dates and resolutions are no longer cut off, and a wide
-  window shows more columns.
-- **Safer backups.** Your ratings and labels are written fully into the catalog file when you
-  quit or switch to another program, so copying a drive no longer misses the latest ones.
-- Smaller fixes: deleting a photo also removes all its cached thumbnails, small photos aren't
-  enlarged any more, holding an arrow key no longer builds a preview for every photo you
-  pass, the Settings gear doesn't shrink when an update is waiting, exporting asks in
-  FoxCull's own window, and shortcuts are shown with Windows key names on Windows.
+- **Press S, or the new button at the top right.** The photo or video you're on fills your
+  larger monitor, and the library moves to the other one with its grid, folders, filmstrip
+  and marks. Press S again and everything goes back where it was.
+- **A video's controls are on the library's side**: play, a bar to scrub with, the time and
+  your in and out points. Double-click a clip to play it on the big screen.
+- **Every shortcut works from either window**, so it doesn't matter which one you clicked
+  last. Stars, colours, pick and reject show briefly on the big picture as you set them.
+- **Swap screens** exchanges the two. **F** turns the big picture into an ordinary window you
+  can move and resize, and back. With one screen connected, it opens as a window.
+- Unplug the monitor and the mode ends by itself.
 
-Sharper previews take more room: about 2 to 3 MB per photo you open on the big screen,
-kept in the drive's `_FoxCull` folder with the rest of the cache.
+## Compare 2 to 4 shots side by side
+
+- Select two to four and press **C** (or right-click). They fill the second screen, or the
+  library when you have one screen, in whichever arrangement shows them largest; four
+  landscape photos make a 2x2.
+- The arrow keys move between them. Stars, colours, pick and reject go only to the outlined
+  one. Esc goes back.
+
+Everything from the previous build (4K previews, FoxCull reopening where you left it, and the
+Windows freeze in Edit, Merge and Reel) is in this one too.

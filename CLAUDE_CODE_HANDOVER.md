@@ -1,5 +1,20 @@
 # Agent Handover: FoxCull
 
+## 2026-12-23 (later) — second screen and compare (nightly.15)
+
+Ledger: `docs/changes/2026-12-23-second-screen.md`. S puts the active item on
+the other monitor; C compares 2 to 4 selected shots.
+
+- The library decides, the viewer shows. Anything new the viewer needs goes in
+  `ViewerShow` (`src/lib/second-screen.ts`). The viewer never writes settings.
+- Drive a video through `player` in `+page.svelte`, never `loupeComp`: it is
+  Focus's player, a compared clip's, or the one on the second screen.
+- Test with two tabs: `/` and `/?window=viewer`. Don't run `npm run build`
+  meanwhile; it makes the dev server reload both pages.
+- **To try on the Mac:** Swap screens and F (full screen is animated there).
+- Next in line: 1:1 zoom in Focus (BACKLOG), which a 4K screen makes more
+  useful and compare would share.
+
 ## 2026-12-23 — the 4K monitor, window memory, a Windows freeze (nightly.14)
 
 Ledger: `docs/changes/2026-12-23-4k-and-window-memory.md` (13 findings, each

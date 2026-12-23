@@ -9,7 +9,8 @@ section is always the latest state of the world).
 FoxCull — a fast photo/video **culling + lightweight editing** desktop app.
 Tauri 2 + SvelteKit 2 + Svelte 5 (runes) + SQLite (bundled rusqlite). Built for
 one user's real workflow: cull huge Nikon D5200 RAW/JPEG and drone/phone video
-shoots off external SSDs, then export social-ready clips. Private repo:
+shoots off external SSDs, then export social-ready clips. **Public** repo (the in-app
+updater reads its releases without signing in), so nothing personal goes in it:
 `github.com/kumaradarsh1993/FoxCull`. The sibling `fox-cull_archive/` repo is
 frozen history — never edit it.
 

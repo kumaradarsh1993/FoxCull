@@ -1046,3 +1046,10 @@ whole app on Windows. That was one line. The rest was the big screen itself:
 photos prepared at half its resolution, a window that never remembered where it
 was, and one set of sizes shared by two very different screens. Each screen now
 has its own, and photos are prepared at the resolution of the screen they're on.
+
+The same day, the two screens started working together. Press S and the photo
+or video fills the big monitor while the library, with its grid and marks,
+stays on the laptop; press it again and both go back. The library stayed the
+one place that decides anything, which kept every shortcut working from either
+window. Compare came with it: two to four shots side by side, marks going to
+the outlined one.

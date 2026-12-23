@@ -33,7 +33,10 @@
   import { updates, primeUpdateCheck } from "$lib/updates.svelte";
   import { glyphSvg } from "$lib/icons";
   const MOUSE_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="6.5" y="3.5" width="11" height="17" rx="5.5"/><path d="M12 7v3"/></svg>`;
-  import { display, thumbTier, BIG_CSS_WIDTH } from "$lib/display.svelte";
+  import { display, thumbTier, BIG_CSS_WIDTH, LOUPE_4K, LOUPE_HD } from "$lib/display.svelte";
+  import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
+  import CompareGrid from "$lib/components/CompareGrid.svelte";
+  import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -489,15 +492,7 @@
   let countsGen = $state(0);
   let folderRefreshKey = $state(0);
   let gridComp = $state<{ scrollToIndex: (i: number, center?: boolean) => void; columnCount?: () => number } | null>(null);
-  let loupeComp = $state<{
-    togglePlay: () => void;
-    seekBy: (d: number) => void;
-    setInPoint?: () => void;
-    setOutPoint?: () => void;
-    toggleGlimpse?: () => void;
-    nudgeMark?: (dir: -1 | 1, big?: boolean) => boolean;
-    clearMarkSelection?: () => boolean;
-  } | null>(null);
+  let loupeComp = $state<ReturnType<typeof Loupe> | null>(null);
 
   const HOLD_MS = 850;
   let holdMs = $state(0);
@@ -1544,7 +1539,189 @@
   }
 
   function setView(v: ViewMode) {
+    // With the second screen open, Focus IS the second screen: whatever is
+    // active already fills it. Asking for it (Enter, a double-click, the pad)
+    // plays the clip there instead of opening a second player here.
+    if (v === "loupe" && viewerOn) {
+      if (active?.kind === "video" && !active.missing) togglePlayback();
+      return;
+    }
+    comparePaths = []; // Grid, Details or Focus: any of them ends a comparison
     settings.set({ viewMode: v });
+  }
+
+  // ── second screen: the picture on the other monitor ───────────────────────
+  // The viewer window shows whatever is active here; this library stays the
+  // one place that decides (protocol: $lib/second-screen.ts, windows:
+  // second_screen.rs).
+  let viewer = $state<ViewerInfo | null>(null);
+  let viewerOn = $derived(!!viewer?.open);
+  let viewerPlayer = $state<PlayerState | null>(null);
+  let viewerOpening = false;
+  let viewBeforeViewer: ViewMode = "grid";
+
+  async function toggleSecondScreen() {
+    if (viewerOpening) return;
+    if (viewerOn) {
+      await api.viewerClose();
+      return;
+    }
+    viewerOpening = true;
+    try {
+      if (fullscreen) await applyFs(0);
+      viewBeforeViewer = viewMode;
+      if (viewMode === "loupe") setView("grid"); // one player, one sound
+      viewer = await api.viewerOpen();
+      api.logEvent(`SECOND-SCREEN open ${viewer.width}x${viewer.height} screens=${viewer.screens}`);
+      if (viewer.screens < 2) showUndoToast("One screen connected: it opened as a window you can place anywhere");
+    } catch (e) {
+      openAsk({ title: "Couldn't open the second screen", body: String(e) });
+    } finally {
+      viewerOpening = false;
+    }
+  }
+  function onViewerClosed() {
+    if (!viewer) return;
+    viewer = null;
+    viewerPlayer = null;
+    if (viewBeforeViewer === "loupe" && active) setView("loupe");
+  }
+  async function swapScreens() {
+    try {
+      viewer = await api.viewerSwap();
+    } catch (e) {
+      showUndoToast(String(e));
+    }
+  }
+  async function viewerFullscreen() {
+    viewer = await api.viewerFullscreen().catch(() => viewer);
+  }
+
+  /** What the viewer needs to know, sent whole whenever any of it changes. */
+  let viewerState = $derived.by(() => {
+    if (!viewerOn) return null;
+    return {
+      item: active ? $state.snapshot(active) : null,
+      position: active ? `${activeIndex + 1} of ${view.length}` : "",
+      showInfo: showInfoOverlay,
+      casting: !!castDevice,
+      castState: castStatus.playerState,
+      compare: comparing ? $state.snapshot(compareItems) : null,
+    };
+  });
+  let viewerShow: ViewerShow | null = null; // the last one sent, for a viewer still loading
+  let sentIndex = 0;
+  let travel = 1;
+  $effect(() => {
+    if (!viewerState) {
+      viewerShow = null;
+      return;
+    }
+    // The photos to have ready over there: three the way you're going, one back.
+    if (activeIndex !== sentIndex) travel = activeIndex > sentIndex ? 1 : -1;
+    sentIndex = activeIndex;
+    const next: string[] = [];
+    for (const k of [travel, travel * 2, travel * 3, -travel]) {
+      const it = view[activeIndex + k];
+      if (it && !it.missing && (it.kind === "image" || it.kind === "raw")) next.push(it.path);
+    }
+    viewerShow = { ...viewerState, next };
+    tell("viewer", "viewer-show", viewerShow);
+  });
+  onMount(() => {
+    const offs = [
+      hear("viewer-hello", () => viewerShow && tell("viewer", "viewer-show", viewerShow)),
+      hear("viewer-closed", onViewerClosed),
+      hear("viewer-player", (s) => (viewerPlayer = s)),
+      hear("viewer-pick", (path) => activatePath(path)),
+      hear("viewer-output", (path) => void refreshAfterMediaOutput(path)),
+      hear("viewer-ranges", ({ path, ranges }) => {
+        const it = items.find((i) => i.path === path);
+        if (it) it.ranges = ranges;
+      }),
+      // A key pressed on the second screen does what it does here.
+      hear("viewer-key", (k: ViewerKey) => document.body.dispatchEvent(new KeyboardEvent("keydown", { ...k, bubbles: true, cancelable: true }))),
+    ];
+    // Already open (this page was reloaded): pick it up where it is.
+    void api.viewerCheck().then((v) => {
+      if (v?.open) viewer = v;
+    }).catch(() => {});
+    return () => offs.forEach((o) => void o.then((off) => off()));
+  });
+  // Notice a monitor that was unplugged, or full screen changed over there.
+  $effect(() => {
+    if (!viewerOn) return;
+    const t = setInterval(async () => {
+      const v = await api.viewerCheck().catch(() => null);
+      if (v && viewerOn && JSON.stringify(v) !== JSON.stringify(viewer)) {
+        if (v.open) viewer = v;
+        else onViewerClosed();
+      }
+    }, 2000);
+    return () => clearInterval(t);
+  });
+
+  // ── compare: two to four shots side by side ───────────────────────────────
+  // On the second screen when it's open, otherwise in place of the grid. Marks
+  // go to the active one only; the arrows move between them.
+  let comparePaths = $state<string[]>([]);
+  let compareItems = $derived(comparePaths.map((p) => view.find((i) => i.path === p)).filter((i): i is MediaItem => !!i));
+  let comparing = $derived(compareItems.length >= 2);
+  function toggleCompare() {
+    if (comparePaths.length) {
+      comparePaths = [];
+      return;
+    }
+    const picked = view.filter((i) => selected.has(i.path) && i.kind !== "other");
+    if (picked.length < 2) return showUndoToast("Select 2 to 4 shots, then press C to see them side by side");
+    if (picked.length > 4) return showUndoToast("Compare takes up to 4 shots at a time");
+    comparePaths = picked.map((i) => i.path);
+    activatePath(active && comparePaths.includes(active.path) ? active.path : comparePaths[0]);
+  }
+  function activatePath(path: string) {
+    const i = view.findIndex((x) => x.path === path);
+    if (i >= 0) setActiveTo(i);
+  }
+  function stepCompare(d: number) {
+    const at = compareItems.findIndex((i) => i.path === active?.path);
+    const next = compareItems[Math.max(0, Math.min(compareItems.length - 1, at + d))];
+    if (next) activatePath(next.path);
+  }
+  // Choosing something else (a click in the grid, another folder) ends it.
+  $effect(() => {
+    if (comparePaths.length && (!active || !comparePaths.includes(active.path) || compareItems.length < 2)) comparePaths = [];
+  });
+
+  // ── the player, wherever it is ────────────────────────────────────────────
+  // Focus here, a compared clip, or the second screen: the keyboard and the
+  // controller drive it through this one object.
+  type Player = Pick<ReturnType<typeof Loupe>, "togglePlay" | "seekBy" | "setInPoint" | "setOutPoint" | "toggleGlimpse" | "nudgeMark" | "clearMarkSelection">;
+  const remotePlayer: Player = {
+    togglePlay: () => active && tell("viewer", "viewer-cmd", { cmd: "toggle", path: active.path }),
+    seekBy: (s) => tell("viewer", "viewer-cmd", { cmd: "seekBy", s }),
+    setInPoint: () => tell("viewer", "viewer-cmd", { cmd: "in" }),
+    setOutPoint: () => tell("viewer", "viewer-cmd", { cmd: "out" }),
+    toggleGlimpse: () => tell("viewer", "viewer-cmd", { cmd: "glimpse" }),
+    nudgeMark: (dir, big = false) => {
+      if (!viewerPlayer?.picked) return false;
+      tell("viewer", "viewer-cmd", { cmd: "nudge", dir, big });
+      return true;
+    },
+    clearMarkSelection: () => {
+      if (!viewerPlayer?.picked) return false;
+      tell("viewer", "viewer-cmd", { cmd: "clearMark" });
+      return true;
+    },
+  };
+  /** The player holding the active video, or null when none is on show. */
+  let player = $derived.by((): Player | null => {
+    if (active?.kind !== "video" || active.missing) return null;
+    if (viewerOn) return remotePlayer;
+    return viewMode === "loupe" || comparing ? loupeComp : null;
+  });
+  function togglePlayback() {
+    if (castDevice && active?.kind === "video") void toggleCastPlayback();
+    else player?.togglePlay();
   }
 
   /** The library's clips as the Edit window takes them: path, kind, and the
@@ -2031,9 +2208,10 @@
     });
     const CHUNK = 16;
     let done = 0;
-    // Built for the best screen this app is used on right now: preparing on
-    // the laptop with the big screen open must not leave it soft.
-    const loupeEdge = display.loupeEdge;
+    // Built for the best screen in use right now: preparing from the laptop
+    // while the picture is on the big screen must not leave it soft there.
+    const onBig = viewerOn && viewer && Math.max(viewer.width, viewer.height) > LOUPE_HD * 1.15;
+    const loupeEdge = onBig ? LOUPE_4K : display.loupeEdge;
     try {
       for (let i = 0; i < order.length; i += CHUNK) {
         if (prepStop || currentDir !== dir) break; // stopped, or folder switched
@@ -2879,11 +3057,15 @@
         { label: `Restore${n}`, icon: "↩", disabled: !rows.length, action: () => restoreSelected(rows) },
         { label: `Delete permanently${n}…`, icon: "⌫", danger: true, disabled: !rows.length, action: () => purgeSelected(rows) },
         { separator: true },
-        {
-          label: viewMode === "loupe" ? "Back to grid" : "Preview in Focus",
-          icon: "▣",
-          action: () => setView(viewMode === "loupe" ? "grid" : "loupe"),
-        },
+        ...(viewerOn
+          ? []
+          : [
+              {
+                label: viewMode === "loupe" ? "Back to grid" : "Preview in Focus",
+                icon: "▣",
+                action: () => setView(viewMode === "loupe" ? "grid" : "loupe"),
+              } as MenuEntry,
+            ]),
         { label: ctx.kind === "video" ? "Open in system player" : "Open in default app", icon: "▶", action: () => api.openExternal(ctx.path) },
         { separator: true },
         ...(originAbs ? [{ label: `Show original folder (${originFolder(one!.orig)})`, icon: "⤴", action: () => api.reveal(originAbs) } as MenuEntry] : []),
@@ -2923,11 +3105,16 @@
     // Most-used first (audit L12): look, decide, send to a tool, then the
     // stack and events, exports, file actions; Previous / Next last.
     return [
-      {
-        label: viewMode === "loupe" ? "Back to grid" : "Open in Focus",
-        icon: "▣",
-        action: () => setView(viewMode === "loupe" ? "grid" : "loupe"),
-      },
+      ...(viewerOn
+        ? []
+        : [
+            {
+              label: viewMode === "loupe" ? "Back to grid" : "Open in Focus",
+              icon: "▣",
+              action: () => setView(viewMode === "loupe" ? "grid" : "loupe"),
+            } as MenuEntry,
+          ]),
+      ...(ts.length >= 2 && ts.length <= 4 ? [{ label: `Compare ${ts.length} side by side (C)`, icon: "▦", action: toggleCompare } as MenuEntry] : []),
       { label: (allPick ? "Clear pick" : "Pick") + sfx, icon: "✓", on: allPick, action: () => flag("pick") },
       {
         label: (allReject ? "Clear reject" : "Reject") + sfx,
@@ -3648,29 +3835,42 @@
         return;
       }
     }
-    // Video playback keys (Focus mode, active clip): Space toggles play/pause,
+    // Video playback keys (wherever the active clip is on show, see `player`): Space toggles play/pause,
     // , / . and Shift+←/→ step the clip ±5s. For a video, Shift+←/→ seeks rather
     // than extending the selection (that stays the default for photos/grid).
-    if (viewMode === "loupe" && active?.kind === "video" && loupeComp) {
+    if (player) {
       // Ctrl+Space before plain Space, or the play toggle would swallow it.
       if ((e.key === " " || e.code === "Space") && (e.ctrlKey || e.metaKey)) {
-        loupeComp.toggleGlimpse?.();
+        player.toggleGlimpse?.();
         e.preventDefault();
         return;
       }
-      if (e.key === " " || e.code === "Space") { loupeComp.togglePlay(); e.preventDefault(); return; }
-      if (e.key === "[") { loupeComp.setInPoint?.(); e.preventDefault(); return; }
-      if (e.key === "]") { loupeComp.setOutPoint?.(); e.preventDefault(); return; }
+      if (e.key === " " || e.code === "Space") { player.togglePlay(); e.preventDefault(); return; }
+      if (e.key === "[") { player.setInPoint?.(); e.preventDefault(); return; }
+      if (e.key === "]") { player.setOutPoint?.(); e.preventDefault(); return; }
       // A picked in/out marker takes ←/→ (one frame; Shift: ten) and Esc.
-      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.metaKey && !e.ctrlKey && !e.altKey && loupeComp.nudgeMark?.(e.key === "ArrowLeft" ? -1 : 1, e.shiftKey)) {
+      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.metaKey && !e.ctrlKey && !e.altKey && player.nudgeMark?.(e.key === "ArrowLeft" ? -1 : 1, e.shiftKey)) {
         e.preventDefault();
         return;
       }
-      if (e.key === "Escape" && loupeComp.clearMarkSelection?.()) { e.preventDefault(); return; }
-      if (e.shiftKey && e.key === "ArrowRight") { loupeComp.seekBy(5); e.preventDefault(); return; }
-      if (e.shiftKey && e.key === "ArrowLeft") { loupeComp.seekBy(-5); e.preventDefault(); return; }
-      if (e.key === "," || e.key === "<") { loupeComp.seekBy(-5); e.preventDefault(); return; }
-      if (e.key === "." || e.key === ">") { loupeComp.seekBy(5); e.preventDefault(); return; }
+      if (e.key === "Escape" && player.clearMarkSelection?.()) { e.preventDefault(); return; }
+      // (Not with the second screen: there the grid is still in front of you,
+      // and Shift+arrow goes on extending the selection in it.)
+      if (!viewerOn && e.shiftKey && e.key === "ArrowRight") { player.seekBy(5); e.preventDefault(); return; }
+      if (!viewerOn && e.shiftKey && e.key === "ArrowLeft") { player.seekBy(-5); e.preventDefault(); return; }
+      if (e.key === "," || e.key === "<") { player.seekBy(-5); e.preventDefault(); return; }
+      if (e.key === "." || e.key === ">") { player.seekBy(5); e.preventDefault(); return; }
+    }
+    // Comparing: the arrows walk the compared shots, up/down by a row of two.
+    if (comparing && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.startsWith("Arrow")) {
+      stepCompare({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -2, ArrowDown: 2 }[e.key] ?? 0);
+      e.preventDefault();
+      return;
+    }
+    if (comparing && e.key === "Escape") {
+      comparePaths = [];
+      e.preventDefault();
+      return;
     }
     const delta = navDelta(e.key);
     if (delta) {
@@ -3699,7 +3899,9 @@
       }
       return;
     }
-    if (k === "f") { cycleFullscreen(); return; }
+    if (k === "s" && !e.ctrlKey && !e.metaKey && !e.altKey) { if (!e.repeat) void toggleSecondScreen(); e.preventDefault(); return; }
+    if (k === "c" && !e.ctrlKey && !e.metaKey && !e.altKey) { if (!e.repeat) toggleCompare(); e.preventDefault(); return; }
+    if (k === "f") { if (viewerOn) void viewerFullscreen(); else cycleFullscreen(); return; }
     if (k === "l") { dimLevel = (dimLevel + 1) % 3; return; }
     if (k === "g") { setView("grid"); return; }
     if (k === "d") { setView("details"); return; }
@@ -3727,8 +3929,8 @@
     // No culling marks on deleted files.
     if (inTrashFolder && /^(pick|reject|clearMarks|rate\d|label\d)$/.test(a)) return;
     switch (a) {
-      case "prev": move(-1); break;
-      case "next": move(1); break;
+      case "prev": if (comparing) stepCompare(-1); else move(-1); break;
+      case "next": if (comparing) stepCompare(1); else move(1); break;
       case "up": move(navDelta("ArrowUp")); break;
       case "down": move(navDelta("ArrowDown")); break;
       case "pick": flag("pick"); break;
@@ -3745,19 +3947,18 @@
         break;
       }
       case "playPause":
-        if (castDevice && active?.kind === "video") void toggleCastPlayback();
-        else if (viewMode === "loupe" && active?.kind === "video") loupeComp?.togglePlay();
+        togglePlayback();
         break;
       // In/out marking is a Focus-on-a-video act. Say so rather than no-op:
       // from across the room a dead button is indistinguishable from a bug.
       case "markIn":
       case "markOut": {
-        if (viewMode !== "loupe" || active?.kind !== "video") {
-          showUndoToast("In/out points need a video open in Focus");
+        if (!player) {
+          showUndoToast("In/out points need a video open in Focus or on the second screen");
           break;
         }
-        if (a === "markIn") loupeComp?.setInPoint?.();
-        else loupeComp?.setOutPoint?.();
+        if (a === "markIn") player.setInPoint?.();
+        else player.setOutPoint?.();
         showUndoToast(a === "markIn" ? "In point set" : "Out point set");
         break;
       }
@@ -3766,13 +3967,13 @@
         const dir = a === "seekFwd" ? 1 : -1;
         if (castDevice && active?.kind === "video") {
           void seekCastBy(dir * 5);
-        } else if (viewMode === "loupe" && active?.kind === "video") {
+        } else if (player) {
           // Predictable skip: the old strength curve fired at the trigger's
           // first 35% threshold (~2.4s), then jumped to 5s while the trigger was
           // still travelling and repeated every 120ms. One pull is now always
           // ±5s; holding deliberately repeats after the grace period defined in
           // gamepad.svelte.ts.
-          loupeComp?.seekBy(dir * 5);
+          player.seekBy(dir * 5);
         } else {
           move(dir * 10); // photos: triggers leaf through the folder fast
         }
@@ -3788,7 +3989,7 @@
         break;
       case "viewBack": if (viewMode === "loupe") setView("grid"); else if (inTrashFolder) void leaveTrash(); break;
       case "viewForward": if (viewMode !== "loupe" && active) setView("loupe"); break;
-      case "fullscreen": void toggleFullscreen(); break;
+      case "fullscreen": if (viewerOn) void viewerFullscreen(); else void toggleFullscreen(); break;
       case "toggleFilmstrip": toggleFilmstrip(); break;
       case "info": showInfoOverlay = !showInfoOverlay; break;
       case "help": padHelpOpen = !padHelpOpen; break;
@@ -3869,7 +4070,7 @@
           <button class="chip viewChip" class:on={viewMode === "details"} onclick={() => setView("details")} title="Details list (D)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg><span>Details</span>
           </button>
-          <button class="chip viewChip" class:on={viewMode === "loupe"} onclick={() => setView("loupe")} title="Focus — one item large (Enter)">
+          <button class="chip viewChip" class:on={viewMode === "loupe"} disabled={viewerOn} onclick={() => setView("loupe")} title={viewerOn ? "Focus is on the second screen" : "Focus — one item large (Enter)"}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H4a1 1 0 0 0-1 1v4M16 3h4a1 1 0 0 1 1 1v4M8 21H4a1 1 0 0 1-1-1v-4M16 21h4a1 1 0 0 0 1-1v-4"/><circle cx="12" cy="12" r="4"/></svg><span>Focus</span>
           </button>
         </div>
@@ -4458,6 +4659,17 @@
             </div>
           {/if}
         </div>
+        <!-- The picture on the other monitor, the library on this one. -->
+        <button
+          class="ico"
+          class:on={viewerOn}
+          onclick={() => void toggleSecondScreen()}
+          title={viewerOn ? "Close the second screen (S)" : "Second screen (S): the photo or video fills your other monitor, and the library stays here"}
+          aria-label="Second screen"
+          aria-pressed={viewerOn}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="13" height="10" rx="1.6"/><path d="M8.5 14.5V18M5 18h7"/><rect x="17.5" y="9" width="4.5" height="9" rx="1"/></svg>
+        </button>
         <!-- Edit is its own window now (2026-10-04): this opens it beside the
              library, bringing the selected videos if its timeline is empty. -->
         <button class="btn sm editWinBtn" onclick={() => void openEditWindow("seed")} title="Open the Edit window (videos you select here go on its timeline: E adds them, or drag them across)">
@@ -4510,6 +4722,8 @@
             <div class="kbRow"><span class="keys"><kbd>G</kbd></span><span>Grid</span></div>
             <div class="kbRow"><span class="keys"><kbd>D</kbd></span><span>Details</span></div>
             <div class="kbRow"><span class="keys"><kbd>F</kbd></span><span>Play mode — cycle: + strip → bare → off</span></div>
+            <div class="kbRow"><span class="keys"><kbd>S</kbd></span><span>Second screen — picture there, library here</span></div>
+            <div class="kbRow"><span class="keys"><kbd>C</kbd></span><span>Compare 2 to 4 selected, side by side</span></div>
             <div class="kbRow"><span class="keys"><kbd>L</kbd></span><span>Dim lights (cycle)</span></div>
             <div class="kbRow"><span class="keys"><kbd>I</kbd></span><span>Info overlay</span></div>
             <div class="kbRow"><span class="keys"><kbd>B</kbd></span><span>Hide / show the filmstrip</span></div>
@@ -4527,7 +4741,7 @@
             <div class="kbRow"><span class="keys"><kbd>`</kbd></span><span>Clear stars</span></div>
             <div class="kbRow"><span class="keys"><kbd>6</kbd>–<kbd>9</kbd></span><span>Color label</span></div>
             <div class="kbRow"><span class="keys">{#if isMac}<kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd>+<kbd>Z</kbd>{:else}<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd>{/if}</span><span>Undo / redo marks</span></div>
-            <div class="kbGroup">Video (Focus)</div>
+            <div class="kbGroup">Video (Focus or second screen)</div>
             <div class="kbRow"><span class="keys"><kbd>Space</kbd></span><span>Play / pause</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Space</kbd></span><span>Glimpse — sweep the clip to see what's in it</span></div>
             <div class="kbRow"><span class="keys"><kbd>,</kbd> <kbd>.</kbd> · <kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>←/→</kbd></span><span>Step 5 s back / forward</span></div>
@@ -4732,6 +4946,19 @@
               <p>No photos or videos in this folder{settings.s.includeSub ? " or its subfolders" : ""}.</p>
             {/if}
           </div>
+        {:else if comparing && !viewerOn}
+          <CompareGrid
+            items={compareItems}
+            activePath={active?.path ?? null}
+            onpick={activatePath}
+            onclose={() => (comparePaths = [])}
+            onranges={(path, r) => {
+              const it = items.find((i) => i.path === path);
+              if (it) it.ranges = r;
+            }}
+            onchanged={(p) => void refreshAfterMediaOutput(p ?? null)}
+            bind:player={loupeComp}
+          />
         {:else if viewMode === "loupe"}
           <Loupe
             item={active}
@@ -4780,6 +5007,22 @@
         </aside>
       {/if}
     </div>
+
+    {#if viewerOn && viewer}
+      <SecondScreenBar
+        info={viewer}
+        {active}
+        player={viewerPlayer}
+        selectedCount={selected.size}
+        {comparing}
+        ontoggle={togglePlayback}
+        onseek={(frac, final) => tell("viewer", "viewer-cmd", { cmd: "seekTo", frac, final })}
+        oncompare={toggleCompare}
+        onswap={() => void swapScreens()}
+        onfullscreen={() => void viewerFullscreen()}
+        onclose={() => void api.viewerClose()}
+      />
+    {/if}
 
     <!-- active-item info bar -->
     {#if active && inTrashFolder}

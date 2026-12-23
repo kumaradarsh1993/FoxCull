@@ -230,3 +230,16 @@ disk", the two had better be reconciled.
 
 Root cause of the orphaning is unproven (a catalog reset is the leading theory).
 Until it is, adoption is the safety net rather than the fix.
+
+---
+
+## 2026-12-23 · The second screen is a viewer, not a second library
+
+**Question:** show the picture on one monitor and the grid on the other. Two
+full libraries kept in step, or one library and a plain viewer?
+
+**Decided:** one library, one viewer. The library sends the whole of what to
+show each time (`viewer-show`), and the viewer sends back only what it alone
+knows: the video's position, and keys pressed or shots clicked over there.
+There is one selection, one undo stack and one writer of settings, so nothing
+can drift apart. It also leaves one video decoder and one sound.

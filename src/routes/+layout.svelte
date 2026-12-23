@@ -9,6 +9,7 @@
   import EditWindow from "$lib/components/EditWindow.svelte";
   import MergeWindow from "$lib/components/MergeWindow.svelte";
   import ReelWindow from "$lib/components/ReelWindow.svelte";
+  import ViewerWindow from "$lib/components/ViewerWindow.svelte";
 
   // Every FoxCull window loads this app; its label decides what it is. The
   // library page (children) only ever mounts in the main window.
@@ -56,6 +57,8 @@
   <MergeWindow />
 {:else if kind === "reel"}
   <ReelWindow />
+{:else if kind === "viewer"}
+  <ViewerWindow />
 {:else}
   {@render children()}
 {/if}
