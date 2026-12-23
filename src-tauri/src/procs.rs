@@ -203,22 +203,29 @@ mod tests {
         assert!(merge_paused());
         // A second pause is a no-op, not a second suspend.
         assert!(!set_merge_paused(true));
-        let state = || {
-            String::from_utf8(std::process::Command::new("ps").args(["-o", "stat=", "-p", &child.id().to_string()]).output().unwrap().stdout)
-                .unwrap()
-                .trim()
-                .to_string()
+        // Stopping and resuming are signals: the kernel applies them a moment
+        // later, so wait for the state (up to 2 s) instead of reading it once.
+        let becomes_stopped = |pid: u32, want: bool| {
+            (0..100).any(|_| {
+                let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+                let stat = String::from_utf8(out.stdout).unwrap().trim().to_string();
+                assert!(!stat.is_empty(), "process {pid} is gone");
+                let reached = stat.starts_with('T') == want;
+                if !reached {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                reached
+            })
         };
-        assert!(state().starts_with('T'), "stopped: {}", state());
+        assert!(becomes_stopped(child.id(), true), "paused");
         assert!(set_merge_paused(false));
-        assert!(!state().starts_with('T'), "running again: {}", state());
+        assert!(becomes_stopped(child.id(), false), "running again");
 
         // Registered while paused → suspended straight away.
         set_merge_paused(true);
         let mut late = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let late_id = register(&late, None, true);
-        let late_state = String::from_utf8(std::process::Command::new("ps").args(["-o", "stat=", "-p", &late.id().to_string()]).output().unwrap().stdout).unwrap();
-        assert!(late_state.trim().starts_with('T'), "late part held: {late_state}");
+        assert!(becomes_stopped(late.id(), true), "late part held");
 
         let scratch = dir.join(".foxcull-merge-test");
         std::fs::create_dir_all(&scratch).unwrap();
