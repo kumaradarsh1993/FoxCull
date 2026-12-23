@@ -163,12 +163,21 @@ jobs:
       # runner only stages its own target's binary, named with the target triple.
       # Sources: BtbN static builds (Win/Linux, on GitHub) + martin-riedl (macOS
       # arm64). HEVC decode is built into all of them (Osmo Pocket 3 support).
+      #
+      # Windows and Linux are PINNED to one 8.1 build, by checksum. "latest" had
+      # moved to NVENC 13.1, which needs NVIDIA driver 610; GTX 900 and 1000 cards
+      # stop at 582, so their exports silently fell back to the processor. BtbN
+      # deletes daily builds after two weeks but keeps each month's last for two
+      # years, so pin one of those (this is October 2026's). To move: change both
+      # lines here and let "Check ffmpeg" decide.
       - name: Stage ffmpeg sidecar (Windows)
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force src-tauri\binaries | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-win64-gpl-8.1.zip" -OutFile ffmpeg.zip
+          $sum = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash
+          if ($sum -ne "401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f") { throw "ffmpeg.zip isn't the pinned file: $sum" }
           Expand-Archive ffmpeg.zip -DestinationPath ff -Force
           $bin = Get-ChildItem ff -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item $bin.FullName "src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe"
@@ -178,7 +187,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p src-tauri/binaries
-          curl -L -o ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+          curl -fL -o ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1.tar.xz"
+          echo "41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380  ffmpeg.tar.xz" | sha256sum -c -
           tar xf ffmpeg.tar.xz
           BIN=$(find . -path '*/bin/ffmpeg' -type f | head -1)
           cp "$BIN" src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu
@@ -195,6 +205,11 @@ jobs:
           cp "$BIN" src-tauri/binaries/ffmpeg-aarch64-apple-darwin
           chmod +x src-tauri/binaries/ffmpeg-aarch64-apple-darwin
           ls -la src-tauri/binaries
+      # A film made the way Edit makes one, the encoders and filters FoxCull uses,
+      # and the NVIDIA driver NVENC insists on. Before the long build, not after.
+      - name: Check ffmpeg
+        shell: bash
+        run: node scripts/check-ffmpeg.mjs src-tauri/binaries/ffmpeg-*
       # Stamp the build's version from the git tag so every installer/dmg is
       # named AND embedded as e.g. FoxCull_0.6.0_* instead of the
       # committed base version in the config — no more ambiguous downloads. The

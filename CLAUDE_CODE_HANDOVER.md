@@ -1,5 +1,15 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 (night, last) — ffmpeg is pinned (nightly.23)
+
+Ledger: `docs/changes/2026-12-24-ffmpeg-pin.md`.
+
+- **Never go back to "latest" for the bundled ffmpeg.** A new build can ask for a newer
+  NVIDIA driver than older cards can have, and the app then exports on the processor
+  without a word. `scripts/check-ffmpeg.mjs` guards it; run it on any candidate.
+- `EXPORT nvenc failed` in `foxcull.log` is the first thing to look for when an export
+  is slow on a PC with an NVIDIA card.
+
 ## 2026-12-24 (night, later) — menus (nightly.22)
 
 Ledger: `docs/changes/2026-12-24-menus.md`.
@@ -10,7 +20,6 @@ Ledger: `docs/changes/2026-12-24-menus.md`.
 - A menu is about the thing clicked. A setting for the whole app doesn't belong in it.
 - Rows that depend on something still loading go last, so nothing moves under the
   pointer (`missingHere` in `folderMenuEntries`).
-- Next: the ffmpeg pin.
 
 ## 2026-12-24 (night) — Edit, from the ground up (nightly.21)
 
@@ -62,8 +71,8 @@ their numbers). Stable waits for the owner's word.
 - A clip whose `videoWidth` is 0 at `loadedmetadata` has no decodable picture;
   the element reports no error.
 - NVENC in the bundled ffmpeg needs NVIDIA driver 610 since the December builds;
-  the owner's GTX 1070 has 582.28, so exports there fall back to the CPU. Next
-  up: pin ffmpeg 8.1 in `release.yml`.
+  the owner's GTX 1070 has 582.28, so exports there fell back to the CPU.
+  Pinned to 8.1 in nightly.23.
 
 ## 2026-12-23 (later) — second screen and compare (nightly.17)
 

@@ -5609,7 +5609,8 @@ fn reencode_pick_encoder(
             Ok(()) => Ok("reencoded-nvenc".into()),
             // A user cancel ends the ladder — never "retry" a cancelled export.
             Err(e) if e == EXPORT_CANCELLED => Err(e),
-            Err(_) => {
+            Err(e) => {
+                crate::log::line(&format!("EXPORT nvenc failed, using the processor: {e}"));
                 export_reencoded(ffmpeg, req, dest, "x264", tonemap, false, watch)?;
                 Ok("reencoded-x264".into())
             }
