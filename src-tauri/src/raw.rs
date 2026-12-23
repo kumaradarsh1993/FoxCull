@@ -447,6 +447,33 @@ pub fn read_preview(path: &Path, want: u32) -> Result<Vec<u8>, String> {
     })
 }
 
+/// Width and height of the largest picture a RAW's index names, as stored (not
+/// turned upright), reading only the start of the file and of each picture.
+pub fn preview_size(path: &Path) -> Option<(u32, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    f.by_ref().take(media::RAW_HEAD).read_to_end(&mut head).ok()?;
+    let (le, ifd0) = tiff_header(&head).ok()?;
+    let mut size_at = |at: usize| {
+        if let Some(size) = head.get(at..).and_then(media::jpeg_size) {
+            return Some(size);
+        }
+        let mut start = Vec::new();
+        f.seek(SeekFrom::Start(at as u64)).ok()?;
+        f.by_ref().take(64 * 1024).read_to_end(&mut start).ok()?;
+        media::jpeg_size(&start)
+    };
+    collect_candidates(&head, le, ifd0)
+        .0
+        .iter()
+        .filter_map(|c| match &c.source {
+            PreviewSource::Span(at, _) => size_at(*at),
+            PreviewSource::Strips(p) => size_at(p.first()?.0),
+        })
+        .max_by_key(|(w, h)| *w as u64 * *h as u64)
+}
+
 fn tagged_preview<R: std::io::Read + std::io::Seek>(f: &mut R, want: u32) -> Option<Vec<u8>> {
     use std::io::Read;
     /// No preview comes near this; a damaged length must not fill the memory.

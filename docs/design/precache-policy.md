@@ -57,7 +57,7 @@ by hand.
 
 | Artifact | File | Built by | Size | Purpose |
 |---|---|---|---|---|
-| Image/RAW thumbnail | `<hash>.jpg` (one per requested tier) | `thumbs::ensure` | 192 / 320 / 480 / 640 px long edge, by tile size × the window's scale (`thumbTier`) | grid + filmstrip tiles |
+| Image/RAW thumbnail | `<hash>.jpg` (one per requested tier) | `thumbs::ensure` | 192 / 320 / 480 / 640 / 960 / 1280 px long edge, by tile size × the window's scale (`thumbTier`) | grid + filmstrip tiles |
 | Image/RAW Focus preview | `<hash>.jpg` at tier 1920 or 3840; the hash also takes `FOCUS_RENDER`, a number that says how it was made | `thumbs::ensure` | 1920 px; 3840 when the window's long edge exceeds 2208 device px (`display.loupeEdge`). Never larger than the photo | Focus/full-screen picture |
 | Video poster (grid) | `v<hash>.jpg` | `video::ensure_poster` | 480 px box | grid + filmstrip video tiles |
 | Video poster (Focus) | `w<hash>.jpg` | `video::ensure_poster_hires` | 1280 px box | Focus first frame before playback |
@@ -66,6 +66,7 @@ by hand.
 | ~~Hover scrub strip~~ (legacy) | `s<hash>.jpg` + `s<hash>.json` | `video::ensure_scrubstrip` | 8 cols × 160 px tiles, 12–40 frames | read-only: still painted if cached, never built |
 | H.264 proxy | `p<hash>.mp4` | `video::ensure_proxy` | ≤1920 long edge, CRF 22 | clips the webview cannot decode |
 | Video length | catalog table `durations` (rel, seconds, mtime, size), not a cache file | `video_durations` → `video::mp4_duration` (MP4/MOV header: a few small reads, ~0.4 ms per 4 GB Osmo clip) or the ffmpeg banner for other containers | one row per clip | grid length badge, multi-selection total, merge dialog. Fetched on folder open in batches of 64 on the warm pool; validated by (mtime, size) like `captures` |
+| Shape as displayed | catalog table `shapes` (rel, w, h, mtime, size), not a cache file | `media_shapes` → `shapes::shape_of`: header only (RAW index, JPEG head, HEIC index, MP4 track header), the ffmpeg banner for other containers | one row per file | the grid's layout. On folder open the known ones come in one call, the rest in batches of 80 then 240 on two threads of their own; validated by (mtime, size) |
 
 **How a picture is made (changed 2026-12-24).** Tiles: the DCT-scaled decoder,
 or the camera's embedded thumbnail up to 512 px. Focus previews: the whole photo
@@ -284,7 +285,7 @@ Consequences for anyone optimising this next:
 | Warm batch cap | `WARM_CAP` = 600 | `commands.rs` | a folder-open warm can't become an unbounded job |
 | Frontend decode slots | `MAX_INFLIGHT` = 6 | `thumbnail-loader.ts` | enough to fill a viewport, gentle on a USB SSD |
 | Focus previews being built ahead | `MAX_PREVIEW_INFLIGHT` = 3 | `thumbnail-loader.ts` | six at once made each take six times as long, the one just stepped onto included |
-| Frontend queue order | **LIFO**, O(1) cancellation, 240 live max | `thumbnail-loader.ts` | the most recently requested cell is the one on screen now; stale priority entries are tombstones and compacted |
+| Frontend queue order | **newest batch first**, in order within it, O(1) cancellation, 240 live max | `thumbnail-loader.ts` | the most recent screenful is the one on screen now, and it fills from the top; a request is dropped only when no tile waits for it any more (`waiters`); stale priority entries are tombstones and compacted |
 | Frontend dispatch pace | max 12 starts / animation frame | `thumbnail-loader.ts::schedulePump` | cached hits also assign `<img src>`; pacing prevents a settle from becoming one long JS task |
 | Sprite builds | 1 at a time process-wide | `video.rs::SPRITE_BUILD_LOCK` | a second hover queues instead of racing for the disk |
 | Frames per sprite build | `sprite_parallel()` = `(cores/3).clamp(2,4)` | `video.rs` | measured, see §5.1 — this work is CPU-bound, not I/O-bound |

@@ -8,6 +8,7 @@ mod media;
 mod procs;
 mod raw;
 mod second_screen;
+mod shapes;
 mod thumbs;
 mod tool_windows;
 mod updates;
@@ -158,6 +159,7 @@ pub fn run() {
             commands::is_system_root,
             commands::suggested_folders,
             commands::video_durations,
+            commands::media_shapes,
             commands::merge_probe,
             commands::merge_videos,
             commands::disk_free,

@@ -25,7 +25,7 @@ use crate::media::{self, Kind};
 /// `display.svelte.ts`), then the two Focus sizes. Deleting a file removes its
 /// cache at each of these; the list used to be 320 and 1920 only, so the 192
 /// and 480 px files of every deleted photo stayed behind for good.
-pub const TIERS: [u32; 6] = [192, 320, 480, 640, LOUPE_HD, LOUPE_4K];
+pub const TIERS: [u32; 8] = [192, 320, 480, 640, 960, 1280, LOUPE_HD, LOUPE_4K];
 /// The picture for a whole window, on an ordinary screen and on a 4K one.
 pub const LOUPE_HD: u32 = 1920;
 pub const LOUPE_4K: u32 = 3840;

@@ -33,7 +33,7 @@
   let last = $derived(Math.min(items.length - 1, Math.ceil((scrollPos + vpMain) / step) + overscan));
 
   // ── Cell recycling ─────────────────────────────────────────────────────────
-  // Same technique as VirtualGrid (1-D here): a grow-only pool of slots, item `i`
+  // Same technique as PhotoGrid (1-D here): a grow-only pool of slots, item `i`
   // in slot `i % poolSize`. Scrolling repoints existing cells in place instead of
   // destroying/recreating them, so a hard fling of the filmstrip never bursts the
   // mount churn and flicker. Loader pacing handles main-thread backpressure.
@@ -66,7 +66,7 @@
     lastScrollAt = now;
     lastPos = pos;
     scrollPos = pos;
-    // Defer image fetches during a fast fling of the filmstrip — see VirtualGrid.
+    // Defer image fetches during a fast fling of the filmstrip — see PhotoGrid.
     if (delta > step * 2.5 || recentMove > step * 4) setScrolling(true);
     clearTimeout(scrollSettleTimer);
     scrollSettleTimer = setTimeout(() => {
@@ -232,7 +232,7 @@
   .cellpos {
     position: absolute;
     /* Avoid transform-positioned image layers for the same fast-scroll safety
-       contract as VirtualGrid. */
+       contract as PhotoGrid. */
   }
   .strip.h .cellpos {
     top: calc((100% - var(--cell)) / 2);

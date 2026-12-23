@@ -258,3 +258,12 @@ decoding speed.
 directories. Scanning for the longest JPEG-looking stretch needed the whole file
 and was wrong for one NEF in eight. The scan stays only for formats without that
 index, and insists on a real JPEG header.
+
+## 2026-12-24 · Photos keep their shape in the grid; squares are the option
+
+**Decided:** lines of photos in their own shape, about one height each, is the
+default, and squares stay as a setting. A square of a landscape photo is a third
+empty. Shapes are read from file headers and kept in the catalog, so the layout
+needs no pictures. The layout is plain arithmetic in its own file because its
+rules (nothing overlaps, nothing is distorted, every heading fits) are easy to
+check by the thousand and hard to check by eye.

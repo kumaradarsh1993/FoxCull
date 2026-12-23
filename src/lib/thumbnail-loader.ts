@@ -17,8 +17,9 @@
 //    resource cache (a memory-cache hit, no IPC, quick re-decode of a small thumb).
 //  - memoize resolved URLs (bounded LRU) so we never re-invoke Rust for a thumb we
 //    already resolved, but DON'T pin its pixels.
-//  - cap concurrent decodes; serve the CURRENT viewport first (LIFO); a cell that
-//    scrolls away before its decode starts CANCELS its request.
+//  - cap concurrent decodes; serve the CURRENT viewport first (the newest batch of
+//    requests, top to bottom); a cell that scrolls away before its decode starts
+//    CANCELS its request, unless another tile is waiting for the same picture.
 //  - keep ONLY a tiny bounded set of decoded Focus previews warm (those are big,
 //    1920 or 3840px, and re-decoding them IS visible as a blur — the grid is not).
 //  - generation token abandons queued work for the old folder on a switch.
@@ -55,8 +56,23 @@ type QItem = {
   run: () => void;
   drop: () => void;
   revision: number;
+  /** How many tiles asked for it. The grid and the filmstrip share requests, and
+   *  re-sorting a folder hands a photo from one tile to another: the tile that
+   *  lets go must not cancel it for the one that now shows it. */
+  waiters: number;
 };
-type QEntry = { item: QItem; revision: number };
+type QEntry = { item: QItem; revision: number; batch: number };
+/** Requests made in one go (a screen of tiles appearing) are one batch. */
+let batch = 0;
+let batchOpen = false;
+function currentBatch(): number {
+  if (!batchOpen) {
+    batchOpen = true;
+    batch++;
+    setTimeout(() => (batchOpen = false), 0);
+  }
+  return batch;
+}
 let queue: QEntry[] = []; // priority log; `queued` is the authoritative live set
 const queued = new Map<string, QItem>();
 // Hard ceiling on deferred work. Holding ↓ through a 1000-clip folder repoints
@@ -102,17 +118,30 @@ function scheduleFrame(fn: () => void) {
   else setTimeout(fn, 0);
 }
 
+/** The newest batch first, and within it the first asked for: a screen fills
+ *  from the top. Newest-first alone filled it from the bottom right, starting
+ *  with the lines below the window. */
 function takeRunnable(): QItem | null {
-  for (let i = queue.length - 1; i >= 0; i--) {
-    const { item, revision } = queue[i];
-    if (queued.get(item.key) !== item || item.revision !== revision) {
+  let end = queue.length;
+  while (end > 0) {
+    let start = end - 1;
+    while (start > 0 && queue[start - 1].batch === queue[end - 1].batch) start--;
+    for (let i = start; i < end; ) {
+      const { item, revision } = queue[i];
+      if (queued.get(item.key) !== item || item.revision !== revision) {
+        queue.splice(i, 1);
+        end--;
+        continue;
+      }
+      if (laneBusy[item.lane] >= laneCap[item.lane]) {
+        i++;
+        continue;
+      }
       queue.splice(i, 1);
-      continue;
+      queued.delete(item.key);
+      return item;
     }
-    if (laneBusy[item.lane] >= laneCap[item.lane]) continue;
-    queue.splice(i, 1);
-    queued.delete(item.key);
-    return item;
+    end = start;
   }
   return null;
 }
@@ -157,7 +186,7 @@ function schedulePump() {
 // frame-paced scheduler releases at most one row per paint.
 let scrolling = false;
 // ── the gate must NOT be able to latch ───────────────────────────────────────
-// `scrolling` is raised here and lowered by VirtualGrid's 160 ms settle timer.
+// `scrolling` is raised here and lowered by PhotoGrid's 160 ms settle timer.
 // That timer is a `setTimeout` on the main thread, so it cannot interrupt a long
 // task. The frame-paced scheduler prevents that task now; this ceiling is the
 // secondary guarantee that a missed caller-side settle cannot leave the gate on
@@ -308,7 +337,7 @@ export const loaderGeneration = () => generation;
  *  view before its decode began). In-flight requests are cheap to let finish. */
 function cancel(key: string) {
   const item = queued.get(key);
-  if (!item) return;
+  if (!item || --item.waiters > 0) return;
   queued.delete(key);
   item.revision++;
   item.drop();
@@ -352,8 +381,7 @@ let loupeWanted = new Set<string>(); // edge:path around the photo on screen now
 export function prefetchLoupe(paths: string[], edge: number): void {
   loupeWanted = new Set(paths.map((p) => `${edge}:${p}`));
   for (const id of loupeInflight) if (!loupeWanted.has(id)) cancel(`loupe:${id}`);
-  // The queue serves the newest request first, so ask for the nearest last.
-  for (let i = paths.length - 1; i >= 0; i--) prefetchOne(paths[i], edge);
+  for (const p of paths) prefetchOne(p, edge);
 }
 
 function prefetchOne(path: string, edge: number): void {
@@ -398,8 +426,9 @@ function enqueue(key: string, fetchFsPath: () => Promise<string>, lane: Lane = "
   if (existing) {
     const item = queued.get(key);
     if (item) {
+      item.waiters++;
       item.revision++;
-      queue.push({ item, revision: item.revision });
+      queue.push({ item, revision: item.revision, batch: currentBatch() });
       if (queue.length > MAX_QUEUE_STORAGE) compactQueue();
     }
     return existing;
@@ -413,6 +442,7 @@ function enqueue(key: string, fetchFsPath: () => Promise<string>, lane: Lane = "
     key,
     lane,
     revision: 0,
+    waiters: 1,
     run: () => {
       if (myGen !== generation) {
         if (pending.get(key) === promise) pending.delete(key);
@@ -452,7 +482,7 @@ function enqueue(key: string, fetchFsPath: () => Promise<string>, lane: Lane = "
     },
   };
   queued.set(key, item);
-  queue.push({ item, revision: item.revision });
+  queue.push({ item, revision: item.revision, batch: currentBatch() });
   trimQueue();
   schedulePump();
   jobStateChanged();
@@ -467,8 +497,9 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
   if (existing) {
     const item = queued.get(key);
     if (item) {
+      item.waiters++;
       item.revision++;
-      queue.push({ item, revision: item.revision });
+      queue.push({ item, revision: item.revision, batch: currentBatch() });
       if (queue.length > MAX_QUEUE_STORAGE) compactQueue();
     }
     return existing;
@@ -482,6 +513,7 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
     key,
     lane: "heavy",
     revision: 0,
+    waiters: 1,
     run: () => {
       if (myGen !== generation) {
         if (stripPending.get(key) === promise) stripPending.delete(key);
@@ -513,7 +545,7 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
     },
   };
   queued.set(key, item);
-  queue.push({ item, revision: item.revision });
+  queue.push({ item, revision: item.revision, batch: currentBatch() });
   trimQueue();
   schedulePump();
   jobStateChanged();

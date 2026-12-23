@@ -94,6 +94,7 @@
     { id: "surround", section: "appearance", card: "Look", label: "Behind the pictures", desc: "The colour around tiles and around the picture in Focus. 18% grey is the photographer's neutral for judging exposure.", keys: "surround background grey gray black viewport exposure" },
     { id: "uiScale", section: "appearance", card: "Look", label: "Interface size", desc: "Compact fits more on a laptop screen. TV is for a screen across the room.", keys: "zoom scale large small text font" },
     { id: "filmstrip", section: "appearance", card: "Layout", label: "Filmstrip", desc: "Where the strip of thumbnails docks. Each view remembers whether it's shown.", keys: "strip dock bottom left right hide" },
+    { id: "tileShape", section: "appearance", card: "Layout", label: "Photos in the grid", desc: "In their own shape, in even lines, or every one inside a square.", keys: "justified rows natural square crop aspect layout mosaic tiles" },
     { id: "tileLength", section: "appearance", card: "Layout", label: "Video length on tiles", desc: "A small badge with each video's length.", keys: "duration badge tile" },
     { id: "tileName", section: "appearance", card: "Layout", label: "File names on tiles", desc: "The file name under every tile.", keys: "caption filename tile" },
     { id: "tileBadges", section: "appearance", card: "Layout", label: "Marks on tiles", desc: "Minimal shows the flag, stars and colour. Standard adds length and stacks, and shows segments, events and tags when you point at a tile. Everything shows all of it, always.", keys: "badges icons overlay tile marks clutter" },
@@ -403,6 +404,12 @@
           <svg class="dock" viewBox="0 0 16 12" aria-hidden="true"><rect x="0.5" y="0.5" width="15" height="11" rx="2" />{#if v === "bottom"}<rect class="f" x="2" y="8" width="12" height="2" rx=".6" />{:else if v === "left"}<rect class="f" x="2" y="2" width="2.4" height="8" rx=".6" />{:else if v === "right"}<rect class="f" x="11.6" y="2" width="2.4" height="8" rx=".6" />{/if}</svg>
           {l}
         </button>
+      {/each}
+    </div>
+  {:else if id === "tileShape"}
+    <div class="seg" role="radiogroup" aria-label="Photos in the grid">
+      {#each [["natural", "Own shape"], ["square", "Squares"]] as [v, l] (v)}
+        <button class:on={settings.s.tileShape === v} role="radio" aria-checked={settings.s.tileShape === v} onclick={() => settings.set({ tileShape: v as "natural" | "square" })}>{l}</button>
       {/each}
     </div>
   {:else if id === "tileBadges"}

@@ -202,9 +202,10 @@ defaults are someone else's:
   are the Merge window; `ReelWindow.svelte` + `ReelBoard.svelte` the Reel
   window (rules in `lib/reel.ts`, beats from `beats.rs`). In/out segment rules
   live in `lib/segments.ts`. `+layout.svelte` picks the view by window label.
-- `lib/components/` — Loupe (zoomable viewer), VirtualGrid/VirtualStrip
+- `lib/components/` — Loupe (zoomable viewer), PhotoGrid (laid out by
+  `lib/grid-layout.ts`, checked by `scripts/check-grid-layout.mjs`)/VirtualStrip
   (windowed rendering; the strip's wheel handling differs per OS on purpose),
-  SectionedGrid, DetailsView, TrashPanel, ActivityBar (the job centre),
+  DetailsView, TrashPanel, ActivityBar (the job centre),
   ContextMenu, Thumb, TreeNode.
 - `lib/api.ts` — every Tauri `invoke` goes through here (typed wrappers).
   `lib/cast.ts` — cast commands. `lib/types.ts` — shared types.

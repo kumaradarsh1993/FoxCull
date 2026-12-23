@@ -106,7 +106,7 @@
   });
 
   // ── don't fetch anything for a tile nobody can see ────────────────────────
-  // The library grid is virtualized (VirtualGrid/VirtualStrip), so only visible
+  // The library grid is virtualized (PhotoGrid/VirtualStrip), so only visible
   // tiles are ever mounted and this observer costs nothing there. EditStudio's
   // source pane is NOT virtualized — it renders one Thumb per file in a plain
   // {#each} — so on the owner's 229-clip folder of 4K60 Osmo footage, opening
@@ -465,8 +465,8 @@
     overflow: hidden;
   }
   .media {
-    max-width: 100%;
-    max-height: 100%;
+    width: 100%;
+    height: 100%;
     object-fit: contain;
     opacity: 0;
   }

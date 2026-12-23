@@ -57,7 +57,7 @@ offered as accents.
 - **Controls:** 24 chip · 28 toolbar · 32 button · 40 hero (play). Icons
   16 / 18 px at a 1.75 px stroke. Focus ring 2 px accent, 2 px out.
 - **Sizes:** toolbar 52–54 px with the traffic lights inside; info bar 36;
-  sidebar 240 (200–360); rows 28; grid tile 180 (120–320), gap 12 / 6;
+  sidebar 240 (200–360); rows 28; grid: photos in their own shape, lines of 0.86 × the size slider, 6 px between photos and 14 between lines (since .20);
   filmstrip cell 96; menus 240–320 wide; sheets ≤ 940 × 660.
 - **Motion:** 120 ms hover, 160 ms menus (ease-out), 220 ms sheets; nothing
   moves under Reduce Motion.

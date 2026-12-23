@@ -130,7 +130,7 @@
   });
 
   // ── Row recycling ──────────────────────────────────────────────────────────
-  // Same technique as VirtualGrid: a grow-only slot pool, row `index` rendered in
+  // Same technique as PhotoGrid: a grow-only slot pool, row `index` rendered in
   // slot `index % poolSize`, keyed by slot so scrolling repoints existing rows
   // (and their Thumb) in place instead of destroying/recreating them. Rows are
   // positioned with `top` (not a CSS transform, which promoted a compositor layer

@@ -1823,7 +1823,10 @@
     cursor: grab;
     z-index: 3;
     overflow: hidden;
+    container-type: inline-size;
   }
+  /* No room for the number: leave it off instead of cutting it in half. */
+  @container (max-width: 15px) { .segno { display: none; } }
   .seg.last { background: color-mix(in srgb, var(--pick) 78%, transparent); }
   /* An open in, running to the playhead until ] closes it. */
   .seg.pending {

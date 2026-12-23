@@ -20,8 +20,8 @@
   import TreeNode from "$lib/components/TreeNode.svelte";
   import Thumb from "$lib/components/Thumb.svelte";
   import Loupe from "$lib/components/Loupe.svelte";
-  import VirtualGrid from "$lib/components/VirtualGrid.svelte";
-  import SectionedGrid from "$lib/components/SectionedGrid.svelte";
+  import PhotoGrid from "$lib/components/PhotoGrid.svelte";
+  import type { GridSection } from "$lib/grid-layout";
   import VirtualStrip from "$lib/components/VirtualStrip.svelte";
   import DetailsView from "$lib/components/DetailsView.svelte";
   import ContextMenu, { type MenuEntry } from "$lib/components/ContextMenu.svelte";
@@ -491,7 +491,7 @@
   // Bumped by the tree's ↻ button to make expanded folders recount their badges.
   let countsGen = $state(0);
   let folderRefreshKey = $state(0);
-  let gridComp = $state<{ scrollToIndex: (i: number, center?: boolean) => void; columnCount?: () => number } | null>(null);
+  let gridComp = $state<{ scrollToIndex: (i: number, center?: boolean) => void; above: (i: number, dir: 1 | -1) => number } | null>(null);
   let loupeComp = $state<ReturnType<typeof Loupe> | null>(null);
 
   const HOLD_MS = 850;
@@ -940,6 +940,8 @@
   // grouped by day needs one label per day.
   const dayInMonth = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", timeZone: "UTC" });
   const fullDay = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const dayThisYear = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
+  const shortMonth = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" });
   const wholeMonth = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
   function sectionPartLabel(it: MediaItem, g: typeof settings.s.groupBy): string {
     if (g === "folder") return parentName(it.path);
@@ -948,27 +950,20 @@
     const d = new Date(wallTime(it) * 1000);
     if (g === "year") return `${d.getUTCFullYear()}`;
     if (g === "day") {
+      // Shot times are wall-clock time kept as UTC, so "today" is worked out the same way.
+      const now = new Date();
+      const ago = Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())) / 86_400_000);
+      if (ago === 0) return "Today";
+      if (ago === 1) return "Yesterday";
       // Under a month/week parent the month is already said: "Fri 26".
       const parentHasMonth = settings.s.groupBy === "month" || settings.s.groupBy === "week";
       return parentHasMonth && settings.s.subgroupBy === "day"
         ? dayInMonth.format(d)
-        : fullDay.format(d);
+        : (d.getUTCFullYear() === now.getFullYear() ? dayThisYear : fullDay).format(d);
     }
     const mon = wholeMonth.format(d);
     if (g === "week") return `${mon} · Week ${Math.floor((d.getUTCDate() - 1) / 7) + 1}`;
     return mon;
-  }
-
-  function sectionKey(it: MediaItem): string {
-    const primary = sectionPartKey(it, settings.s.groupBy);
-    const sub = settings.s.subgroupBy !== settings.s.groupBy ? sectionPartKey(it, settings.s.subgroupBy) : "";
-    return [primary, sub].filter(Boolean).join("\0") || "all";
-  }
-
-  function sectionLabel(it: MediaItem): string {
-    const primary = sectionPartLabel(it, settings.s.groupBy);
-    const sub = settings.s.subgroupBy !== settings.s.groupBy ? sectionPartLabel(it, settings.s.subgroupBy) : "";
-    return [primary, sub].filter(Boolean).join(" / ") || "All media";
   }
 
   // type → rating/label/flag/tag filters → sort, in one pass. Grouping by month
@@ -1017,13 +1012,28 @@
     // Work each file's section and sort value out ONCE, then compare plain
     // numbers. Doing it inside the comparison meant a date and two strings built
     // for both files some thirty thousand times for a folder of 3,000.
-    const rows = arr.map((it) => ({ it, path: it.path, value: sortValue(it), key: hasGrouping ? sectionKey(it) : "" }));
-    const rank = new Map([...new Set(rows.map((r) => r.key))].sort(collator.compare).map((key, i) => [key, i]));
-    const keyed = rows.map((r) => ({ ...r, section: rank.get(r.key) ?? 0 }));
-    return keyed
+    const sub = settings.s.subgroupBy !== g ? settings.s.subgroupBy : "none";
+    const ranks = (keys: string[]) => new Map([...new Set(keys)].sort(collator.compare).map((key, i) => [key, i]));
+    const outer = arr.map((it) => (hasGrouping ? sectionPartKey(it, g) : ""));
+    const inner = arr.map((it) => (hasGrouping ? sectionPartKey(it, sub) : ""));
+    const outerRank = ranks(outer);
+    const innerRank = ranks(inner);
+    // Dates follow the sort direction (newest first puts the newest day on top,
+    // not just the newest photo of each day); folders and types stay A to Z.
+    const od = DATE_GROUPS.has(g) ? dir : 1;
+    const id = DATE_GROUPS.has(sub) ? dir : 1;
+    return arr
+      .map((it, i) => ({
+        it,
+        path: it.path,
+        value: sortValue(it),
+        outer: (outerRank.get(outer[i]) ?? 0) * od,
+        inner: (innerRank.get(inner[i]) ?? 0) * id,
+      }))
       .sort(
         (a, b) =>
-          a.section - b.section ||
+          a.outer - b.outer ||
+          a.inner - b.inner ||
           // "name" (and every tie) resolves to folder-grouped numeric path order.
           (a.value - b.value || collator.compare(a.path, b.path)) * dir,
       )
@@ -1036,15 +1046,16 @@
   let view = $derived.by(() => {
     if (inTrashFolder) return baseView; // no stacks in the Trash: every file stands alone
     const out: MediaItem[] = [];
-    const emitted = new Set<string>();
     for (const it of baseView) {
       const group = relatedIndex.groupByPath.get(it.path);
       if (!group) {
         out.push(it);
         continue;
       }
-      if (emitted.has(group.id)) continue;
-      emitted.add(group.id);
+      // A stack stands where the photo it's named after belongs. Going by its
+      // first file instead put a RAW pair in the middle of Photos, or an old
+      // shot under today because its export is new, and split that section in two.
+      if (group.representative.path !== it.path) continue;
       if (groupExpanded(group)) out.push(...group.items);
       else out.push(group.representative);
     }
@@ -1052,12 +1063,10 @@
   });
   let relatedHiddenCount = $derived(Math.max(0, baseView.length - view.length));
 
-  type GridSection = { label: string; count: number; level?: 1 | 2; cellCount?: number };
-
   // Grouped grid sections over the sorted view. Group + subgroup render as true
   // nested headers: the parent carries a total count, the child owns the cells.
   let sections = $derived.by(() => {
-    const out: GridSection[] = [];
+    const out: (GridSection & { videos: number })[] = [];
     const primaryBy = settings.s.groupBy !== "none" ? settings.s.groupBy : settings.s.subgroupBy;
     const subBy =
       settings.s.groupBy !== "none" && settings.s.subgroupBy !== "none" && settings.s.subgroupBy !== settings.s.groupBy
@@ -1065,13 +1074,26 @@
         : "none";
     let primaryKey = "";
     let subKey = "";
-    let primary: GridSection | null = null;
-    let leaf: GridSection | null = null;
+    let primary: (typeof out)[number] | null = null;
+    let leaf: (typeof out)[number] | null = null;
+    // The timeline's marks: years, or months when it is all one year.
+    const dated = DATE_GROUPS.has(primaryBy) && view.length > 0;
+    const yearOf = (it: MediaItem) => new Date(wallTime(it) * 1000).getUTCFullYear();
+    const manyYears = dated && yearOf(view[0]) !== yearOf(view[view.length - 1]);
+    const size = (g: typeof settings.s.groupBy) => (g === "day" ? "day" : "title") as "day" | "title";
     for (const it of view) {
       const anchor = relatedIndex.groupByPath.get(it.path)?.representative ?? it;
       const pk = sectionPartKey(anchor, primaryBy);
       if (pk !== primaryKey) {
-        primary = { label: sectionPartLabel(anchor, primaryBy) || "All media", count: 0, level: 1, cellCount: 0 };
+        primary = {
+          label: sectionPartLabel(anchor, primaryBy) || "All media",
+          count: 0,
+          videos: 0,
+          level: 1,
+          cellCount: 0,
+          size: size(primaryBy),
+          tick: dated ? (manyYears ? `${yearOf(anchor)}` : shortMonth.format(new Date(wallTime(anchor) * 1000))) : undefined,
+        };
         out.push(primary);
         primaryKey = pk;
         subKey = "";
@@ -1080,19 +1102,28 @@
       if (subBy !== "none") {
         const sk = sectionPartKey(anchor, subBy);
         if (sk !== subKey) {
-          leaf = { label: sectionPartLabel(anchor, subBy) || "Other", count: 0, level: 2, cellCount: 0 };
+          leaf = { label: sectionPartLabel(anchor, subBy) || "Other", count: 0, videos: 0, level: 2, cellCount: 0, size: "day" };
           out.push(leaf);
           subKey = sk;
         }
         if (primary) primary.count++;
+        if (primary && it.kind === "video") primary.videos++;
         if (leaf) {
           leaf.count++;
           leaf.cellCount = (leaf.cellCount ?? 0) + 1;
         }
       } else if (primary) {
         primary.count++;
+        if (it.kind === "video") primary.videos++;
         primary.cellCount = (primary.cellCount ?? 0) + 1;
       }
+    }
+    // Large headings say what's in them; a day just says how many.
+    const say = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+    for (const s of out) {
+      if (s.size !== "title") continue;
+      const photos = s.count - s.videos;
+      s.note = [photos && say(photos, "photo"), s.videos && say(s.videos, "video")].filter(Boolean).join(" · ");
     }
     return out;
   });
@@ -1124,7 +1155,8 @@
   let missingInView = $derived(tally.missing);
   let stripCell = $derived(Math.max(64, settings.s.filmstripSize - 24));
   // Thumbnail decode sizes, matched to how big the cells are actually drawn.
-  let gridThumbTier = $derived(thumbTier(settings.s.gridSize, display.dpr));
+  // A photo in its own shape is wider than the square it used to sit in.
+  let gridThumbTier = $derived(thumbTier(settings.s.gridSize * (settings.s.tileShape === "square" ? 1 : 1.5), display.dpr));
   let stripThumbTier = $derived(thumbTier(stripCell, display.dpr));
 
   // The window's screen changed (or was measured for the first time): that
@@ -1214,7 +1246,7 @@
           title: "Quit while FoxCull is still working?",
           body:
             (running.length ? `Still running: ${running.join(", ")}.\n\n` : "") +
-            "Quitting stops it. A merge or export in progress is deleted (nothing half-finished is left behind); files a move already finished stay where they went.",
+            "Quitting stops it. A merge, an export or a playable copy in progress is deleted (nothing half-finished is left behind); files a move already finished stay where they went.",
           confirmLabel: "Stop and quit",
           onconfirm: async () => {
             await api.quitApp().catch(() => {});
@@ -1443,6 +1475,8 @@
     // needs them (sort-by-capture or month grouping). Cached after the first pass.
     maybeFetchCaptures();
     void fetchDurations(dir);
+    shapesFor = ""; // a re-read may have brought new files
+    void fetchShapes(dir);
   }
 
   /** Lengths of the folder's videos, in batches so a big folder's badges and
@@ -1464,6 +1498,65 @@
         return;
       }
     }
+  }
+
+  // ── each photo's shape ────────────────────────────────────────────────────
+  // Width over height as displayed. The ones seen before come at once from the
+  // catalog; the rest are read from the files' headers in the order they are on
+  // screen, and the grid settles around the photo you're looking at.
+  let shapes = $state.raw<Record<string, number>>({});
+  let shapesFor = "";
+  async function fetchShapes(dir: string) {
+    if (shapesFor === dir || settings.s.tileShape === "square") return;
+    shapesFor = dir;
+    const add = (rows: { path: string; w: number; h: number }[]) => {
+      if (!rows.length) return;
+      const next = { ...shapes };
+      for (const r of rows) next[r.path] = r.w / r.h;
+      shapes = next;
+    };
+    const stale = () => shapesFor !== dir || currentDir !== dir;
+    try {
+      const all = view.map((it) => it.path);
+      const known = new Set(all);
+      for (const it of items) if (!known.has(it.path)) all.push(it.path);
+      add(await api.mediaShapes(dir, all, true));
+      const todo = all.filter((p) => !(p in shapes));
+      for (let k = 0; k < todo.length && !stale(); k += k ? 240 : 80) add(await api.mediaShapes(dir, todo.slice(k, k + (k ? 240 : 80)), false));
+    } catch {
+      if (shapesFor === dir) shapesFor = ""; // let a later open retry
+    }
+  }
+  $effect(() => {
+    // Switched over from squares: this folder's shapes were never asked for.
+    if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes(currentDir));
+  });
+  let aspects = $derived.by(() => {
+    if (settings.s.tileShape === "square") return null;
+    // A long panorama or a tall screenshot keeps to these and shows whole, with
+    // a margin: one photo must not take a line of its own.
+    return view.map((it) => Math.min(3.2, Math.max(0.5, shapes[it.path] ?? (it.kind === "video" ? 16 / 9 : it.kind === "raw" ? 1.5 : 4 / 3))));
+  });
+
+  // The tick beside a heading. One selected photo is just the one you're on.
+  const selectedIn = (start: number, n: number) => {
+    if (selected.size < 2) return 0;
+    let c = 0;
+    for (let i = start; i < start + n; i++) if (view[i] && selected.has(view[i].path)) c++;
+    return c;
+  };
+  function selectSection(start: number, n: number, on: boolean) {
+    const next = selected.size < 2 ? new Set<string>() : new Set(selected);
+    for (const it of view.slice(start, start + n)) {
+      if (on) next.add(it.path);
+      else next.delete(it.path);
+    }
+    if (on && view[start]) {
+      activeIndex = start;
+      selectionAnchor = view[start].path;
+    } else if (!next.size && active) next.add(active.path);
+    selected = next;
+    rememberActive();
   }
 
   /** 83.4 → "1:23"; 3723 → "1:02:03". */
@@ -2138,9 +2231,8 @@
 
   function navDelta(key: string) {
     if (viewMode === "grid") {
-      const cols = Math.max(1, gridComp?.columnCount?.() ?? 1);
-      if (key === "ArrowDown") return cols;
-      if (key === "ArrowUp") return -cols;
+      const dir = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+      if (dir) return gridComp ? gridComp.above(activeIndex, dir) - activeIndex : 0;
     }
     if (key === "ArrowRight" || key === "ArrowDown") return 1;
     if (key === "ArrowLeft" || key === "ArrowUp") return -1;
@@ -3916,7 +4008,7 @@
       e.preventDefault();
       return;
     }
-    const delta = navDelta(e.key);
+    const delta = e.key === "Home" ? -activeIndex : e.key === "End" ? view.length - 1 - activeIndex : navDelta(e.key);
     if (delta) {
       // Grid/detail/filmstrip buttons keep DOM focus after a mouse click. The
       // first arrow key then turns that OLD button's global :focus-visible ring
@@ -4100,6 +4192,14 @@
     if (item.kind === "image" && meta?.group.badges.includes("RAW+JPEG")) return "JPG";
     return null;
   }
+  // An open RAW+JPEG pair says RAW on one half and JPG on the other, and the
+  // gold line says they belong together; a folded one says RAW+JPEG. Every tile
+  // used to carry both, plus "Original" and "Sidecar".
+  const tileKind = (item: MediaItem, meta: RelatedMeta | undefined) =>
+    isCollapsedRepresentative(item, meta) && meta?.group.badges.includes("RAW+JPEG") ? null : rawKindTag(item, meta);
+  const stackBadges = (item: MediaItem, meta: RelatedMeta) =>
+    meta.group.badges.filter((b) => b !== "RAW+JPEG" || isCollapsedRepresentative(item, meta)).slice(0, 2);
+  const pairOnly = (meta: RelatedMeta) => meta.group.badges.length === 1 && meta.group.badges[0] === "RAW+JPEG";
 </script>
 
 <svelte:window {onkeydown} {onmouseup} oncontextmenu={onGlobalContextMenu} onpointerdown={onGlobalPointerDown} />
@@ -4182,37 +4282,37 @@
         </span>
       {:else if settings.s.tileInfo.name}<span class="tileName" title={item.name}>{item.name}</span>{/if}
       <span class="ov">
-        {#if rel}
-          <span class="rel-badges">
-            {#each rel.group.badges.slice(0, 2) as b}
-              <span>{b}</span>
-            {/each}
-          </span>
-          <span class="rel-role">{relatedRoleLabel(rel)}</span>
-          {#if rel.group.orphaned && rel.index === 0}
-            <span class="rel-orphan" title="Original source is no longer present — these are its edits/exports">no orig</span>
+        <!-- Four corners, one job each: what it is, where it came from, your
+             rating, and what it carries. Chips in a corner line up by
+             themselves, so none has to be placed around the others. -->
+        <span class="edge top"><span class="tl">
+          {#if item.flag === "pick"}<span class="fl pick">✓</span>{:else if item.flag === "reject"}<span class="fl x">✕</span>{/if}
+          {#if tileKind(item, rel)}<span class="chp kind" class:raw={item.kind === "raw"}>{tileKind(item, rel)}</span>{/if}
+          {#if rel}
+            {#each stackBadges(item, rel) as b}<span class="chp stk">{b}</span>{/each}
+            {#if !pairOnly(rel)}<span class="chp rel-role">{relatedRoleLabel(rel)}</span>{/if}
+            {#if rel.group.orphaned && rel.index === 0}
+              <span class="chp rel-orphan" title="Original source is no longer present — these are its edits/exports">no orig</span>
+            {/if}
           {/if}
-          {#if isCollapsedRepresentative(item, rel)}
-            <span class="rel-count">{rel.count}</span>
+        </span>
+        <span class="tr">
+          {#if derivativeBadge(item.name)}<span class="chp deriv" title="Exported by FoxCull ({derivativeBadge(item.name)})">{derivativeBadge(item.name)}</span>{/if}
+          {#if item.missing}<span class="gonemark" title="File not found — right-click to relink">?</span>{/if}
+          {#if item.label}<span class="lbl-dot" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
+        </span></span>
+        <span class="edge bottom"><span class="bl">
+          {#if item.rating > 0}<span class="chp stars"><span class="all">{"★".repeat(item.rating)}</span><span class="few">★ {item.rating}</span></span>{/if}
+        </span>
+        <span class="br">
+          {#if item.ranges?.length}<span class="chp cutdot" title={`${item.ranges.length} in/out range${item.ranges.length === 1 ? "" : "s"} marked: ${item.ranges.length === 1 ? "it goes" : "they go"} to Edit as ${item.ranges.length === 1 ? "a segment" : "separate segments"}`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
+          {#if item.events.length}<span class="chp evtdot" title={`Event: ${item.events.join(", ")}`}>✦</span>{/if}
+          {#if item.tags.length}
+            <span class="chp tagdot" title={item.tags.join(", ")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.2V4.5a1 1 0 0 1 1-1h6.7a2 2 0 0 1 1.4.6l7.3 7.3a2 2 0 0 1 0 2.8l-5.7 5.7a2 2 0 0 1-2.8 0l-7.3-7.3a2 2 0 0 1-.6-1.4z"/><circle cx="8" cy="8" r="1.4"/></svg></span>
           {/if}
-        {/if}
-        {#if item.label}<span class="lbl-dot" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
-        {#if item.flag === "reject"}<span class="fl x">✕</span>{/if}
-        {#if item.flag === "pick"}<span class="fl pick">✓</span>{/if}
-        {#if item.rating > 0}<span class="stars">{"★".repeat(item.rating)}</span>{/if}
-        {#if item.tags.length || item.events.length || len != null || item.ranges?.length}
-          <!-- One bottom-right cluster, so the length badge and the tag/event
-               glyphs line up instead of being hand-offset around each other. -->
-          <span class="br">
-            {#if item.ranges?.length}<span class="cutdot" title={`${item.ranges.length} in/out range${item.ranges.length === 1 ? "" : "s"} marked: ${item.ranges.length === 1 ? "it goes" : "they go"} to Edit as ${item.ranges.length === 1 ? "a segment" : "separate segments"}`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
-            {#if item.events.length}<span class="evtdot" title={`Event: ${item.events.join(", ")}`}>✦</span>{/if}
-            {#if item.tags.length}<span class="tagdot" title={item.tags.join(", ")}>🏷</span>{/if}
-            {#if len != null}<span class="dur">{fmtDur(len)}</span>{/if}
-          </span>
-        {/if}
-        {#if item.missing}<span class="gonemark" title="File not found — right-click to relink">?</span>{/if}
-        {#if derivativeBadge(item.name)}<span class="deriv-badge" title="Exported by FoxCull ({derivativeBadge(item.name)})">{derivativeBadge(item.name)}</span>{/if}
-        {#if rawKindTag(item, rel)}<span class="kind-tag" class:raw={item.kind === "raw"} title={item.kind === "raw" ? "RAW file" : "JPEG sibling of a RAW"}>{rawKindTag(item, rel)}</span>{/if}
+          {#if isCollapsedRepresentative(item, rel)}<span class="chp rel-count" title="{rel?.count} files in this stack">{rel?.count}</span>{/if}
+          {#if len != null}<span class="chp dur">{fmtDur(len)}</span>{/if}
+        </span></span>
       </span>
     </div>
   </button>
@@ -4254,8 +4354,7 @@
     <div class="cellclip">
       <Thumb {item} size={stripThumbTier} armed={i === activeIndex} badge={false} />
       {#if rel}
-        <span class="s-rel">{shortRelatedBadge(rel)}</span>
-        <span class="s-role">{relatedRoleLabel(rel).slice(0, 1)}</span>
+        {#if stackBadges(item, rel).length}<span class="s-rel">{shortRelatedBadge(rel)}</span>{/if}
         {#if isCollapsedRepresentative(item, rel)}<span class="s-count">{rel.count}</span>{/if}
       {/if}
       {#if item.label}<span class="s-lbl" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
@@ -4264,7 +4363,7 @@
       {#if item.flag === "pick"}<span class="s-pick">✓</span>{/if}
       {#if item.missing}<span class="gonemark sm" title="File not found — right-click to relink">?</span>{/if}
       {#if derivativeBadge(item.name)}<span class="s-deriv">{derivativeBadge(item.name)}</span>{/if}
-      {#if rawKindTag(item, rel)}<span class="s-kind" class:raw={item.kind === "raw"}>{rawKindTag(item, rel)}</span>{/if}
+      {#if tileKind(item, rel)}<span class="s-kind" class:raw={item.kind === "raw"}>{tileKind(item, rel)}</span>{/if}
     </div>
   </button>
 {/snippet}
@@ -4756,6 +4855,7 @@
           <div>
             <div class="kbGroup">Navigate</div>
             <div class="kbRow"><span class="keys"><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></span><span>Move between items</span></div>
+            <div class="kbRow"><span class="keys"><kbd>Home</kbd><kbd>End</kbd></span><span>First and last item</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>←/→</kbd></span><span>Extend selection</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+click</span><span>Select a range</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+click</span><span>Add or remove one</span></div>
@@ -5029,18 +5129,21 @@
             onrowdragstart={beginMediaDrag}
             onrowdragend={endMediaDrag}
           />
-        {:else if grouped}
-          <SectionedGrid
+        {:else}
+          <PhotoGrid
             items={view}
-            groups={sections}
+            keyOf={(it) => it.path}
+            {aspects}
+            groups={grouped ? sections : null}
             {activeIndex}
             {eventRuns}
-            cellMin={settings.s.gridSize}
+            size={settings.s.gridSize}
+            caption={settings.s.tileInfo.name || inTrashFolder ? 19 : 0}
+            {selectedIn}
+            onsection={selectSection}
             bind:this={gridComp}
             cell={gridCell}
           />
-        {:else}
-          <VirtualGrid items={view} {activeIndex} {eventRuns} cellMin={settings.s.gridSize} bind:this={gridComp} cell={gridCell} />
         {/if}
       </div>
 
@@ -5778,16 +5881,26 @@
   .scanCount { margin: 0; font-size: var(--fs-md); color: var(--accent); font-variant-numeric: tabular-nums; }
   .scanHint { margin: 4px 0 0; font-size: var(--fs-sm); max-width: 380px; color: var(--text-faint); line-height: 1.5; }
 
-  /* Every tile reserves a thin top band so the golden stack line (when present)
-     sits above the thumbnail without shrinking it unevenly across a row.
-     NOTE: no overflow:hidden here — clipping now lives on .cellclip (the inner
-     wrapper around Thumb+overlays) so the stackline bar, a direct child of
-     .cell, is free to bleed past the tile edge into the grid gap. The 2px
-     border still renders with rounded corners on its own without needing
-     overflow:hidden. */
-  .cell { position: relative; width: 100%; height: 100%; border: 2px solid transparent; border-radius: var(--radius-sm); padding: 8px 0 0; background: var(--viewport-bg); }
-  .cell.selected { border-color: var(--select); }
-  .cell.active { border-color: var(--accent); }
+  /* The photo is the tile: it fills the cell to its edge. What marks it (the
+     selection ring, the stack's gold line, the pick and reject tabs) sits in
+     the gaps around it, so nothing covers the picture or changes its size.
+     Clipping to the rounded corners is .cellclip's job, not the cell's: the
+     gold line has to reach past the tile into the gap. */
+  .cell { position: relative; display: block; width: 100%; height: 100%; padding: 0; border: 0; border-radius: var(--radius-sm); background: none; }
+  .cell .cellclip { border-radius: var(--radius-sm); }
+  .cell .cellclip::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 9%, transparent);
+    pointer-events: none;
+    transition: background var(--dur-fast) ease;
+  }
+  .cell .cellclip.named::after { bottom: 19px; }
+  .cell:hover .cellclip::after { background: color-mix(in srgb, var(--text) 6%, transparent); }
+  .cell.selected { box-shadow: 0 0 0 2px var(--viewport-bg), 0 0 0 4px color-mix(in srgb, var(--select) 78%, transparent); }
+  .cell.active { box-shadow: 0 0 0 1px var(--viewport-bg), 0 0 0 4px var(--accent); }
   /* Rejected stay readable while culling (audit L7): the red tab and the ✕
      say it; the picture only steps back. */
   .cell.reject :global(.media) { opacity: 0.55; filter: saturate(0.55); }
@@ -5796,8 +5909,7 @@
      stars, colour. Standard: length and stacks too; segments, events and
      tags appear on hover or selection. Everything: all of it, always. */
   .app[data-badges="minimal"] .cell .br,
-  .app[data-badges="minimal"] .cell .rel-badges,
-  .app[data-badges="minimal"] .cell .rel-role { display: none; }
+  .app[data-badges="minimal"] .cell .tl .chp { display: none; }
   .cell .br > *,
   .cell .rel-role { transition: opacity var(--dur-fast) ease; }
   .app[data-badges="standard"] .cell:not(:hover):not(.active):not(.selected) .br > :is(.cutdot, .evtdot, .tagdot),
@@ -5821,7 +5933,7 @@
   }
   .cell.pick::before,
   .scell.pick::before {
-    top: 5px;
+    top: -5px;
     border-radius: 4px 4px 0 0;
     background: var(--pick);
     box-shadow: 0 -1px 7px color-mix(in srgb, var(--pick) 45%, transparent);
@@ -5837,9 +5949,8 @@
   .scell.reject::after { bottom: -2px; height: 3px; width: 38%; }
   /* Missing-file tile: a dashed frame says "this slot is a catalog entry, not a
      photo" at a glance, without stealing the selection colours. */
-  .cell.gone,
+  .cell.gone { outline: 2px dashed color-mix(in srgb, var(--warn, #d9a441) 60%, transparent); outline-offset: -2px; }
   .scell.gone { border-style: dashed; border-color: color-mix(in srgb, var(--warn, #d9a441) 60%, transparent); }
-  .cell.gone.active,
   .scell.gone.active { border-color: var(--accent); }
 
   /* Clips the thumbnail + overlay badges to the tile's rounded corners — the
@@ -5900,36 +6011,63 @@
   .stackline:hover::before,
   .stackline:hover::after { background: var(--stack-strong); }
 
-  /* top:0 (not 8px) — .ov now lives inside .cellclip, which already starts
-     8px down thanks to .cell's padding-top, so the old manual offset would
-     double up. */
-  .ov { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 3; pointer-events: none; }
-  .lbl-dot { position: absolute; top: 5px; right: 5px; width: 12px; height: 12px; border-radius: var(--radius-xs); border: 1px solid rgba(0,0,0,0.4); }
-  .fl { position: absolute; top: 4px; left: 6px; font-weight: var(--fw-semibold); text-shadow: 0 1px 3px rgba(0,0,0,0.6); }
-  .cell.related .fl { top: 25px; }
-  .fl.x { color: var(--reject); }
-  .fl.pick { color: var(--pick); }
-  .stars { position: absolute; bottom: 4px; left: 6px; color: var(--star); font-size: var(--fs-md); text-shadow: 0 1px 3px rgba(0,0,0,0.6); }
-  .br { position: absolute; bottom: 4px; right: 6px; display: flex; align-items: center; gap: 5px; }
-  .tagdot { font-size: var(--fs-xs); filter: drop-shadow(0 1px 2px rgba(0,0,0,0.6)); }
-  /* Event marker — sits inboard of the tag glyph so a photo can carry both. */
-  .evtdot { font-size: var(--fs-xs); color: var(--accent); filter: drop-shadow(0 1px 2px rgba(0,0,0,0.65)); }
-  /* In/out ranges marked in Focus: what a drag to Edit will carry. */
-  .cutdot { padding: 0 4px; border-radius: var(--radius-xs); font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: #fff; background: rgba(0,0,0,0.55); }
-  /* Video length, YouTube-style: it lands in the letterbox under a landscape
-     clip, space the tile was leaving empty. */
-  .dur { padding: 1px 5px; border-radius: var(--radius-xs); background: rgba(0,0,0,0.66); color: #fff; font-size: var(--fs-xs); font-weight: var(--fw-semibold); line-height: 1.45; font-variant-numeric: tabular-nums; letter-spacing: .01em; }
-  /* File-name caption (Settings → Tile details). The picture keeps the space
-     above it, and the corner marks stay on the picture. */
+  .cell .stackline { top: -10px; } /* in the gap above the photo */
+  .ov { container: tile / inline-size; position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 3; pointer-events: none; }
+  .edge { position: absolute; left: 6px; right: 6px; display: flex; justify-content: space-between; gap: 4px; }
+  .edge.top { top: 6px; }
+  .edge.bottom { bottom: 6px; }
+  .tl, .tr, .bl, .br { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .tr, .bl, .br { flex: 0 0 auto; }
+  .stars .few { display: none; }
+  @container tile (max-width: 150px) {
+    .stars .all { display: none; }
+    .stars .few { display: inline; }
+  }
+  /* A narrow portrait clip has room for its length and nothing beside it. */
+  @container tile (max-width: 112px) {
+    .br > :is(.cutdot, .evtdot, .tagdot) { display: none; }
+  }
+  /* Marks sit on photos, not on the theme: one dark glass and one set of
+     colours for every scheme, readable on a white sky and on a night shot. */
+  .chp {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    min-width: 0;
+    padding: 0 6px;
+    overflow: hidden;
+    border-radius: var(--radius-xs);
+    background: rgba(12, 13, 15, 0.64);
+    color: #fff;
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
+    line-height: 18px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .chp.kind.raw { color: #f0c274; }
+  .chp.kind { letter-spacing: 0.03em; }
+  .chp.stars { color: var(--photo-star); font-size: 12px; letter-spacing: 0.04em; }
+  .chp.evtdot { color: #a9c6ff; }
+  .chp.dur { font-variant-numeric: tabular-nums; }
+  .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
+  .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }
+  .chp.deriv { background: color-mix(in srgb, var(--accent) 88%, #000); color: var(--accent-on); letter-spacing: 0.03em; }
+  .chp.tagdot { padding: 0 4px; }
+  .chp.tagdot svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linejoin: round; }
+  .fl { flex: 0 0 auto; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: 800; line-height: 1; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28); }
+  .fl.pick { background: #1f9d63; }
+  .fl.x { background: #d8434f; }
+  .lbl-dot { flex: 0 0 auto; width: 13px; height: 13px; border-radius: 50%; box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.82), 0 1px 4px rgba(0, 0, 0, 0.5); }
+  /* File-name caption (Settings → Tile details): the grid adds its height below
+     the picture, which keeps its shape. */
   .cellclip.named { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
   .cellclip.named .ov { bottom: 19px; }
-  .tileName { height: 19px; padding: 0 6px; overflow: hidden; color: var(--text-dim); font-size: var(--fs-xs); line-height: 19px; text-overflow: ellipsis; white-space: nowrap; }
+  .tileName { height: 19px; padding: 0 6px; overflow: hidden; color: var(--text-dim); font-size: var(--fs-xs); line-height: 19px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
   .gonemark {
-    position: absolute;
-    top: 5px;
-    right: 6px;
-    min-width: 17px;
-    height: 17px;
+    flex: 0 0 auto;
+    min-width: 18px;
+    height: 18px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -5940,60 +6078,7 @@
     background: color-mix(in srgb, var(--warn, #d9a441) 88%, #000);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
   }
-  .gonemark.sm { min-width: 14px; height: 14px; font-size: var(--fs-xs); top: 3px; right: 3px; }
-  /* Derivative badge (FoxCull export): a small accent pill, top-right under the
-     colour-label dot, marking IG / MIX / CROP / TRIM exports. */
-  .deriv-badge {
-    position: absolute; top: 22px; right: 5px;
-    padding: 1px 5px;
-    font-size: var(--fs-xs); font-weight: var(--fw-semibold); letter-spacing: 0.03em;
-    color: var(--accent-on);
-    background: color-mix(in srgb, var(--accent) 88%, #000);
-    border-radius: var(--radius-xs);
-    text-shadow: none;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.5);
-  }
-  .cell.related .deriv-badge { top: 22px; }
-  /* RAW / JPG kind tag: bottom-left over the thumbnail. RAW gets a distinct
-     slate pill (it's an attribute of the file, not a FoxCull export, so it must
-     not read like the accent deriv-badge); the JPG sibling tag echoes it dimmer. */
-  .kind-tag {
-    position: absolute; bottom: 21px; left: 6px;
-    padding: 1px 5px;
-    font-size: var(--fs-xs); font-weight: var(--fw-semibold); letter-spacing: 0.04em;
-    color: #dfe6ea;
-    background: rgba(40, 58, 70, 0.9);
-    border: 1px solid rgba(255,255,255,0.22);
-    border-radius: var(--radius-xs);
-    text-shadow: none;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.5);
-  }
-  .kind-tag.raw { background: rgba(96, 66, 22, 0.92); }
-  .cell.related .kind-tag { bottom: 40px; }
-  .rel-badges { position: absolute; top: 5px; left: 5px; right: 24px; display: flex; gap: 3px; overflow: hidden; }
-  .rel-badges span,
-  .rel-role,
-  .rel-count {
-    border: 1px solid rgba(255,255,255,0.18);
-    background: rgba(0,0,0,0.58);
-    color: #fff;
-    text-shadow: none;
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
-    line-height: 1.2;
-    border-radius: var(--radius-xs);
-    white-space: nowrap;
-  }
-  .rel-badges span { min-width: 0; max-width: 74px; overflow: hidden; text-overflow: ellipsis; padding: 2px 5px; }
-  .rel-role { position: absolute; left: 6px; bottom: 21px; padding: 2px 5px; color: color-mix(in srgb, var(--accent) 18%, #fff); }
-  .rel-orphan {
-    position: absolute; left: 6px; bottom: 40px;
-    padding: 2px 5px; border-radius: var(--radius-xs);
-    font-size: var(--fs-xs); font-weight: var(--fw-semibold);
-    color: #fff; background: rgba(150, 90, 20, 0.85);
-    border: 1px solid rgba(255,255,255,0.18);
-  }
-  .rel-count { position: absolute; right: 6px; bottom: 21px; min-width: 22px; padding: 3px 6px; text-align: center; font-size: var(--fs-xs); background: color-mix(in srgb, var(--accent) 72%, #000); }
+  .gonemark.sm { position: absolute; min-width: 14px; height: 14px; top: 3px; right: 3px; }
 
   .scell { position: relative; width: 100%; height: 100%; border: 2px solid transparent; border-radius: var(--radius-xs); padding: 0; background: var(--viewport-bg); }
   .scell.selected { border-color: var(--select); }
@@ -6026,13 +6111,12 @@
     border-radius: var(--radius-xs);
   }
   .s-kind.raw { background: rgba(96, 66, 22, 0.92); }
-  .s-stars { position: absolute; bottom: 2px; left: 3px; font-size: var(--fs-xs); color: var(--star); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
-  .s-x { position: absolute; top: 2px; left: 4px; color: var(--reject); font-weight: var(--fw-semibold); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
-  .s-pick { position: absolute; top: 2px; left: 4px; color: var(--pick); font-weight: var(--fw-semibold); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+  .s-stars { position: absolute; bottom: 2px; left: 3px; font-size: var(--fs-xs); color: var(--photo-star); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+  .s-x { position: absolute; top: 2px; left: 4px; color: var(--photo-reject); font-weight: var(--fw-semibold); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+  .s-pick { position: absolute; top: 2px; left: 4px; color: var(--photo-pick); font-weight: var(--fw-semibold); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
   .scell.related .s-x,
   .scell.related .s-pick { top: 21px; }
   .s-rel,
-  .s-role,
   .s-count {
     position: absolute;
     z-index: 3;
@@ -6044,7 +6128,6 @@
     line-height: 1;
   }
   .s-rel { top: 3px; left: 3px; max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 4px; font-size: var(--fs-xs); }
-  .s-role { left: 3px; bottom: 16px; width: 14px; height: 14px; display: flex; align-items: center; justify-content: center; font-size: var(--fs-xs); color: color-mix(in srgb, var(--accent) 18%, #fff); }
   .s-count { right: 3px; bottom: 3px; min-width: 15px; padding: 2px 3px; font-size: var(--fs-xs); text-align: center; }
 
   .info { display: flex; align-items: center; gap: 10px; padding: 5px 12px; border-top: 1px solid var(--border); background: var(--bg-panel); }
@@ -6165,19 +6248,9 @@
   .evtList > * { flex-shrink: 0; }
   .sel { min-height: 29px; border-color: var(--border-soft); }
 
-  .viewport {
-    background:
-      radial-gradient(circle at 50% 38%, color-mix(in srgb, var(--bg-elev) 9%, transparent), transparent 42%),
-      var(--viewport-bg);
-  }
   .welcome { gap: 0; padding: 42px; }
   .welcome p { max-width: 560px; margin: 13px auto 0; font-size: var(--fs-lg); line-height: 1.65; }
 
-  .cell { padding-top: 9px; border-radius: var(--radius-md); transition: border-color 100ms ease, background 100ms ease, transform 100ms ease; }
-  .cellclip { border-radius: var(--radius-sm); background: #060708; box-shadow: 0 2px 7px rgba(0,0,0,.28); }
-  .cell:hover { background: color-mix(in srgb, var(--bg-elev) 18%, var(--viewport-bg)); }
-  .cell.selected { background: color-mix(in srgb, var(--select) 8%, var(--viewport-bg)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--select) 18%, transparent); }
-  .cell.active { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent); }
   .scell { border-radius: var(--radius-sm); }
   .scell .cellclip { border-radius: var(--radius-xs); }
 

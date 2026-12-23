@@ -1064,3 +1064,12 @@ found the bugs. A photo that never appeared turned out to be one RAW file in
 eight, invisible for months because nothing said so. A video that was "playing"
 with a width of zero was an old phone clip whose sound ran over a still. RAW
 files were being read three times over; now they're read once, and barely.
+
+The same day the grid stopped being a grid. The owner had been looking at Google
+Photos: photos in their own shapes, dates set like headlines. FoxCull's tiles had
+been squares with every photo floating in the middle of one. Now each line is full
+from edge to edge, a quiet Tuesday with two photos sits beside the Wednesday after
+it, and a timeline down the side jumps between years. Going through all six colour
+schemes with real photos showed something the dark ones had been hiding: in the
+light ones the stars and ticks were nearly invisible, because they had borrowed
+their colour from the text.

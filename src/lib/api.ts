@@ -175,6 +175,9 @@ export const api = {
   /** Cancel every pending sprite build (folder switch). */
   cancelAllSprites: () => invoke<void>("cancel_all_sprites").catch(() => {}),
   /** Real capture timestamps (EXIF/creation_time), cached; for sort + grouping. */
+  /** Display sizes: from the catalog only, or read from the files' headers. */
+  mediaShapes: (dir: string, paths: string[], cachedOnly: boolean) =>
+    invoke<{ path: string; w: number; h: number }[]>("media_shapes", { dir, paths, cachedOnly }),
   captureDates: (dir: string, paths: string[]) =>
     invoke<{ path: string; captured: number }[]>("capture_dates", { dir, paths }),
   /** Convert a clip the webview can't decode into a cached H.264 preview. */

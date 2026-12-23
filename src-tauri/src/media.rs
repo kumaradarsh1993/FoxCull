@@ -278,11 +278,30 @@ fn find_eoi(data: &[u8], start: usize) -> Option<usize> {
 /// HEIC/HEIF file, read from the file's index (the `meta` box, which Samsung
 /// writes after the picture data). `None` when there isn't one.
 pub fn heif_thumbnail_item(path: &Path) -> Option<u32> {
-    let mut f = std::fs::File::open(path).ok()?;
-    heif_thumbnail_item_in(&mut f)
+    heif_thumbnail_item_in(&mut std::fs::File::open(path).ok()?)
 }
 
 fn heif_thumbnail_item_in<R: std::io::Read + std::io::Seek>(f: &mut R) -> Option<u32> {
+    thumbnail_item_in_meta(&heif_meta(f)?)
+}
+
+/// Width and height of a HEIC/HEIF photo, turned upright. The photo's own size
+/// is the largest the index lists (the rest are its tiles and thumbnail).
+pub fn heif_shape(path: &Path) -> Option<(u32, u32)> {
+    let meta = heif_meta(&mut std::fs::File::open(path).ok()?)?;
+    let iprp = heif_boxes(&meta).find(|(k, _)| *k == b"iprp")?.1;
+    let ipco = heif_boxes(iprp).find(|(k, _)| *k == b"ipco")?.1;
+    let num = |b: &[u8], at: usize| Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let (w, h) = heif_boxes(ipco)
+        .filter(|(k, _)| *k == b"ispe")
+        .filter_map(|(_, b)| Some((num(b, 4)?, num(b, 8)?)))
+        .max_by_key(|(w, h)| *w as u64 * *h as u64)?;
+    let on_its_side = heif_boxes(ipco).any(|(k, b)| k == b"irot" && b.first().is_some_and(|a| a & 1 == 1));
+    Some(if on_its_side { (h, w) } else { (w, h) })
+}
+
+/// The contents of the file's index box, past its version.
+fn heif_meta<R: std::io::Read + std::io::Seek>(f: &mut R) -> Option<Vec<u8>> {
     use std::io::SeekFrom;
     /// Far more than any real index; a damaged length must not fill the memory.
     const MAX_META: u64 = 4 * 1024 * 1024;
@@ -310,7 +329,8 @@ fn heif_thumbnail_item_in<R: std::io::Read + std::io::Seek>(f: &mut R) -> Option
             }
             let mut meta = vec![0u8; (size - header) as usize];
             f.read_exact(&mut meta).ok()?;
-            return thumbnail_item_in_meta(meta.get(4..)?);
+            meta.drain(..4.min(meta.len()));
+            return Some(meta);
         }
         at += size;
     }

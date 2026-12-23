@@ -116,6 +116,8 @@ export interface AppSettings {
    *  Standard (adds length and stack count; segments, events and tags show
    *  on hover or selection), Everything (all of it, always). */
   tileBadges: "minimal" | "standard" | "all";
+  /** Photos in their own shape, in even lines, or every tile a square. */
+  tileShape: "natural" | "square";
   /** Folders pinned to the sidebar's Pinned section (absolute paths). */
   pinned: string[];
   /** Folders every scan skips. System folders are pre-selected; the user can
@@ -168,6 +170,7 @@ const DEFAULTS: AppSettings = {
   scanExcludes: defaultScanExcludes(),
   tileInfo: { duration: true, name: false },
   tileBadges: "standard",
+  tileShape: "natural",
   pinned: [],
   rejectFolder: null,
   lastDir: null,

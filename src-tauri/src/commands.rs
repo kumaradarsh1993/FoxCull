@@ -2737,6 +2737,70 @@ pub async fn video_durations(
     Ok(out)
 }
 
+#[derive(Serialize)]
+pub struct MediaShape {
+    pub path: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Display sizes for `paths`, from the per-drive cache or the files' headers.
+/// With `cached_only` nothing is read from the files, so a folder seen before is
+/// laid out right from the first moment; the grid then asks for the rest in the
+/// order it shows them. These have their own two threads: behind the warm pool's
+/// queue they would arrive after the thumbnails they are meant to place.
+#[tauri::command]
+pub async fn media_shapes(
+    state: State<'_, AppState>,
+    catalog: State<'_, Catalog>,
+    dir: String,
+    paths: Vec<String>,
+    cached_only: bool,
+) -> Result<Vec<MediaShape>, String> {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    let root = state.root.lock().clone();
+    let cached = catalog.shapes_under(&rel_of(&root, &dir));
+    let ffmpeg = state.ffmpeg.clone();
+    let mut out: Vec<MediaShape> = Vec::with_capacity(paths.len());
+    let mut pending: Vec<(String, String, i64, i64)> = Vec::new();
+    for path in paths {
+        let rel = rel_of(&root, &path);
+        let (mtime, size) = file_stamp(Path::new(&path));
+        match cached.get(&rel) {
+            Some(&(w, h, cm, cs)) if cm == mtime && cs == size => out.push(MediaShape { path, w, h }),
+            _ => pending.push((path, rel, mtime, size)),
+        }
+    }
+    if cached_only || pending.is_empty() {
+        return Ok(out);
+    }
+    let read: Vec<(MediaShape, String, i64, i64)> = tauri::async_runtime::spawn_blocking(move || {
+        let pool = POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("shape pool"));
+        pool.install(|| {
+            pending
+                .into_par_iter()
+                .filter_map(|(path, rel, mtime, size)| {
+                    let p = Path::new(&path);
+                    let kind = media::classify(p);
+                    let (w, h) = crate::shapes::shape_of(p, kind).or_else(|| {
+                        // MTS, AVI and MKV have no MP4 index: ask ffmpeg.
+                        let banner = (kind == Kind::Video).then(|| ffmpeg_banner(ffmpeg.as_deref()?, p)).flatten()?;
+                        let (w, h, ..) = parse_video_stream(&banner);
+                        (w > 0 && h > 0).then_some((w, h))
+                    })?;
+                    Some((MediaShape { path, w, h }, rel, mtime, size))
+                })
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let rows: Vec<_> = read.iter().map(|(s, rel, m, z)| (rel.clone(), s.w, s.h, *m, *z)).collect();
+    let _ = catalog.set_shape_many(&rows);
+    out.extend(read.into_iter().map(|(s, ..)| s));
+    Ok(out)
+}
+
 // ── Merge videos end to end, losslessly ───────────────────────────────────
 //
 // The Osmo Pocket 3 workflow: a trip's worth of clips joined in shooting order

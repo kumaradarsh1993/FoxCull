@@ -1,5 +1,22 @@
 # Agent Handover: FoxCull
 
+## 2026-12-24 (later) — the photo grid and every scheme (nightly.20)
+
+Ledger: `docs/changes/2026-12-24-photo-grid-and-themes.md`. There is no
+nightly.19: its tag sits on `c3dd16b`, which only removed the old grids, so that
+build was cancelled. Don't check that commit out expecting it to run.
+
+- **One grid now, `PhotoGrid.svelte`, laid out by `grid-layout.ts`.** Change the
+  layout there and run `node scripts/check-grid-layout.mjs` (CI does too).
+- A tile is exactly its photo's shape. Whatever marks it goes in the gaps around
+  it or in the two `.edge` rows on it, never in a band that takes height.
+- **On a photo, use `--photo-*` colours, never `--star` or `--pick`:** those are
+  text colours and go dark in the light schemes. On the surround, text follows
+  `.viewport`'s own neutrals.
+- Shapes come from the catalog first, then from headers (`media_shapes`).
+- Next: Edit rethought from the ground up, a menu clean-up, the ffmpeg pin.
+- Not checked: Osmo Pocket 3 files. The photos drive wasn't connected.
+
 ## 2026-12-24 — second pass: performance and old bugs (nightly.18)
 
 Ledger: `docs/changes/2026-12-24-second-pass-performance.md` (17 findings with

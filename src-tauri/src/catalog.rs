@@ -177,6 +177,19 @@ impl Catalog {
             )",
             [],
         )?;
+        // Each photo's and clip's size as displayed, so the grid can lay them
+        // out in their own shape before decoding anything. Same (mtime, size)
+        // validation as `captures`.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS shapes (
+                rel    TEXT PRIMARY KEY,
+                w      INTEGER NOT NULL,
+                h      INTEGER NOT NULL,
+                mtime  INTEGER NOT NULL,
+                size   INTEGER NOT NULL
+            )",
+            [],
+        )?;
         // In-app Trash: files moved into the per-drive recycle folder by a
         // folder-mode delete. `stored` = path within the recycle dir; `orig` =
         // original path relative to the drive root (for Restore); `deleted_at`
@@ -719,6 +732,36 @@ impl Catalog {
             )?;
             for (rel, duration, mtime, size) in rows {
                 stmt.execute(params![rel, duration, mtime, size])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Cached display sizes at or under a rel-path prefix: rel → (w, h, mtime, size).
+    pub fn shapes_under(&self, prefix: &str) -> HashMap<String, (u32, u32, i64, i64)> {
+        let conn = self.conn.lock();
+        let read = || -> rusqlite::Result<HashMap<String, (u32, u32, i64, i64)>> {
+            let mut stmt = conn.prepare(
+                "SELECT rel, w, h, mtime, size FROM shapes WHERE ?1 = '' OR rel = ?1 OR rel LIKE ?2",
+            )?;
+            let rows = stmt.query_map(params![prefix, format!("{prefix}/%")], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            })?;
+            rows.collect()
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Upsert many (rel, w, h, mtime, size) rows in one transaction.
+    pub fn set_shape_many(&self, rows: &[(String, u32, u32, i64, i64)]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO shapes(rel, w, h, mtime, size) VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (rel, w, h, mtime, size) in rows {
+                stmt.execute(params![rel, w, h, mtime, size])?;
             }
         }
         tx.commit()

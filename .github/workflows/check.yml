@@ -37,6 +37,8 @@ jobs:
         run: npm ci
       - name: svelte-check
         run: npm run check
+      - name: Photo grid layout rules
+        run: node scripts/check-grid-layout.mjs
       - name: Frontend build
         run: npm run build
       # tauri-build's resource check requires the ffmpeg sidecar path to exist;

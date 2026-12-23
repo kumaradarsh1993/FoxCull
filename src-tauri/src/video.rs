@@ -351,6 +351,8 @@ pub fn ensure_proxy(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Quitting FoxCull ends it and removes the half-made file.
+    let running = crate::procs::register(&child, Some(&part), false);
     if let Some(stdout) = child.stdout.take() {
         use std::io::BufRead;
         // ffmpeg's -progress stream is `key=value` lines; out_time_us tracks the
@@ -365,7 +367,9 @@ pub fn ensure_proxy(
             }
         }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait();
+    crate::procs::unregister(running);
+    let status = status.map_err(|e| e.to_string())?;
     if status.success() && part.exists() {
         std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
         on_progress(1.0);

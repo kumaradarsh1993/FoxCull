@@ -287,6 +287,11 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   loupe_src: (a) => (/\.(mp4|mov)$/i.test(a.path) ? a.path : artFor(a.path, a.max > 1920 ? 3840 : 1920)),
   video_poster: (a) => artFor(a.path, 480),
   video_poster_hires: (a) => artFor(a.path, 1600),
+  media_shapes: (a) =>
+    (a.paths as string[]).flatMap((path) => {
+      const it = byPath.get(path);
+      return it ? [{ path, w: it.aspect[0] * 400, h: it.aspect[1] * 400 }] : [];
+    }),
   capture_dates: (a) => (a.paths as string[]).map((path) => ({ path, captured: byPath.get(path)?.mtime ?? 0 })),
   probe_media_info: (a) => ({
     // static/dev-sample.mp4 is 40.000 s. A container a few ms longer than what

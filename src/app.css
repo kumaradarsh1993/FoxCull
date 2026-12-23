@@ -331,11 +331,74 @@
   --select: #2a2d33;
 }
 
-/* What sits behind the pictures (grid gaps, Focus surround). "Dark" is each
+/* What sits behind the pictures (grid gaps, Focus surround). "Theme" is each
    theme's own --viewport-bg; 18% grey is the photographer's mid grey. */
 :root[data-surround="black"] { --viewport-bg: #000000; }
 :root[data-surround="grey"] { --viewport-bg: #767676; }
 :root[data-surround="light"] { --viewport-bg: #e4e5e8; }
+
+/* Anything written on that colour (day headings, the Details list, Focus's
+   controls) takes neutrals that belong to it, whatever the theme around it:
+   dark text on Black with Paper on, or pale text on Light with Graphite on,
+   could not be read. */
+:root[data-tone="light"][data-surround="black"] .viewport,
+:root[data-surround="grey"] .viewport {
+  color-scheme: dark;
+  --bg: #111214;
+  --bg-panel: #17181b;
+  --bg-elev: #1f2024;
+  --bg-hover: #28292e;
+  --border: #2c2e33;
+  --border-soft: rgba(236, 236, 239, 0.07);
+  --border-strong: #3d4047;
+  --text: #ececef;
+  --text-dim: #b3b5bb;
+  --text-faint: #9a9da4;
+  --stack: #d29a45;
+  --stack-strong: #e9b25e;
+  color: var(--text);
+}
+:root[data-surround="grey"] .viewport {
+  --bg-panel: #5e5e5e;
+  --bg-elev: #505050;
+  --bg-hover: #666666;
+  --border: #8d8d8d;
+  --border-soft: rgba(255, 255, 255, 0.16);
+  --border-strong: #a5a5a5;
+  --text: #ffffff;
+  --text-dim: #ffffff;
+  --text-faint: #ffffff;
+  --stack: #ffd08a;
+  --stack-strong: #ffdfae;
+}
+:root[data-tone="light"]:is([data-surround="black"], [data-surround="grey"]) .viewport {
+  --accent: #a9c6ff;
+  --accent-hover: #c0d5ff;
+  --accent-dim: #1d2c4d;
+  --accent-on: #0b1530;
+  --select: #a9c6ff;
+}
+:root[data-tone="dark"][data-surround="light"] .viewport {
+  color-scheme: light;
+  --bg: #eceef1;
+  --bg-panel: #f6f7f9;
+  --bg-elev: #ffffff;
+  --bg-hover: #dadde2;
+  --border: #cdd1d8;
+  --border-soft: rgba(17, 20, 24, 0.09);
+  --border-strong: #b4bcc6;
+  --text: #111418;
+  --text-dim: #3f4853;
+  --text-faint: #56606d;
+  --accent: #1b63c0;
+  --accent-hover: #2a72cf;
+  --accent-dim: #dbe8f8;
+  --accent-on: #ffffff;
+  --select: #1b63c0;
+  --stack: #a0640f;
+  --stack-strong: #b8761a;
+  color: var(--text);
+}
 
 :root {
   --tree-w: 270px;
@@ -343,6 +406,10 @@
      Windows), so FoxCull reads as native on both, on purpose. */
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  /* Marks drawn on photos: the same in every theme. */
+  --photo-star: #f7c948;
+  --photo-pick: #4fd394;
+  --photo-reject: #ff7b7b;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 
   /* Type scale: five sizes, three weights. Nothing below 11 px. */

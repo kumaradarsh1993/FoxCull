@@ -75,5 +75,7 @@ export function thumbTier(cssPx: number, dpr: number): number {
   if (px <= 200) return 192;
   if (px <= 340) return 320;
   if (px <= 500) return 480;
-  return 640;
+  if (px <= 700) return 640;
+  // The largest tiles on a 4K screen: 640 was visibly soft there.
+  return px <= 1000 ? 960 : 1280;
 }
