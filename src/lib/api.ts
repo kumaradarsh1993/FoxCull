@@ -17,7 +17,8 @@ import type {
   ExportOutcome,
   MoveOutcome,
   EditExportRequest,
-  EditExportOutcome,
+  ExportEnded,
+  ExportNow,
   MediaProbe,
   EditSnapshotRequest,
   VideoSegment,
@@ -270,13 +271,13 @@ export const api = {
     invoke<void>("set_video_segments", { path, segments }).catch(() => {}),
   exportVideoSegments: (path: string, segments: VideoSegment[]) =>
     invoke<SegmentExportOutcome>("export_video_segments", { path, segments }),
-  editExport: (req: EditExportRequest) =>
-    invoke<EditExportOutcome>("edit_export", { req }),
-  /** Kill the in-flight edit export; its partial output file is deleted. */
-  cancelEditExport: () => invoke<void>("cancel_edit_export").catch(() => {}),
-  /** Percentage (0–100) stream for the in-flight edit export. */
-  onExportProgress: (cb: (pct: number) => void): Promise<UnlistenFn> =>
-    listen<number>("export-progress", (e) => cb(e.payload)),
+  /** Queue an export; its id. Exports run one after another. */
+  editExport: (req: EditExportRequest) => invoke<number>("edit_export", { req }),
+  exportsNow: () => invoke<ExportNow[]>("exports_now").catch(() => []),
+  /** Stop one, running or waiting; its unfinished file is deleted. */
+  stopExport: (id: number) => invoke<boolean>("export_stop", { id }),
+  onExports: (cb: (list: ExportNow[]) => void): Promise<UnlistenFn> => listen<ExportNow[]>("exports", (e) => cb(e.payload)),
+  onExportEnded: (cb: (end: ExportEnded) => void): Promise<UnlistenFn> => listen<ExportEnded>("export-ended", (e) => cb(e.payload)),
   /** Existence check for the export dialog's filename-taken hint. */
   pathExists: (path: string) =>
     invoke<boolean>("path_exists", { path }).catch(() => false),

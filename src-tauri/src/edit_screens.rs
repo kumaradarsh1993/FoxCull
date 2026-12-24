@@ -130,6 +130,7 @@ pub fn place(app: &AppHandle, win: &WebviewWindow) {
     let library = window_state::current(&main);
     let saved = window_state::edit_places(&set_key(&s));
     let Some(plan) = arrange(&s, library.as_ref(), saved.as_ref()) else { return };
+    crate::log::line(&format!("EDIT opens at {:?}, library {:?} -> {:?}, screens {}", plan.edit, library, plan.library, set_key(&s)));
     if let (Some(to), Some(before)) = (plan.library, library) {
         *MOVED.lock() = Some(Moved { before, put: None, at: Instant::now() });
         window_state::apply(&main, &to);
@@ -177,6 +178,10 @@ pub fn made_room(app: &AppHandle) -> bool {
 /// or the app ends: often enough, and never in the middle of a drag.
 pub fn note(app: &AppHandle) {
     let (Some(win), Some(main)) = (app.get_webview_window(LABEL), app.get_webview_window("main")) else { return };
+    // A window being built already says it lost focus, before it is placed.
+    if !win.is_visible().unwrap_or(false) {
+        return;
+    }
     let Some(now) = window_state::current(&win) else { return };
     let set = set_key(&screens(&main));
     let old = window_state::edit_places(&set);

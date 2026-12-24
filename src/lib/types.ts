@@ -296,12 +296,28 @@ export interface EditExportRequest {
   sounds?: EditSound[] | null;
   /** Hold the bitrate under Instagram's 25 Mbps. */
   cap_bitrate?: boolean;
+  /** Keep spaces and punctuation in the name. */
+  friendly_name?: boolean;
 }
 
-export interface EditExportOutcome {
-  path: string;
-  mode: string;
+/** An export of the Edit window, running or waiting its turn. */
+export interface ExportNow {
+  id: number;
+  name: string;
+  waiting: boolean;
+  pct: number;
+}
+/** How one ended. */
+export interface ExportEnded {
+  id: number;
+  name: string;
+  /** The finished film. */
+  path: string | null;
   reencoded: boolean;
+  seconds: number;
+  stopped: boolean;
+  /** Why it failed, in a sentence. */
+  error: string | null;
 }
 
 export interface EditSnapshotRequest {

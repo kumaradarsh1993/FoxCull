@@ -24,7 +24,7 @@
   import { onMount, untrack } from "svelte";
   import { api } from "$lib/api";
   import { loadVideoFilmstrip } from "$lib/thumbnail-loader";
-  import type { BeatInfo, ClipRef, EditExportRequest, FilmstripInfo, MediaProbe } from "$lib/types";
+  import type { BeatInfo, ClipRef, EditExportRequest, ExportNow, FilmstripInfo, MediaProbe } from "$lib/types";
   import {
     EMPTY,
     History,
@@ -63,12 +63,13 @@
     type ShapeId,
     type Song,
   } from "$lib/edit/model";
-  import { baseName, difference, frameAspect, learn, type Plan } from "$lib/edit/export";
+  import { baseName, difference, frameAspect, type Plan } from "$lib/edit/export";
   import { repath, type FileFacts, type Film } from "$lib/edit/film-file";
   import { clipsFromDrop, films, isClipDrag, runtime, samePath } from "$lib/edit/films";
   import { MOD, REVEAL, ZOOM, isMac } from "$lib/platform";
   import ContextMenu, { type MenuEntry } from "./ContextMenu.svelte";
   import EditExport from "./edit/EditExport.svelte";
+  import ExportBar from "./edit/ExportBar.svelte";
   import EditFrame from "./edit/EditFrame.svelte";
   import EditPanel from "./edit/EditPanel.svelte";
   import EditTimeline, { type DropPlace } from "./edit/EditTimeline.svelte";
@@ -76,6 +77,10 @@
   let {
     start,
     name,
+    named,
+    exports,
+    onexport,
+    onstopexport,
     onchange,
     onview,
     onfilms,
@@ -90,6 +95,11 @@
     /** The film to open. Another film is another studio (`{#key}`). */
     start: Film;
     name: string;
+    /** The owner chose that name. */
+    named: boolean;
+    exports: ExportNow[];
+    onexport: (req: EditExportRequest, p: Plan, keepHdr: boolean) => void;
+    onstopexport: (id: number) => void;
     /** The film changed (keep it: `snapshot`). */
     onchange: () => void;
     /** Only where you are in it did. */
@@ -698,50 +708,17 @@
   }
 
   // ── exporting ───────────────────────────────────────────────────────────
-  let exporting = $state(false);
-  let pct = $state(0);
-  let armed = $state(false);
   export const openExport = () => {
-    if (empty || exporting) return;
+    if (empty) return;
     frame?.pause();
+    const away = [...new Set([...edit.clips, ...edit.covers, ...edit.songs].filter((c) => gone.has(c.path)).map((c) => c.path))];
+    if (away.length)
+      return note(`${away.length === 1 ? `${baseName(away[0])} can't be found` : `${away.length} files can't be found`}, so this film can't be exported yet. Plug the drive in, find ${away.length === 1 ? "it" : "them"}, or remove ${away.length === 1 ? "it" : "them"} from the film.`, {
+        warn: true,
+        action: { label: "Find it…", run: () => void findFile(away[0]) },
+      });
     sheet = true;
   };
-  onMount(() => {
-    let off: (() => void) | null = null;
-    let alive = true;
-    void api.onExportProgress((v) => (pct = Math.max(0, Math.min(100, v)))).then((u) => (alive ? (off = u) : u()));
-    return () => {
-      alive = false;
-      off?.();
-    };
-  });
-  async function runExport(req: EditExportRequest, p: Plan, keepHdr: boolean) {
-    sheet = false;
-    const away = [...edit.clips, ...edit.covers, ...edit.songs].filter((c) => gone.has(c.path));
-    if (away.length) return note(`Can't export: ${[...new Set(away.map((c) => c.name))].join(", ")} ${away.length === 1 ? "isn't" : "aren't"} there. Plug the drive in, or remove ${away.length === 1 ? "it" : "them"}.`, { warn: true });
-    exporting = true;
-    pct = 0;
-    armed = false;
-    const from = performance.now();
-    try {
-      const out = await api.editExport(req);
-      learn(p, keepHdr, (performance.now() - from) / 1000);
-      note(`Exported ${baseName(out.path)}${out.reencoded ? "" : ", an exact copy"}.`, { action: { label: "Show in folder", run: () => void api.reveal(out.path) } });
-    } catch (e) {
-      const m = `${e}`;
-      if (m.includes("export cancelled")) note("Export stopped. The unfinished file was deleted.");
-      else note(`The export failed: ${m}`, { warn: true });
-    } finally {
-      exporting = false;
-      armed = false;
-    }
-  }
-  function stopExport() {
-    if (!armed) {
-      armed = true;
-      setTimeout(() => (armed = false), 4000);
-    } else void api.cancelEditExport();
-  }
   /** The frame on screen, as a picture beside the clip it's from. */
   async function saveFrame() {
     const p = pictures(edit).find((x) => t < x.end - 1e-4) ?? pictures(edit).at(-1);
@@ -795,7 +772,7 @@
   let aspect = $derived(frameAspect(edit, probes));
   // ── its name ────────────────────────────────────────────────────────────
   let naming = $state<string | null>(null);
-  function named(keep: boolean) {
+  function nameDone(keep: boolean) {
     const n = naming?.trim();
     naming = null;
     if (keep && n && n !== name) onrename(n);
@@ -830,7 +807,7 @@
       <button class="ib" onclick={onfilms} title="All films (this one is kept as it is)" aria-label="All films"><svg viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5" /></svg></button>
       {#if naming != null}
         <!-- svelte-ignore a11y_autofocus -->
-        <input class="name" type="text" bind:value={naming} autofocus spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => named(true)} onkeydown={(e) => { if (e.key === "Enter") named(true); else if (e.key === "Escape") named(false); }} />
+        <input class="name" type="text" bind:value={naming} autofocus spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => nameDone(true)} onkeydown={(e) => { if (e.key === "Enter") nameDone(true); else if (e.key === "Escape") nameDone(false); }} />
       {:else}
         <button class="name" onclick={() => (naming = name)} title="Rename the film">{name}</button>
         <span>{empty ? "Nothing in it yet" : `${edit.clips.length} clip${edit.clips.length === 1 ? "" : "s"} · ${runtime(film)}`}</span>
@@ -851,11 +828,8 @@
       {#if onsidebyside}<button class="ib" onclick={onsidebyside} title="Library on the left, Edit on the right" aria-label="Put the library beside this window"><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="M12 4.5v15" /></svg></button>{/if}
       <button class="ib" class:on={panelShown} onclick={() => (panelOpen = !panelOpen)} title={panelShown ? "Hide the panel" : "Show the panel"} aria-pressed={panelShown} aria-label="Panel" disabled={w < 640}><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="M15 4.5v15M17.5 8.5h1M17.5 11.5h1" /></svg></button>
     </div>
-    {#if exporting}
-      <div class="prog" role="status"><div class="bar"><span style="width:{pct}%"></span></div><em>{Math.round(pct)}%</em><button class="soft" class:armed onclick={stopExport}>{armed ? "Really stop?" : "Stop"}</button></div>
-    {:else}
-      <button class="go" onclick={openExport} disabled={empty} title="Export ({MOD}E)">Export</button>
-    {/if}
+    <ExportBar list={exports} onstop={onstopexport} />
+    <button class="go" onclick={openExport} disabled={empty} title="Export ({MOD}E)">Export</button>
   </header>
 
   <main>
@@ -990,7 +964,7 @@
     </div>
   {/if}
 
-  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} onclose={() => (sheet = false)} onexport={runExport} />{/if}
+  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} title={named ? name : null} behind={exports.length} onclose={() => (sheet = false)} onexport={(req, p, hdr) => { sheet = false; onexport(req, p, hdr); }} />{/if}
   {#if menu}<ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onclose={() => (menu = null)} />{/if}
 </div>
 
@@ -1046,11 +1020,6 @@
   .go:disabled { opacity: 0.45; }
   .soft { border: 1px solid var(--border); background: var(--bg-elev); }
   .soft:hover { background: var(--bg-hover); border-color: var(--border-strong); }
-  .soft.armed { color: var(--reject); border-color: var(--reject); }
-  .prog { display: flex; align-items: center; gap: 9px; flex: none; }
-  .prog .bar { width: 120px; height: 6px; border-radius: 999px; background: var(--bg-hover); overflow: hidden; }
-  .prog .bar span { display: block; height: 100%; background: var(--accent); transition: width 0.25s ease; }
-  .prog em { min-width: 34px; font-style: normal; color: var(--text-dim); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 
   main { grid-area: film; position: relative; min-width: 0; min-height: 0; }
   .side { grid-area: side; min-width: 0; min-height: 0; }

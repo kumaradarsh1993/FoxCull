@@ -5,8 +5,9 @@
   // drop anywhere, a paste) and saying what happened to it.
   import { onDestroy, onMount, tick } from "svelte";
   import { api } from "$lib/api";
-  import type { ClipRef, EditInbox } from "$lib/types";
+  import type { ClipRef, EditExportRequest, EditInbox, ExportEnded, ExportNow } from "$lib/types";
   import type { Pieces } from "$lib/edit/model";
+  import { baseName, learn, type Plan } from "$lib/edit/export";
   import { filmName, firstPath, newFilm, pack, unpack, type Film } from "$lib/edit/film-file";
   import { DO_LABEL, clipsFromDrop, films, hearFilm, isClipDrag, tellFilm, type FilmDo, type FilmHead } from "$lib/edit/films";
   import { MOD } from "$lib/platform";
@@ -420,6 +421,8 @@
   async function copyFilm(raw: unknown, name: string) {
     const f = unpack(raw);
     if (!f) return notify("That film can't be read here.", { warn: true });
+    const used = new Set(shelf.map((x) => x.name.toLowerCase()));
+    for (let n = 2, base = name; used.has(name.toLowerCase()); n++) name = `${base} ${n}`;
     const made = { ...f, id: newFilm().id, name, named: true, created: Date.now(), edited: Date.now() };
     await films.save(made.id, pack(made)).catch((e) => notify(`${e}`, { warn: true }));
     const from = firstPath(made.edit);
@@ -427,10 +430,35 @@
     await refresh();
   }
 
+  // ── exports ───────────────────────────────────────────────────────────────
+  // They run in the backend, one after another, whatever this window shows.
+  let exports = $state.raw<ExportNow[]>([]);
+  const planned = new Map<number, { plan: Plan; hdr: boolean }>();
+  async function startExport(req: EditExportRequest, plan: Plan, hdr: boolean) {
+    try {
+      const id = await api.editExport(req);
+      planned.set(id, { plan, hdr });
+      if (exports.some((x) => x.id === id && x.waiting)) notify(`${req.basename} is next, after the export that's running.`);
+    } catch (e) {
+      notify(`${req.basename} can't be exported. ${e}`, { warn: true });
+    }
+  }
+  function exportEnded(x: ExportEnded) {
+    const p = planned.get(x.id);
+    planned.delete(x.id);
+    if (x.path) {
+      const path = x.path;
+      if (p) learn(p.plan, p.hdr, x.seconds);
+      notify(`Exported ${baseName(path)}${x.reencoded ? "" : ", an exact copy"}.`, { action: { label: "Show in folder", run: () => void api.reveal(path) } });
+    } else if (x.stopped) notify(`Stopped. ${x.name} wasn't exported and nothing was left behind.`);
+    else notify(`${x.name} wasn't exported. ${x.error} Nothing was left behind.`, { warn: true });
+  }
+
   const offs: Promise<() => void>[] = [];
   onMount(async () => {
     document.title = "FoxCull Edit";
-    offs.push(api.onToolInbox(() => void drainInbox()), hearFilm("film-do", (d) => void act(d, true)), hearFilm("film-files-moved", (p) => studio?.follow(p)));
+    offs.push(api.onToolInbox(() => void drainInbox()), hearFilm("film-do", (d) => void act(d, true)), hearFilm("film-files-moved", (p) => studio?.follow(p)), api.onExports((l) => (exports = l)), api.onExportEnded(exportEnded));
+    void api.exportsNow().then((l) => (exports = l));
     await takeUp();
     const had = await films.list().catch(() => ({ films: [] as FilmHead[], open: null }));
     shelf = had.films;
@@ -462,6 +490,10 @@
         bind:this={studio}
         start={film}
         name={meta.name}
+        named={meta.named}
+        {exports}
+        onexport={startExport}
+        onstopexport={(id) => void api.stopExport(id)}
         onchange={changed}
         onview={() => keepIn(4000)}
         onfilms={() => void toShelf()}
@@ -477,6 +509,8 @@
   {:else if phase === "shelf"}
     <FilmShelf
       films={shelf}
+      {exports}
+      onstopexport={(id) => void api.stopExport(id)}
       onopen={(id) => void open(id)}
       onnew={() => void startFilm()}
       onrename={(id, name) => void films.rename(id, name).then(refresh, (e) => notify(`${e}`, { warn: true }))}

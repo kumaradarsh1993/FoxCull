@@ -1,12 +1,17 @@
 <script lang="ts">
   // Every film FoxCull keeps, newest first. What the Edit window shows when no
   // film is open.
+  import { tick } from "svelte";
   import { ago, films as store, runtime, type FilmHead } from "$lib/edit/films";
   import { MOD } from "$lib/platform";
+  import type { ExportNow } from "$lib/types";
   import ContextMenu, { type MenuEntry } from "../ContextMenu.svelte";
+  import ExportBar from "./ExportBar.svelte";
 
   let {
     films,
+    exports,
+    onstopexport,
     onopen,
     onnew,
     onrename,
@@ -17,6 +22,8 @@
     onpaste,
   }: {
     films: FilmHead[];
+    exports: ExportNow[];
+    onstopexport: (id: number) => void;
     onopen: (id: string) => void;
     onnew: () => void;
     onrename: (id: string, name: string) => void;
@@ -36,6 +43,11 @@
     const name = n?.name.trim();
     if (keep && n && name && name !== films.find((f) => f.id === n.id)?.name) onrename(n.id, name);
   }
+  /** Once the menu is gone: it hands the focus back as it closes. */
+  async function rename(f: FilmHead) {
+    await tick();
+    naming = { id: f.id, name: f.name };
+  }
   async function openMenu(e: MouseEvent, f: FilmHead) {
     e.preventDefault();
     e.stopPropagation();
@@ -51,7 +63,7 @@
       entries: [
         { label: "Open", icon: "▶", keys: "Enter", action: () => onopen(f.id) },
         { separator: true },
-        { label: "Rename", icon: "✎", keys: "F2", action: () => (naming = { id: f.id, name: f.name }) },
+        { label: "Rename", icon: "✎", keys: "F2", action: () => void rename(f) },
         { label: "Duplicate", icon: "⧉", action: () => onduplicate(f) },
         ...(old && time ? [{ label: `Copy of how it was at ${time}`, icon: "⟲", action: () => onearlier(f, old[0], time) } as MenuEntry] : []),
         { separator: true },
@@ -60,7 +72,7 @@
     };
   }
   function key(e: KeyboardEvent, f: FilmHead) {
-    if (e.key === "F2") naming = { id: f.id, name: f.name };
+    if (e.key === "F2") void rename(f);
     else if (e.key === "Delete") ondelete(f);
     else return;
     e.preventDefault();
@@ -72,6 +84,7 @@
   <header data-tauri-drag-region>
     <h1>Films</h1>
     <span class="gap" data-tauri-drag-region></span>
+    <ExportBar list={exports} onstop={onstopexport} />
     <button class="soft" onclick={onlibrary}>Go to the library</button>
     <button class="go" onclick={onnew}>New film</button>
   </header>

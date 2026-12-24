@@ -5,6 +5,7 @@ mod clipboard;
 mod commands;
 mod config;
 mod edit_screens;
+mod exports;
 mod films;
 mod log;
 mod media;
@@ -136,7 +137,6 @@ pub fn run() {
                 ffmpeg: video::ffmpeg_path(),
                 warm_gen: Arc::new(AtomicU64::new(0)),
                 scan_gen: Arc::new(AtomicU64::new(0)),
-                export_gen: Arc::new(AtomicU64::new(0)),
             });
 
             // Chromecast backend state: the media server + active cast
@@ -221,7 +221,8 @@ pub fn run() {
             commands::video_range_strip,
             commands::export_video_segments,
             commands::edit_export,
-            commands::cancel_edit_export,
+            exports::exports_now,
+            exports::export_stop,
             commands::cancel_job,
             commands::merge_status,
             commands::merge_pause,
