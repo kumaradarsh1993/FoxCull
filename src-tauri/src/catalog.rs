@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 pub struct Catalog {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -48,6 +48,8 @@ pub struct MediaMeta {
     pub duration: Option<(f64, i64, i64)>,
     /// Event names (ids differ between catalogs).
     pub events: Vec<String>,
+    /// Which camera took it (`library_db.rs`).
+    pub camera: Option<crate::library_db::CameraRow>,
 }
 
 #[derive(Serialize, Clone)]
@@ -251,6 +253,7 @@ impl Catalog {
             )",
             [],
         )?;
+        crate::library_db::create_tables(&conn)?;
         Ok(conn)
     }
 
@@ -917,6 +920,7 @@ impl Catalog {
                 params![rel],
             );
             let _ = conn.execute("DELETE FROM missing WHERE rel = ?1", params![rel]);
+            crate::library_db::forget_caches(&conn, rel);
         }
     }
 
@@ -966,6 +970,7 @@ impl Catalog {
                     params![from, to],
                 )?;
                 tx.execute("DELETE FROM captures WHERE rel = ?1", params![from])?;
+                crate::library_db::move_caches(&tx, from, to)?;
 
                 // Event membership travels with the file, and an event whose
                 // cover was this file keeps its cover. Both are why a move made
@@ -1041,6 +1046,7 @@ impl Catalog {
                         "SELECT e.name FROM event_members m JOIN events e ON e.id = m.event_id
                           WHERE m.rel = ?1 ORDER BY e.id",
                     ),
+                    camera: crate::library_db::camera_of(&conn, rel),
                 }
             })
             .collect()
@@ -1055,7 +1061,7 @@ impl Catalog {
         {
             let t = now();
             for (rel, m) in rows {
-                for table in ["decisions", "tags", "trims", "video_segments", "captures", "durations", "event_members", "missing"] {
+                for table in ["decisions", "tags", "trims", "video_segments", "captures", "durations", "event_members", "missing", "cameras"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
                 }
                 if let Some((rating, label, flag)) = &m.decision {
@@ -1087,6 +1093,9 @@ impl Catalog {
                         "INSERT INTO durations(rel, duration, mtime, size) VALUES(?1, ?2, ?3, ?4)",
                         params![rel, d, mt, sz],
                     )?;
+                }
+                if let Some(c) = &m.camera {
+                    crate::library_db::put_camera(&tx, rel, c)?;
                 }
                 for name in &m.events {
                     tx.execute(

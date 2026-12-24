@@ -37,6 +37,8 @@
   import { display, thumbTier, BIG_CSS_WIDTH, LOUPE_4K, LOUPE_HD } from "$lib/display.svelte";
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
+  import { origins } from "$lib/origins.svelte";
+  import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
@@ -99,7 +101,8 @@
       (minRating > 0 ? 1 : 0) +
       (labelFilterActive ? 1 : 0) +
       (tagFilter ? 1 : 0) +
-      (eventFilter ? 1 : 0),
+      (eventFilter ? 1 : 0) +
+      origins.active,
   );
 
   /** Active filters as removable chips beside the Filters button, so what's
@@ -117,6 +120,7 @@
     }
     if (tagFilter) out.push({ key: "tag", label: `#${tagFilter}`, clear: () => (tagFilter = null) });
     if (eventFilter) out.push({ key: "event", label: eventFilter, clear: () => (eventFilter = null) });
+    out.push(...origins.chips());
     return out;
   });
 
@@ -140,6 +144,7 @@
     tagFilter = null;
     eventFilter = null;
     clearLabelFilter();
+    origins.clear();
   }
 
   let dimLevel = $state(0); // 0 normal · 1 dim panels · 2 lights out
@@ -929,6 +934,7 @@
   function sectionPartKey(it: MediaItem, g: typeof settings.s.groupBy): string {
     if (g === "folder") return parentOf(it.path);
     if (g === "type") return it.kind;
+    if (g === "camera") return origins.camera(it.path);
     if (g === "none") return "";
     const d = new Date(wallTime(it) * 1000);
     if (g === "year") return `${d.getUTCFullYear()}`;
@@ -947,6 +953,7 @@
   function sectionPartLabel(it: MediaItem, g: typeof settings.s.groupBy): string {
     if (g === "folder") return parentName(it.path);
     if (g === "type") return TYPE_LABEL[it.kind] ?? it.kind;
+    if (g === "camera") return origins.camera(it.path) || "Camera not read yet";
     if (g === "none") return "";
     const d = new Date(wallTime(it) * 1000);
     if (g === "year") return `${d.getUTCFullYear()}`;
@@ -993,6 +1000,7 @@
     if (flagFilter === "reject") arr = arr.filter((i) => i.flag === "reject");
     else if (flagFilter === "pick") arr = arr.filter((i) => i.flag === "pick");
     else if (flagFilter === "unflagged") arr = arr.filter((i) => !i.flag);
+    arr = origins.apply(arr);
 
     const g = settings.s.groupBy;
     const hasGrouping = settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none";
@@ -1001,7 +1009,9 @@
     // need); folder/type keep their groups contiguous via a direction-independent
     // primary key, then order within each group by the chosen sort.
     const by = DATE_GROUPS.has(g) || DATE_GROUPS.has(settings.s.subgroupBy) ? "capture" : settings.s.sortBy;
+    const cameraRank = by === "camera" ? new Map(origins.list.map((c, i) => [c.name, i])) : null;
     const sortValue = (it: MediaItem): number => {
+      if (cameraRank) return cameraRank.get(origins.camera(it.path)) ?? cameraRank.size;
       // Wall-clock time, so a DJI video and the DJI photo shot a minute
       // later sort in shooting order (see wallTime).
       if (by === "capture") return wallTime(it);
@@ -1429,6 +1439,7 @@
       // or everything would fall back to file dates until they came in again.
       if (!same) captureMap = {};
       items = found;
+      void origins.open(dir, found, same);
       folderRefreshKey++;
       writable = await api.folderWritable(dir);
     } catch (e) {
@@ -1728,6 +1739,7 @@
       item: active ? $state.snapshot(active) : null,
       position: active ? `${activeIndex + 1} of ${view.length}` : "",
       showInfo: showInfoOverlay,
+      origin: active && showInfoOverlay ? origins.info(active) : null,
       casting: !!castDevice,
       castState: castStatus.playerState,
       compare: comparing ? $state.snapshot(compareItems) : null,
@@ -1758,6 +1770,7 @@
       hear("viewer-closed", onViewerClosed),
       hear("viewer-player", (s) => (viewerPlayer = s)),
       hear("viewer-pick", (path) => activatePath(path)),
+      hear("viewer-show-other", showOther),
       hear("viewer-output", (path) => void refreshAfterMediaOutput(path)),
       hear("viewer-ranges", ({ path, ranges }) => {
         const it = items.find((i) => i.path === path);
@@ -1804,6 +1817,16 @@
   }
   function activatePath(path: string) {
     const i = view.findIndex((x) => x.path === path);
+    if (i >= 0) setActiveTo(i);
+  }
+  /** Go to a file the info panel talks about, even when a filter hides it. */
+  function showOther(path: string) {
+    let i = displayIndexForPath(path);
+    if (i < 0 && items.some((x) => x.path === path)) {
+      clearAllFilters();
+      i = displayIndexForPath(path);
+      showUndoToast("Filters cleared to show it");
+    }
     if (i >= 0) setActiveTo(i);
   }
   function stepCompare(d: number) {
@@ -2833,6 +2856,17 @@
         if (eventFilter === ev.name) eventFilter = name;
         await refreshEvents();
       },
+    });
+  }
+
+  function renameCameraPrompt(name: string) {
+    const own = origins.ownName(name);
+    openAsk({
+      title: "Name this camera",
+      body: own ? `The files call it ${own}. Type that again to undo.` : `“${name}” is what the files call it. Give two cameras the same name to list them as one.`,
+      input: { value: name },
+      confirmLabel: "Save",
+      onconfirm: (to) => origins.rename(name, to),
     });
   }
 
@@ -4245,6 +4279,7 @@
           {/if}
         </span>
         <span class="tr">
+          {#if origins.sign(item.path)}<span class="chp gcopy" title="From Google Photos, usually compressed">{@html glyphSvg("☁", 13)}</span>{/if}
           {#if derivativeBadge(item.name)}<span class="chp deriv" title="Exported by FoxCull ({derivativeBadge(item.name)})">{derivativeBadge(item.name)}</span>{/if}
           {#if item.missing}<span class="gonemark" title="File not found — right-click to relink">?</span>{/if}
           {#if item.label}<span class="lbl-dot" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
@@ -4493,6 +4528,7 @@
                 <option value="date">Modified</option>
                 <option value="capture">Capture date</option>
                 <option value="type">Type</option>
+                <option value="camera">Camera</option>
                 <option value="size">Size</option>
               </select>
               <button
@@ -4509,6 +4545,7 @@
                 <option value="none">No groups</option>
                 <option value="folder">Folder</option>
                 <option value="type">Type</option>
+                <option value="camera">Camera</option>
                 <option value="year">Year</option>
                 <option value="month">Month</option>
                 <option value="week">Week</option>
@@ -4521,6 +4558,7 @@
                 <option value="none">None</option>
                 <option value="folder">Folder</option>
                 <option value="type">Type</option>
+                <option value="camera">Camera</option>
                 <option value="year">Year</option>
                 <option value="month">Month</option>
                 <option value="week">Week</option>
@@ -4624,6 +4662,7 @@
                 </button>
               </div>
             </div>
+            <OriginFilters onrename={renameCameraPrompt} />
             {#if allTags.length}
               <div class="fm-row col">
                 <span class="fm-lbl">Tag</span>
@@ -5045,6 +5084,8 @@
           <Loupe
             item={active}
             showInfo={showInfoOverlay}
+            origin={active && showInfoOverlay ? origins.info(active) : null}
+            onshow={showOther}
             onchanged={refreshAfterMediaOutput}
             ontransport={onLoupeTransport}
             casting={!!castDevice}
@@ -5835,6 +5876,7 @@
      stars, colour. Standard: length and stacks too; segments, events and
      tags appear on hover or selection. Everything: all of it, always. */
   .app[data-badges="minimal"] .cell .br,
+  .app[data-badges="minimal"] .cell .gcopy,
   .app[data-badges="minimal"] .cell .tl .chp { display: none; }
   .cell .br > *,
   .cell .rel-role { transition: opacity var(--dur-fast) ease; }
@@ -5979,6 +6021,7 @@
   .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
   .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }
   .chp.deriv { background: color-mix(in srgb, var(--accent) 88%, #000); color: var(--accent-on); letter-spacing: 0.03em; }
+  .chp.gcopy { padding: 0 4px; opacity: 0.85; }
   .chp.tagdot { padding: 0 4px; }
   .chp.tagdot svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linejoin: round; }
   .fl { flex: 0 0 auto; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: 800; line-height: 1; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28); }

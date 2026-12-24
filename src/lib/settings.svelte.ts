@@ -19,13 +19,13 @@ export type ViewMode = "grid" | "details" | "loupe";
 /** Where the filmstrip docks. "left" sits between the folder tree and the
  *  viewport — the same column your eye is already in when picking folders. */
 export type FilmstripPos = "bottom" | "left" | "right" | "hidden";
-export type SortBy = "name" | "date" | "capture" | "type" | "size";
+export type SortBy = "name" | "date" | "capture" | "type" | "size" | "camera";
 export type SortDir = "asc" | "desc";
 /** NOTE: `"event"` was briefly a grouping and is deliberately gone. Events are a
  *  banner drawn inside the timeline, not a competing axis — keeping both modes
  *  meant a stored `groupBy: "event"` silently pinned the owner to the old
  *  album view while the new banner sat suppressed. See `migrate` below. */
-export type GroupBy = "none" | "folder" | "type" | "year" | "month" | "week" | "day";
+export type GroupBy = "none" | "folder" | "type" | "camera" | "year" | "month" | "week" | "day";
 export type TypeFilter = "all" | "image" | "video" | "raw";
 export type DeleteMode = "recycle" | "folder";
 export type RelatedMode = "expanded" | "collapsed";
@@ -118,6 +118,9 @@ export interface AppSettings {
   tileBadges: "minimal" | "standard" | "all";
   /** Photos in their own shape, in even lines, or every tile a square. */
   tileShape: "natural" | "square";
+  /** His own names for cameras, by the name they'd have ("Galaxy S23" →
+   *  "Papa's phone"). */
+  cameraNames: Record<string, string>;
   /** Folders pinned to the sidebar's Pinned section (absolute paths). */
   pinned: string[];
   /** Folders every scan skips. System folders are pre-selected; the user can
@@ -171,6 +174,7 @@ const DEFAULTS: AppSettings = {
   tileInfo: { duration: true, name: false },
   tileBadges: "standard",
   tileShape: "natural",
+  cameraNames: {},
   pinned: [],
   rejectFolder: null,
   lastDir: null,

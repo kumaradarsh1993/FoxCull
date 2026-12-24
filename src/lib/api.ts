@@ -177,6 +177,12 @@ export const api = {
     invoke<{ path: string; w: number; h: number }[]>("media_shapes", { dir, paths, cachedOnly }),
   captureDates: (dir: string, paths: string[]) =>
     invoke<{ path: string; captured: number }[]>("capture_dates", { dir, paths }),
+  /** Which camera took each file, from the catalog or the files' own tags.
+   *  Pass the date and size they were listed with. */
+  mediaCameras: (dir: string, files: { path: string; mtime: number; size: number }[], cachedOnly: boolean) =>
+    invoke<{ path: string; make: string; model: string; taken: number | null; taken_ms: number | null }[]>("media_cameras", { dir, files, cachedOnly }),
+  /** The ones with a note from Google's Takeout beside them. */
+  googleSidecars: (paths: string[]) => invoke<string[]>("google_sidecars", { paths }),
   /** Convert a clip the webview can't decode into a cached H.264 preview. */
   videoProxy: (path: string) => invoke<string>("video_proxy", { path }),
   /** Path of an already-built H.264 proxy for the clip, or null. */
