@@ -1,5 +1,15 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (night) — delete only what's counted (nightly.26); four branches in progress
+
+Ledger: `docs/changes/2026-12-25-delete-only-here.md`. "Delete rejected" deleted the rejects
+of the whole drive while counting those of the open folder. Every build before .26 has it.
+
+- **An action must take its files from the same list as the number on its button.**
+- In progress, not merged: `wip/develop` (RAW conversion, photo looks, Auto, photo export),
+  `wip/edit` (copy and paste, saved films), `wip/library` (camera filter, Google copies,
+  several folders, reject list), `wip/faces`. Worktrees on the owner's PC only.
+
 ## 2026-12-24 (morning) — where things stand (nightly.25)
 
 Ledger for .25: `docs/changes/2026-12-24-missing-files-once.md`. The day's work is
