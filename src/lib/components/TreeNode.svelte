@@ -7,6 +7,7 @@
   let {
     node,
     currentDir,
+    openDirs = [],
     onselect,
     onmove,
     onfoldercontext,
@@ -18,7 +19,9 @@
   }: {
     node: TreeDir;
     currentDir: string | null;
-    onselect: (path: string) => void;
+    /** Every open folder, `currentDir` among them. */
+    openDirs?: string[];
+    onselect: (path: string, e: MouseEvent) => void;
     /** Files dropped on this folder; `copy` when the copy modifier was held. */
     onmove?: (path: string, copy: boolean) => void;
     onfoldercontext?: (event: MouseEvent, path: string) => void;
@@ -145,7 +148,8 @@
   // Keep the selected folder's row visible in the (scrollable) tree pane.
   let rowEl = $state<HTMLDivElement | null>(null);
   $effect(() => {
-    if (currentDir === node.path || revealPath === node.path) rowEl?.scrollIntoView({ block: "nearest" });
+    // Not while choosing several: the list must not move under the pointer.
+    if ((currentDir === node.path && openDirs.length < 2) || revealPath === node.path) rowEl?.scrollIntoView({ block: "nearest" });
   });
 
   function acceptsMediaDrag(e: DragEvent): boolean {
@@ -193,7 +197,8 @@
 <div
   class="trow"
   class:root={depth === 0}
-  class:active={currentDir === node.path}
+  class:active={openDirs.includes(node.path)}
+  data-folder={node.path}
   class:revealed={revealPath === node.path}
   class:drophot={dropHot}
   style="--depth:{depth}"
@@ -214,7 +219,7 @@
   {:else}
     <span class="chev-spacer"></span>
   {/if}
-  <button class="tname" title={node.path} onclick={() => onselect(node.path)} ondblclick={toggle}>
+  <button class="tname" title={node.path} aria-current={openDirs.includes(node.path) || undefined} onclick={(e) => onselect(node.path, e)} ondblclick={toggle}>
     <svg class="ticon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       {#if depth === 0 && node.name === "Home"}
         <path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z" />
@@ -236,6 +241,7 @@
     <Self
       node={k}
       {currentDir}
+      {openDirs}
       {onselect}
       {onmove}
       {onfoldercontext}

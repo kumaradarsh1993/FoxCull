@@ -128,8 +128,9 @@ export const api = {
     invoke<MergeOutcome>("merge_videos", { req }),
   /** Free bytes on the volume holding `path`. */
   diskFree: (path: string) => invoke<number>("disk_free", { path }),
-  listFolderMedia: (dir: string, recursive: boolean) =>
-    invoke<MediaItem[]>("list_folder_media", { dir, recursive }),
+  /** `also`: more folders of the same drive, listed together with it. */
+  listFolderMedia: (dir: string, recursive: boolean, also?: string[]) =>
+    invoke<MediaItem[]>("list_folder_media", { dir, recursive, also }),
   probeMediaInfo: (path: string) =>
     invoke<MediaProbe>("probe_media_info", { path }),
   thumbnail: (path: string, max: number) =>

@@ -38,6 +38,7 @@
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
   import { origins } from "$lib/origins.svelte";
+  import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
@@ -56,7 +57,16 @@
   const PREFETCH_BEHIND = 2;
 
   let drives = $state<TreeDir[]>([]);
+  /** The open folder; with several open, the one clicked last. */
   let currentDir = $state<string | null>(null);
+  /** Every open folder (Ctrl+click and Shift+click in the sidebar). They are
+   *  shown as one list, and everything that works on `items` works on all. */
+  let openDirs = $state.raw<string[]>([]);
+  let several = $derived(openDirs.length > 1);
+  /** What's open, as one value: a late answer for another view is dropped. */
+  let openKey = $derived(openDirs.join("\n"));
+  /** The folder that holds them all: what the catalog is asked about. */
+  let scopeDir = $derived(commonFolder(openDirs));
   let items = $state<MediaItem[]>([]);
   let loading = $state(false);
   let writable = $state(true);
@@ -448,7 +458,7 @@
   }
   /** Where "Back" goes when leaving the Trash: the folder, and the photo, it
    *  was opened from. Cleared by navigating anywhere else. */
-  let trashReturn = $state<{ dir: string; selectPath: string | null } | null>(null);
+  let trashReturn = $state<{ dir: string; dirs: string[]; selectPath: string | null } | null>(null);
   /** Files in the active drive's Trash: the sidebar entry's badge. */
   let trashCount = $state(0);
   /** The exclude rules as they were when the panel opened, to tell on close
@@ -505,6 +515,7 @@
   let holdRAF = 0;
 
   const basename = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+  let openLabel = $derived(several ? `${openDirs.length} folders` : currentDir ? basename(currentDir) || currentDir : "");
   let viewMode = $derived(settings.s.viewMode as ViewMode);
 
   // Folder-grouped, human-numeric path order (IMG_2 < IMG_10, and each
@@ -931,6 +942,20 @@
     }
     return Number.isNaN(t) ? captureOf(it) : t;
   }
+  /** Names more than one folder in view has ("S23 Ultra" in 2022 and in 2023):
+   *  a heading for those says the parent too. */
+  let sameNamed = $derived.by(() => {
+    const out = new Set<string>();
+    if (settings.s.groupBy !== "folder" && settings.s.subgroupBy !== "folder") return out;
+    const seen = new Map<string, string>();
+    for (const it of items) {
+      const dir = parentOf(it.path);
+      const name = basename(dir);
+      if ((seen.get(name) ?? dir) !== dir) out.add(name);
+      seen.set(name, dir);
+    }
+    return out;
+  });
   function sectionPartKey(it: MediaItem, g: typeof settings.s.groupBy): string {
     if (g === "folder") return parentOf(it.path);
     if (g === "type") return it.kind;
@@ -951,7 +976,7 @@
   const shortMonth = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" });
   const wholeMonth = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
   function sectionPartLabel(it: MediaItem, g: typeof settings.s.groupBy): string {
-    if (g === "folder") return parentName(it.path);
+    if (g === "folder") return sameNamed.has(parentName(it.path)) ? folderAndParent(parentOf(it.path)) : parentName(it.path);
     if (g === "type") return TYPE_LABEL[it.kind] ?? it.kind;
     if (g === "camera") return origins.camera(it.path) || "Camera not read yet";
     if (g === "none") return "";
@@ -1227,7 +1252,7 @@
       .onMediaOutput((path) => {
         if (!currentDir) return;
         const dir = parentOf(path);
-        if (samePath(dir, currentDir) || (settings.s.includeSub && isUnder(path, currentDir))) void refreshAfterMediaOutput(path);
+        if (shownIn(openDirs, dir, settings.s.includeSub)) void refreshAfterMediaOutput(path);
         else countsGen++;
       })
       .catch(() => {});
@@ -1280,7 +1305,7 @@
     if (settings.s.lastDir && (await api.isSystemRoot(settings.s.lastDir))) {
       resumeDir = settings.s.lastDir;
     } else if (settings.s.lastDir) {
-      await openFolder(settings.s.lastDir, { selectPath: settings.s.lastActivePath });
+      await openFolder(settings.s.lastDir, { selectPath: settings.s.lastActivePath, dirs: settings.s.lastDirs?.length ? [...settings.s.lastDirs] : undefined });
       // Then verify the catalog still matches the disk. Deliberately AFTER the
       // folder is on screen — the user should never wait on it to start work,
       // and the pass is cheap unless something actually moved. Silent when
@@ -1416,14 +1441,19 @@
   let openGen = 0;
   async function openFolder(
     dir: string,
-    opts: { selectPath?: string | null; selectIndex?: number } = {},
+    opts: { selectPath?: string | null; selectIndex?: number; dirs?: string[] } = {},
   ) {
     const gen = ++openGen;
-    const same = dir === currentDir; // a re-read: after a delete, a refresh, a catalog check
-    if (!same) durations = {};
+    // Asking for the open folder again reads all the open ones again.
+    const dirs = opts.dirs ?? (several && currentDir && samePath(dir, currentDir) ? openDirs : [dir]);
+    const same = dirs.join("\n") === openKey; // a re-read: after a delete, a refresh, a catalog check
+    // A folder added to the open ones: what's known about the others still holds.
+    const keep = same || dirs.some((d) => openDirs.some((o) => samePath(o, d)));
+    if (!keep) durations = {};
     if (!libInfo || dir.replace(/[\\/]+$/, "").toLowerCase() !== libInfo.recycle.replace(/[\\/]+$/, "").toLowerCase()) trashReturn = null;
     durationsDir = null;
     currentDir = dir;
+    openDirs = dirs;
     resumeDir = null;
     loading = true;
     if (!same) resetThumbs(); // on a re-read the queue is still about what's on screen
@@ -1432,14 +1462,14 @@
     capturesDir = null; // look again: files may have come or gone
     try {
       libInfo = await api.setLibraryRoot(rootForDir(dir));
-      const found = await api.listFolderMedia(dir, settings.s.includeSub);
+      const found = await api.listFolderMedia(dir, settings.s.includeSub, several ? dirs.filter((d) => d !== dir) : undefined);
       if (gen !== openGen) return; // superseded — the newer open owns the view
       // With the new list, not before it: clearing the dates first sorted the
       // folder being left all over again. A re-read (after a delete) keeps them,
       // or everything would fall back to file dates until they came in again.
-      if (!same) captureMap = {};
+      if (!keep) captureMap = {};
       items = found;
-      void origins.open(dir, found, same);
+      void origins.open(scopeDir, found, keep);
       folderRefreshKey++;
       writable = await api.folderWritable(dir);
     } catch (e) {
@@ -1465,7 +1495,7 @@
       selectionAnchor = view[idx].path;
     }
     loading = false;
-    settings.set({ lastDir: dir });
+    settings.set({ lastDir: dir, lastDirs: several ? [...dirs] : [] });
     // Let the grid mount, then bring the restored/next photo into view.
     setTimeout(scrollActive, 80);
     // Warm thumbnails in the order they're shown (top-down), but only after the
@@ -1480,28 +1510,79 @@
     setTimeout(() => {
       if (gen === openGen) api.warmThumbnails(order, tier);
     }, 500);
-    logMem(`open ${basename(dir)} n=${items.length}`);
+    logMem(`open ${openLabel} n=${items.length}`);
     refreshTags();
     refreshEvents();
     // Index real capture dates in the background — only when a date-driven view
     // needs them (sort-by-capture or month grouping). Cached after the first pass.
     maybeFetchCaptures();
-    void fetchDurations(dir);
+    void fetchDurations();
     shapesFor = ""; // a re-read may have brought new files
-    void fetchShapes(dir);
+    void fetchShapes();
+  }
+
+  /** The folder Shift+click counts from. */
+  let folderAnchor: string | null = null;
+  /** A click in the sidebar: that folder, or with Ctrl (⌘) one more or one
+   *  fewer, or with Shift everything from the last one to this one. */
+  function pickFolder(path: string, e?: MouseEvent) {
+    const add = !!e && (e.ctrlKey || e.metaKey);
+    const range = !!e?.shiftKey;
+    if (!currentDir || inTrashFolder || !(add || range)) {
+      folderAnchor = path;
+      void openFolder(path, { dirs: [path] });
+      return;
+    }
+    if (!samePath(rootForDir(path), rootForDir(currentDir))) {
+      showUndoToast("Folders from two drives can't be open together: each drive keeps its own ratings");
+      return;
+    }
+    let dirs: string[];
+    if (range) {
+      const root = rootForDir(path);
+      const rows = [...document.querySelectorAll<HTMLElement>(".tree [data-folder]")].map((el) => el.dataset.folder!).filter((r) => samePath(rootForDir(r), root));
+      dirs = folderRange(rows, folderAnchor ?? currentDir, path, settings.s.includeSub);
+      if (add) dirs = [...openDirs, ...dirs.filter((d) => !openDirs.some((o) => samePath(o, d)))];
+    } else {
+      dirs = toggleFolder(openDirs, path);
+      folderAnchor = path;
+    }
+    openFolders(dirs, path);
+  }
+  /** Open these as one list, staying on the photo you were on if it's there. */
+  function openFolders(dirs: string[], lead: string) {
+    if (dirs.join("\n") === openKey) return;
+    const dir = dirs.find((d) => samePath(d, lead)) ?? dirs[dirs.length - 1];
+    void openFolder(dir, { dirs, selectPath: active?.path ?? null, selectIndex: 0 });
+  }
+  /** "2023 / S23 Ultra": enough to tell two folders of one name apart. */
+  const folderAndParent = (p: string) => p.split(/[\\/]/).filter(Boolean).slice(-2).join(" / ");
+  function openFoldersMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    menu = {
+      x: r.left,
+      y: r.bottom + 4,
+      entries: [
+        { header: "Shown together" },
+        ...openDirs.map((d): MenuEntry => ({ label: `Leave out ${folderAndParent(d)}`, icon: "✕", action: () => openFolders(toggleFolder(openDirs, d), "") })),
+        { separator: true },
+        ...openDirs.slice(0, 12).map((d): MenuEntry => ({ label: `Only ${folderAndParent(d)}`, icon: "📁", action: () => pickFolder(d) })),
+      ],
+    };
   }
 
   /** Lengths of the folder's videos, in batches so a big folder's badges and
    *  the selection total fill in progressively rather than all at the end. */
-  async function fetchDurations(dir: string) {
-    if (durationsDir === dir) return;
-    durationsDir = dir;
+  async function fetchDurations() {
+    const [dir, key] = [scopeDir, openKey];
+    if (durationsDir === key) return;
+    durationsDir = key;
     const vids = items.filter((i) => i.kind === "video" && !i.missing && !(i.path in durations)).map((i) => i.path);
     for (let k = 0; k < vids.length; k += 64) {
-      if (currentDir !== dir) return;
+      if (openKey !== key) return;
       try {
         const res = await api.videoDurations(dir, vids.slice(k, k + 64));
-        if (currentDir !== dir) return;
+        if (openKey !== key) return;
         const next = { ...durations };
         for (const r of res) next[r.path] = r.duration;
         durations = next;
@@ -1518,16 +1599,17 @@
   // screen, and the grid settles around the photo you're looking at.
   let shapes = $state.raw<Record<string, number>>({});
   let shapesFor = "";
-  async function fetchShapes(dir: string) {
-    if (shapesFor === dir || settings.s.tileShape === "square") return;
-    shapesFor = dir;
+  async function fetchShapes() {
+    const [dir, key] = [scopeDir, openKey];
+    if (shapesFor === key || settings.s.tileShape === "square") return;
+    shapesFor = key;
     const add = (rows: { path: string; w: number; h: number }[]) => {
       if (!rows.length) return;
       const next = { ...shapes };
       for (const r of rows) next[r.path] = r.w / r.h;
       shapes = next;
     };
-    const stale = () => shapesFor !== dir || currentDir !== dir;
+    const stale = () => shapesFor !== key || openKey !== key;
     try {
       const all = view.map((it) => it.path);
       const known = new Set(all);
@@ -1536,12 +1618,12 @@
       const todo = all.filter((p) => !(p in shapes));
       for (let k = 0; k < todo.length && !stale(); k += k ? 240 : 80) add(await api.mediaShapes(dir, todo.slice(k, k + (k ? 240 : 80)), false));
     } catch {
-      if (shapesFor === dir) shapesFor = ""; // let a later open retry
+      if (shapesFor === key) shapesFor = ""; // let a later open retry
     }
   }
   $effect(() => {
     // Switched over from squares: this folder's shapes were never asked for.
-    if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes(currentDir));
+    if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes());
   });
   let aspects = $derived.by(() => {
     if (settings.s.tileShape === "square") return null;
@@ -1628,12 +1710,13 @@
   let needCaptures = $derived(DATE_GROUPS.has(settings.s.groupBy) || DATE_GROUPS.has(settings.s.subgroupBy) || settings.s.sortBy === "capture" || hasBurstLikeNames(items));
 
   let capturesDir: string | null = null;
-  async function fetchCaptures(dir: string, paths: string[]) {
+  async function fetchCaptures(paths: string[]) {
     if (!paths.length) return;
-    capturesDir = dir;
+    const key = openKey;
+    capturesDir = key;
     try {
-      const res = await api.captureDates(dir, paths);
-      if (currentDir !== dir) return;
+      const res = await api.captureDates(scopeDir, paths);
+      if (openKey !== key) return;
       const m: Record<string, number> = {};
       let news = false;
       for (const r of res) {
@@ -1647,11 +1730,8 @@
   }
   function maybeFetchCaptures() {
     if (!currentDir || !needCaptures) return;
-    if (capturesDir === currentDir) return; // already fetched for this folder
-    fetchCaptures(
-      currentDir,
-      items.map((i) => i.path),
-    );
+    if (capturesDir === openKey) return; // already fetched for this folder
+    fetchCaptures(items.map((i) => i.path));
   }
 
   async function openFolderPicker() {
@@ -2105,8 +2185,7 @@
       countsGen++;
       if (currentDir && r.moved) {
         const firstMoved = r.files[0]?.to ?? null;
-        const canSeeMoved =
-          !!firstMoved && (samePath(dest, currentDir) || (settings.s.includeSub && isUnder(dest, currentDir)));
+        const canSeeMoved = !!firstMoved && shownIn(openDirs, dest, settings.s.includeSub);
         await openFolder(currentDir, {
           selectPath: canSeeMoved ? firstMoved : null,
           selectIndex: activeIndex,
@@ -2128,6 +2207,10 @@
 
   async function pasteCutSelection() {
     if (!currentDir || !cutPaths.length) return;
+    if (several) {
+      showUndoToast("Several folders are open. Click the one to put them in, then paste");
+      return;
+    }
     await movePathsTo(cutPaths, currentDir);
   }
 
@@ -2368,14 +2451,15 @@
     if (!src.length) return;
     preparing = true;
     prepStop = false;
-    const dir = currentDir;
+    const key = openKey;
+    const what = openLabel;
     // Photos/RAW first (fast, and the usual reason), then video posters.
     const order = [
       ...src.filter((i) => i.kind === "image" || i.kind === "raw"),
       ...src.filter((i) => i.kind === "video"),
     ].map((i) => i.path);
     activity.start("prepare", {
-      label: `Building previews for ${basename(dir) || dir}`,
+      label: `Building previews for ${what}`,
       total: order.length,
       kind: "prepare",
       cancel: () => (prepStop = true),
@@ -2388,7 +2472,7 @@
     const loupeEdge = onBig ? LOUPE_4K : display.loupeEdge;
     try {
       for (let i = 0; i < order.length; i += CHUNK) {
-        if (prepStop || currentDir !== dir) break; // stopped, or folder switched
+        if (prepStop || openKey !== key) break; // stopped, or folder switched
         // heavy=true: RAW previews and video posters too (the automatic
         // folder-open warmer skips them by design).
         await api.warmThumbnails(order.slice(i, i + CHUNK), loupeEdge, true);
@@ -2400,7 +2484,7 @@
       const all = done >= order.length;
       activity.finish("prepare", {
         state: all ? "done" : "cancelled",
-        label: all ? `Previews ready for ${basename(dir) || dir}` : `Building previews for ${basename(dir) || dir}`,
+        label: all ? `Previews ready for ${what}` : `Building previews for ${what}`,
         detail: all ? `${order.length.toLocaleString()} items` : `${done.toLocaleString()} of ${order.length.toLocaleString()} built`,
       });
     }
@@ -3369,8 +3453,8 @@
   async function refreshFolderPath(path: string) {
     await api.clearFolderCounts();
     countsGen++;
-    if (currentDir && samePath(path, currentDir)) {
-      await openFolder(path, { selectPath: active?.path ?? null, selectIndex: activeIndex });
+    if (currentDir && openDirs.some((d) => samePath(d, path))) {
+      await openFolder(currentDir, { selectPath: active?.path ?? null, selectIndex: activeIndex });
     }
   }
 
@@ -3431,14 +3515,16 @@
   }
 
   function folderMenuEntries(path: string, missingHere: string[] | null): MenuEntry[] {
-    const isOpen = currentDir ? samePath(path, currentDir) : false;
+    const isOpen = openDirs.some((d) => samePath(d, path));
     const pinned = !!settings.s.pinned?.some((p) => samePath(p, path));
     const cut = cutPaths.length;
     return [
-      ...(isOpen ? [] : [{ label: "Open", icon: "📁", action: () => openFolder(path) } as MenuEntry]),
+      ...(isOpen && !several ? [] : [{ label: several ? "Open only this one" : "Open", icon: "📁", action: () => pickFolder(path) } as MenuEntry]),
+      ...(isOpen && several ? [{ label: "Leave out of what's shown", icon: "−", keys: `${MOD}click`, action: () => openFolders(toggleFolder(openDirs, path), "") } as MenuEntry] : []),
+      ...(!isOpen && currentDir && !inTrashFolder && samePath(rootForDir(path), rootForDir(currentDir)) ? [{ label: "Show together with what's open", icon: "＋", keys: `${MOD}click`, action: () => openFolders([...openDirs, path], path) } as MenuEntry] : []),
       { label: "Refresh", icon: "↻", action: () => refreshFolderPath(path) },
       { separator: true },
-      ...(cut ? [{ label: `Move ${cut} file${cut === 1 ? "" : "s"} here`, icon: "⇥", keys: isOpen ? `${MOD}V` : undefined, action: () => movePathsTo(cutPaths, path) } as MenuEntry] : []),
+      ...(cut ? [{ label: `Move ${cut} file${cut === 1 ? "" : "s"} here`, icon: "⇥", keys: isOpen && !several ? `${MOD}V` : undefined, action: () => movePathsTo(cutPaths, path) } as MenuEntry] : []),
       { label: cut ? `New subfolder for ${cut === 1 ? "it" : "them"}…` : "New subfolder…", icon: "＋", action: () => newSubfolderPrompt(path) },
       { separator: true },
       pinned
@@ -3451,7 +3537,7 @@
         icon: "⚡",
         disabled: preparing,
         action: async () => {
-          if (!isOpen) await openFolder(path);
+          if (!isOpen || several) await openFolder(path, { dirs: [path] });
           void prepareFolder();
         },
       },
@@ -3687,7 +3773,7 @@
           `Export: ${r.failed.length} of ${ts.length} failed — ${r.errors[0] ?? ""}`,
         );
       }
-      if (currentDir && (samePath(r.dest, currentDir) || (settings.s.includeSub && isUnder(r.dest, currentDir)))) {
+      if (currentDir && shownIn(openDirs, r.dest, settings.s.includeSub)) {
         await refreshAfterMediaOutput(active?.path ?? null);
       }
       // Show the result where the files are: open the destination folder.
@@ -3729,7 +3815,7 @@
   async function openTrash() {
     const dir = libInfo?.recycle;
     if (!dir || inTrashFolder) return;
-    if (currentDir) trashReturn = { dir: currentDir, selectPath: active?.path ?? null };
+    if (currentDir) trashReturn = { dir: currentDir, dirs: openDirs, selectPath: active?.path ?? null };
     await openFolder(dir);
   }
 
@@ -3737,10 +3823,10 @@
     const back = trashReturn;
     trashReturn = null;
     const dir = back?.dir ?? libInfo?.root ?? null;
-    if (dir) await openFolder(dir, { selectPath: back?.selectPath ?? null });
+    if (dir) await openFolder(dir, { selectPath: back?.selectPath ?? null, dirs: back?.dirs });
   }
 
-  let trashBackLabel = $derived(trashReturn ? basename(trashReturn.dir) || trashReturn.dir : libInfo ? driveLabelOf(libInfo.root) : "library");
+  let trashBackLabel = $derived(trashReturn ? (trashReturn.dirs.length > 1 ? `${trashReturn.dirs.length} folders` : basename(trashReturn.dir) || trashReturn.dir) : libInfo ? driveLabelOf(libInfo.root) : "library");
   let trashBytes = $derived(inTrashFolder ? items.reduce((n, i) => n + i.size, 0) : 0);
 
   function driveLabelOf(root: string): string {
@@ -4428,7 +4514,7 @@
         <div class="sbHead">Drives</div>
         {#if drives.length}
           {#each drives as d (d.path)}
-            <TreeNode node={d} {currentDir} onselect={openFolder} onmove={(dest, copy) => movePathsTo(draggingPaths, dest, copy)} onfoldercontext={openFolderContextMenu} {countsGen} {treeGen} {revealPath} />
+            <TreeNode node={d} {currentDir} {openDirs} onselect={pickFolder} onmove={(dest, copy) => movePathsTo(draggingPaths, dest, copy)} onfoldercontext={openFolderContextMenu} {countsGen} {treeGen} {revealPath} />
           {/each}
         {:else}
           <p class="hint">No drives detected.</p>
@@ -4436,7 +4522,7 @@
         {#if settings.s.pinned?.length}
           <div class="sbHead">Pinned</div>
           {#each settings.s.pinned as p (p)}
-            <button class="sbItem" class:on={!!currentDir && samePath(p, currentDir)} onclick={() => openFolder(p)} oncontextmenu={(e) => openFolderContextMenu(e, p)} title={p}>
+            <button class="sbItem" class:on={openDirs.some((d) => samePath(d, p))} onclick={(e) => pickFolder(p, e)} oncontextmenu={(e) => openFolderContextMenu(e, p)} title={p}>
               <svg class="sbIco" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
               <span class="sbName">{basename(p) || p}</span>
             </button>
@@ -4444,10 +4530,10 @@
         {/if}
         {#if currentDir && !inTrashFolder}
           <div class="sbHead">Review</div>
-          <button class="sbItem" class:on={flagFilter === "pick"} onclick={() => (flagFilter = flagFilter === "pick" ? "all" : "pick")} title="Show only the picks in this folder">
+          <button class="sbItem" class:on={flagFilter === "pick"} onclick={() => (flagFilter = flagFilter === "pick" ? "all" : "pick")} title="Show only the picks here">
             <i class="sbDot" style="background:var(--pick)"></i><span class="sbName">Picks</span><em>{pickCount}</em>
           </button>
-          <button class="sbItem" class:on={flagFilter === "reject"} onclick={() => (flagFilter = flagFilter === "reject" ? "all" : "reject")} title="Show only the rejects in this folder">
+          <button class="sbItem" class:on={flagFilter === "reject"} onclick={() => (flagFilter = flagFilter === "reject" ? "all" : "reject")} title="Show only the rejects here">
             <i class="sbDot" style="background:var(--reject)"></i><span class="sbName">Rejected</span><em>{rejectedCount}</em>
           </button>
           <button class="sbItem" class:on={flagFilter === "unflagged"} onclick={() => (flagFilter = flagFilter === "unflagged" ? "all" : "unflagged")} title="Show only what you haven't picked or rejected yet">
@@ -4535,6 +4621,12 @@
     <!-- top bar -->
     <div class="bar" data-tauri-drag-region>
       {@render viewModes()}
+
+      {#if several}
+        <button class="chip on foldersChip" onclick={openFoldersMenu} title={`${openDirs.join("\n")}\n\n${MOD}click a folder to add it or leave it out`} aria-haspopup="menu">
+          {@html glyphSvg("📁", 14)}<span>{openLabel}</span>
+        </button>
+      {/if}
 
       <span class="div"></span>
 
@@ -4837,7 +4929,7 @@
         onfilmstrip={setFilmstripDock}
         onstacks={(m) => (m === "expanded" ? setRelatedMode("expanded") : collapseAllRelated())}
         foldableCount={relatedHiddenCount}
-        {currentDir}
+        currentDir={several ? openLabel : currentDir}
         folderCount={inTrashFolder ? 0 : baseView.filter((i) => !i.missing).length}
         {preparing}
         onprepare={() => void prepareFolder()}
@@ -5063,7 +5155,7 @@
                that the folder tree still works — the freeze that wasn't a
                freeze was mostly a communication failure. -->
           <div class="welcome scanning">
-            <p class="scanTitle">Scanning {currentDir ? basename(currentDir) : ""}…</p>
+            <p class="scanTitle">Scanning {openLabel}…</p>
             {#if activity.jobs["scan-folder"]?.state === "running"}
               <p class="scanCount">{activity.jobs["scan-folder"].label}</p>
               <p class="scanHint">Big folder. You can pick a different folder on the left at any time — this scan will be dropped.</p>
@@ -6340,6 +6432,15 @@
 
   /* ── 2026-10 redesign: library pieces (audit L1, L3, L5) ─────────────── */
   /* Active filters as removable chips beside Filters. */
+  .foldersChip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--text);
+    box-shadow: none;
+  }
   .fChips { display: flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
   .fChip {
     display: inline-flex;

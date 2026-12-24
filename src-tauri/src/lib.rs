@@ -4,6 +4,7 @@ mod cast;
 mod catalog;
 mod commands;
 mod config;
+mod folders;
 mod library;
 mod library_db;
 mod log;
