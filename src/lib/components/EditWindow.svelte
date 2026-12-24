@@ -1,110 +1,323 @@
 <script lang="ts">
-  // The Edit window (its own OS window since 2026-10-04): the studio, fed by the
-  // library. Owns what the studio can't: the window's keyboard, a drop anywhere
-  // in it, paste, the library's inbox, the notices, and keeping the edit across
-  // closing and reopening.
-  import { onDestroy, onMount } from "svelte";
+  // The Edit window (its own OS window since 2026-10-04): either the list of
+  // films, or one film in the studio. Owns what neither can: which film is open
+  // and keeping it, the window's keyboard, what comes in (the library's inbox, a
+  // drop anywhere, a paste) and saying what happened to it.
+  import { onDestroy, onMount, tick } from "svelte";
   import { api } from "$lib/api";
   import type { ClipRef, EditInbox } from "$lib/types";
-  import type { Saved } from "$lib/edit/model";
+  import type { Pieces } from "$lib/edit/model";
+  import { filmName, firstPath, newFilm, pack, unpack, type Film } from "$lib/edit/film-file";
+  import { DO_LABEL, clipsFromDrop, films, hearFilm, isClipDrag, tellFilm, type FilmDo, type FilmHead } from "$lib/edit/films";
   import { MOD } from "$lib/platform";
   import EditStudio, { type AddResult } from "./EditStudio.svelte";
-
-  const SAVE_KEY = "foxcull-edit-timeline-v2";
-  /** Timelines from before 2026-12-24. Read when there is no newer one, and
-   *  left where it is: an older build still finds it. */
-  const OLD_KEY = "foxcull-edit-timeline-v1";
+  import FilmShelf from "./edit/FilmShelf.svelte";
 
   let studio = $state<ReturnType<typeof EditStudio> | null>(null);
-  let restored = false;
   let dropHot = $state(false);
 
-  type Notice = { id: number; text: string; warn: boolean; action?: { label: string; run: () => void } };
+  type Action = { label: string; run: () => void };
+  type Notice = { id: number; text: string; warn: boolean; actions: Action[]; about?: string };
   let notices = $state<Notice[]>([]);
   let seq = 0;
-  function notify(text: string, o: { warn?: boolean; action?: Notice["action"] } = {}) {
+  /** `about`: one notice at a time about this (copying and pasting, say). */
+  function notify(text: string, o: { warn?: boolean; action?: Action; actions?: Action[]; about?: string } = {}) {
     const id = ++seq;
+    const actions = o.actions ?? (o.action ? [o.action] : []);
     // The same thing said twice is one notice.
-    notices = [...notices.filter((n) => n.text !== text), { id, text, warn: !!o.warn, action: o.action }].slice(-4);
+    notices = [...notices.filter((n) => n.text !== text && !(o.about && n.about === o.about)), { id, text, warn: !!o.warn, actions, about: o.about }].slice(-4);
     // Information fades; what the owner should act on stays until closed.
-    if (!o.warn) setTimeout(() => dismiss(id), o.action ? 15000 : 6000);
+    if (!o.warn) setTimeout(() => dismiss(id), actions.length ? 15000 : 6000);
   }
   const dismiss = (id: number) => (notices = notices.filter((n) => n.id !== id));
 
-  // ── keeping the edit ──────────────────────────────────────────────────────
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
-  let latest: Saved | null = null;
-  function persist(st: Saved) {
-    if (!restored) return; // never overwrite the kept edit before it's read
-    latest = st;
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 400);
+  // ── the open film ─────────────────────────────────────────────────────────
+  /** What the studio opened with; the live film is in there. */
+  let film = $state.raw<Film | null>(null);
+  let meta = $state({ id: "", name: "", named: false, created: 0, edited: 0 });
+  let shelf = $state.raw<FilmHead[]>([]);
+  let phase = $state<"opening" | "shelf" | "film">("opening");
+
+  // Kept after every change, half a second later; where you are in it, a few
+  // seconds later. A close can come sooner than that: the last thing the page
+  // does is leave the film in local storage, and the next start files it.
+  const LEFT = "foxcull-film-left";
+  let kept = ""; // the text of its file
+  let onDisk = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let due = 0;
+  let line: Promise<void> = Promise.resolve();
+  let warned = false;
+  function keepIn(ms: number) {
+    const at = Date.now() + ms;
+    if (timer && due <= at) return;
+    if (timer) clearTimeout(timer);
+    due = at;
+    timer = setTimeout(() => void keep(), ms);
   }
-  function save() {
-    if (!latest) return;
-    try {
-      localStorage.setItem(SAVE_KEY, JSON.stringify(latest));
-    } catch {
-      /* storage full or blocked: the edit just won't survive a close */
+  function text(): string | null {
+    if (!film || !studio) return null;
+    const s = studio.snapshot();
+    // An empty film nobody named isn't worth a place in the list.
+    if (!onDisk && !meta.named && !s.edit.clips.length && !s.edit.songs.length) return null;
+    return pack({ ...$state.snapshot(meta), ...s });
+  }
+  function keep(): Promise<void> {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    const json = text();
+    if (json == null || json === kept) return line;
+    const { id } = meta;
+    const first = firstPath(studio!.snapshot().edit);
+    kept = json;
+    onDisk = true;
+    line = line.then(async () => {
+      try {
+        await films.save(id, json);
+        warned = false;
+        localStorage.removeItem(LEFT); // it was for a page that never got this far
+        if (first && first !== pictured) {
+          pictured = first;
+          await films.picture(id, first);
+        }
+      } catch (e) {
+        if (meta.id === id) kept = "";
+        if (!warned) notify(`This film can't be saved right now: ${e}. It stays open; FoxCull keeps trying.`, { warn: true });
+        warned = true;
+        keepIn(10_000);
+      }
+    });
+    return line;
+  }
+  let pictured = "";
+  function leave() {
+    const json = text();
+    if (json != null && json !== kept) {
+      try {
+        localStorage.setItem(LEFT, JSON.stringify({ id: meta.id, json }));
+      } catch {
+        /* the save below may still get through */
+      }
     }
-    latest = null;
+    void keep();
+  }
+  /** What the last session left behind. */
+  async function takeUp() {
+    const raw = localStorage.getItem(LEFT);
+    if (!raw) return;
+    try {
+      const { id, json } = JSON.parse(raw);
+      await films.save(id, json);
+    } catch {
+      /* the file itself is at most half a second older */
+    }
+    localStorage.removeItem(LEFT);
   }
 
-  async function restoreSaved() {
-    let st: unknown = null;
+  function changed() {
+    meta.edited = Date.now();
+    keepIn(500);
+    announceSoon();
+  }
+
+  /** The library shows the open film's name and marks its files. */
+  let telling: ReturnType<typeof setTimeout> | undefined;
+  function announceSoon() {
+    clearTimeout(telling);
+    telling = setTimeout(announce, 150);
+  }
+  function announce() {
+    clearTimeout(telling);
+    if (!film || !studio) return tellFilm("main", "film-now", null);
+    const { edit } = studio.snapshot();
+    tellFilm("main", "film-now", { id: meta.id, name: meta.name, clips: edit.clips.length, paths: [...new Set([...edit.clips, ...edit.covers].map((c) => c.path))] });
+  }
+
+  async function mount(f: Film, had: boolean) {
+    meta = { id: f.id, name: f.name, named: f.named, created: f.created, edited: f.edited };
+    kept = "";
+    onDisk = had;
+    pictured = had ? firstPath(f.edit) : "";
+    adds.clear();
+    notices = []; // they were about another film
+    film = f;
+    phase = "film";
+    document.title = `${f.name} · FoxCull Edit`;
+    await films.setOpen(f.id);
+    await tick();
+    announce();
+  }
+  async function open(id: string): Promise<boolean> {
+    let f: Film | null = null;
     try {
-      const raw = localStorage.getItem(SAVE_KEY) ?? localStorage.getItem(OLD_KEY);
-      st = raw ? JSON.parse(raw) : null;
+      f = unpack(await films.load(id));
+      if (!f) notify("That film can't be opened here: it was made by a newer FoxCull, or its file is damaged.", { warn: true });
+    } catch (e) {
+      notify(`${e}`, { warn: true });
+    }
+    if (!f) return false;
+    await mount({ ...f, id }, true);
+    return true;
+  }
+  /** Keep the open film and put it away. */
+  async function putAway() {
+    if (!film) return;
+    const { id, named } = meta;
+    const nothing = studio && !studio.snapshot().edit.clips.length && !studio.snapshot().edit.songs.length && !named;
+    await keep();
+    film = null;
+    if (nothing && onDisk) await films.delete(id).catch(() => {});
+    await films.setOpen(null);
+    announce();
+  }
+  async function toShelf() {
+    await putAway();
+    await refresh();
+    phase = "shelf";
+    document.title = "FoxCull Edit";
+  }
+  const refresh = async () => (shelf = (await films.list().catch(() => ({ films: [] as FilmHead[] }))).films);
+
+  async function startFilm(): Promise<void> {
+    await putAway();
+    await refresh();
+    await mount(newFilm(), false);
+  }
+  /** A film gets its name from its first clip, once. */
+  function nameIt() {
+    if (meta.named || onDisk || !studio) return;
+    const first = firstPath(studio.snapshot().edit);
+    if (first) rename(filmName(first, studio.filmedAt(first), shelf.map((f) => f.name)), false);
+  }
+  function rename(name: string, byHand = true) {
+    meta.name = name;
+    if (byHand) meta.named = true;
+    document.title = `${name} · FoxCull Edit`;
+    keepIn(500);
+    announceSoon();
+  }
+
+  /** The one edit FoxCull kept before there were films (up to nightly.23). */
+  const OLD = ["foxcull-edit-timeline-v2", "foxcull-edit-timeline-v1"];
+  const MOVED = "foxcull-edit-timeline-is-a-film";
+  async function bringOld(taken: string[]): Promise<string | null> {
+    if (localStorage.getItem(MOVED)) return null;
+    try {
+      const raw = OLD.map((k) => localStorage.getItem(k)).find((x) => x);
+      const f = raw ? unpack(JSON.parse(raw)) : null;
+      if (!f || (!f.edit.clips.length && !f.edit.songs.length)) return null;
+      const path = firstPath(f.edit);
+      f.name = filmName(path, (await films.files([path]))[0]?.mtime ?? null, taken);
+      await films.save(f.id, pack(f));
+      // The old entry stays where it is: an older build still finds it.
+      localStorage.setItem(MOVED, f.id);
+      return f.id;
     } catch {
-      st = null;
+      return null;
     }
-    const r = st && studio ? await studio.restore(st) : null;
-    if (r) {
-      notify(`Your edit from last time is back (${r.clips} clip${r.clips === 1 ? "" : "s"}).`, { action: { label: "Start over", run: () => studio?.clear() } });
-      if (r.missing.length) notify(`Not there right now: ${r.missing.join(", ")}. Is that drive plugged in? They keep their place but can't play or export until it is.`, { warn: true });
-    }
-    restored = true;
   }
 
   // ── bringing clips in ─────────────────────────────────────────────────────
-  async function report(res: AddResult) {
-    if (res.segments) {
-      notify(`Added ${res.clips} clip${res.clips === 1 ? "" : "s"}${res.segments > res.clips ? `, as the ${res.segments} parts marked in the library` : ""}.`, { action: { label: "Undo", run: () => studio?.undo() } });
+  /** What the last few additions were, for the buttons under their message. */
+  const adds = new Map<number, { refs: ClipRef[]; undo: () => void }>();
+  let token = 0;
+  const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+
+  /** Clips for the film: say what came in, what didn't and why. `stay` = the
+   *  owner is in the library, so it is said there. */
+  async function add(refs: ClipRef[], o: { place?: ReturnType<NonNullable<typeof studio>["pastePlace"]> | null; again?: boolean; stay?: boolean; other?: boolean } = {}) {
+    if (!studio || !refs.length) return;
+    const fresh = o.again ? refs : studio.unused(refs);
+    const there = refs.filter((r) => !fresh.some((f) => f.path === r.path));
+    const res = fresh.length ? await studio.addClips(fresh, o.place ?? null) : null;
+    await report(res, { ...o, refs, there });
+  }
+  async function report(res: AddResult | null, o: { refs?: ClipRef[]; there?: ClipRef[]; stay?: boolean; other?: boolean; pasted?: boolean } = {}) {
+    if (!studio) return;
+    const there = o.there ?? [];
+    const can: FilmDo["do"][] = [];
+    const said: string[] = [];
+    if (res && (res.clips || res.songs)) {
+      nameIt();
+      const what = [res.clips && count(res.clips, "clip"), res.songs && count(res.songs, "song")].filter(Boolean).join(" and ");
+      const parts = res.segments > res.clips ? `, as the ${res.segments} parts marked in the library` : "";
+      said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
+      can.push("undo");
+      if (o.other) can.push("new");
     }
-    const left = (n: number, what: string, why: string) => n && notify(`${n} ${what}${n === 1 ? "" : "s"} left out: ${why}`, { warn: true });
-    left(res.photos, "photo", "the film takes videos.");
-    left(res.missing, "missing file", "it's shown as “?” in the library.");
-    left(res.other, "file", "FoxCull can't edit it.");
-    if (!res.segments && !res.photos && !res.missing && !res.other) notify("Nothing to add.");
-    if (res.paths.length && studio) for (const n of await studio.compatNotes(res.paths)) notify(n);
+    if (there.length) {
+      said.push(there.length === 1 ? `${there[0].name} is in the film already.` : `${there.length} are in the film already.`);
+      can.push("again");
+    }
+    const id = ++token;
+    if (can.length) {
+      adds.set(id, { refs: can.includes("again") && !can.includes("new") ? there : (o.refs ?? []), undo: res?.undo ?? (() => {}) });
+      if (adds.size > 6) adds.delete(adds.keys().next().value!);
+    }
+    const left: string[] = [];
+    if (res?.photos) left.push(`${count(res.photos, "photo")} left out: the film takes videos.`);
+    if (res?.missing) left.push(`${count(res.missing, "missing file")} left out: shown as “?” in the library.`);
+    if (res?.other) left.push(`${count(res.other, "file")} left out: FoxCull can't edit ${res.other === 1 ? "it" : "them"}.`);
+    if (!said.length && !left.length) left.push("Nothing to add.");
+    if (o.stay) tellFilm("main", "film-said", { token: id, text: [...said, ...left].join(" "), warn: !said.length, can });
+    else {
+      if (said.length) notify(said.join(" "), { about: "clips", actions: can.map((d) => ({ label: d === "again" && there.length > 1 ? "Add them again" : DO_LABEL[d], run: () => void act({ token: id, do: d }) })) });
+      for (const l of left) notify(l, { warn: true });
+    }
+    if (res?.paths.length) for (const n of await studio.compatNotes(res.paths)) notify(n);
+  }
+  async function act({ token: id, do: what }: FilmDo, stay = false) {
+    const a = adds.get(id);
+    if (!a) return;
+    adds.delete(id);
+    if (what === "again") return void (await add(a.refs, { again: true, stay }));
+    a.undo();
+    if (what === "new") {
+      await startFilm();
+      await add(a.refs, { again: true, stay });
+    } else if (stay) tellFilm("main", "film-said", { token: 0, text: `Taken out of “${meta.name}” again.`, warn: false, can: [] });
   }
 
-  async function add(clips: ClipRef[]) {
-    if (!studio || !clips.length) return;
-    await report(await studio.addClips(clips));
-  }
-
-  async function drainInbox() {
+  let taking: Promise<void> = Promise.resolve();
+  const drainInbox = (opening = false) => (taking = taking.then(() => drain(opening)).catch((e) => notify(`Couldn't bring those in: ${e}`, { warn: true })));
+  /** `opening`: the window came up for them, so the owner is here now. */
+  async function drain(opening = false) {
     const items = await api.takeToolInbox<EditInbox>("edit").catch(() => [] as EditInbox[]);
     for (const it of items) {
-      if (it?.type !== "add") continue;
-      // The toolbar's Edit button only fills an EMPTY edit; with work in it,
-      // bringing the window forward is all it should do.
-      if (it.mode === "seed" && studio && !studio.isEmpty()) continue;
-      await add(it.clips);
+      if (it?.type !== "add" || !it.clips?.length) continue;
+      const had = !!film && !studio?.isEmpty();
+      if (it.to === "new" || !film) await startFilm();
+      await add(it.clips, { stay: it.stay && had && !opening, other: had && it.to === "open", again: it.to === "new" });
     }
   }
 
   async function paste() {
-    const clips = await api.stashGet<ClipRef[]>("clips");
-    if (!clips?.length) return notify(`Nothing copied yet. Select clips in the library and press ${MOD}C, then paste here.`);
-    await add(clips);
+    // Whatever was copied last: in Explorer, in the library, or in here.
+    const copied = await films.copied();
+    let refs: ClipRef[] = [];
+    if (copied.length) {
+      const ranges = await api.videoRanges(copied.filter((c) => c.kind === "video").map((c) => c.path)).catch(() => ({}) as Record<string, ClipRef["ranges"]>);
+      refs = copied.map((c) => ({ ...c, ranges: ranges[c.path] ?? [] }));
+    } else {
+      const had = await api.stashGet<ClipRef[] | { pieces: Pieces }>("clips");
+      if (had && !Array.isArray(had)) {
+        if (!film) await startFilm();
+        studio?.pastePieces(had.pieces);
+        nameIt();
+        return;
+      }
+      refs = had ?? [];
+    }
+    if (!refs.length) return notify(`Nothing copied yet. Select videos in the library and press ${MOD}C, then paste here.`);
+    if (!film) await startFilm();
+    if (!studio) return;
+    await report(await studio.addClips(refs, studio.pastePlace()), { refs, pasted: true });
   }
 
   // A drop anywhere but on the timeline adds at the end. Drops on the timeline
   // stop there.
   function onDragOver(e: DragEvent) {
-    if (!studio?.isClipDrag(e)) return;
+    if (!isClipDrag(e)) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     dropHot = !(e.target as HTMLElement | null)?.closest?.(".view");
@@ -114,9 +327,11 @@
   }
   async function onDrop(e: DragEvent) {
     dropHot = false;
-    if (!studio?.isClipDrag(e)) return;
+    if (!isClipDrag(e)) return;
     e.preventDefault();
-    await add(await studio.clipsFromDrop(e));
+    const refs = await clipsFromDrop(e);
+    if (!film) await startFilm();
+    await add(refs, { again: true });
   }
 
   // ── keyboard ──────────────────────────────────────────────────────────────
@@ -125,20 +340,38 @@
     studio?.setFull(on);
     await (await osWindow())?.setFullscreen(on).catch(() => {});
   }
+  const toLibrary = (path: string | null = null) => api.showInLibrary(path).catch((e) => notify(`${e}`, { warn: true }));
   async function onkeydown(e: KeyboardEvent) {
     const el = e.target as HTMLElement | null;
-    if (!studio || document.querySelector('[role="dialog"]')) return;
+    if (document.querySelector('[role="dialog"]')) return;
     // Typing keeps its keys; a slider or a tick keeps only the arrows.
     const kind = el?.tagName === "INPUT" ? (el as HTMLInputElement).type : "";
     if (el?.tagName === "TEXTAREA" || el?.tagName === "SELECT" || (kind && kind !== "range" && kind !== "checkbox")) return;
     if (kind === "range" && e.key.startsWith("Arrow")) return;
     const k = e.key.toLowerCase();
+    // Back and forth between the two windows, from either.
+    if (e.ctrlKey && e.key === "Tab") {
+      e.preventDefault();
+      if (studio) studio.toLibrary(true);
+      else void toLibrary();
+      return;
+    }
+    if (!studio) {
+      if ((e.ctrlKey || e.metaKey) && k === "v" && phase === "shelf") {
+        e.preventDefault();
+        await paste();
+      }
+      return;
+    }
     const s = studio;
     const run: (() => unknown) | null =
       e.ctrlKey || e.metaKey
         ? k === "z" ? (e.shiftKey ? s.redo : s.undo)
         : k === "y" ? s.redo
+        : k === "c" ? () => s.copySelected()
+        : k === "x" ? () => s.copySelected(true)
         : k === "v" ? paste
+        : k === "d" ? s.duplicateSelected
         : k === "a" ? s.selectAll
         : k === "e" ? s.openExport
         : null
@@ -177,39 +410,94 @@
     }
   }
 
-  let unlisten: (() => void) | null = null;
+  // ── the list ──────────────────────────────────────────────────────────────
+  async function remove(f: FilmHead) {
+    await films.delete(f.id).catch((e) => notify(`${e}`, { warn: true }));
+    await refresh();
+    notify(`Deleted “${f.name}”. Its clips weren't touched.`, { action: { label: "Undo", run: () => void films.undelete(f.id).then(refresh, (e) => notify(`${e}`, { warn: true })) } });
+  }
+  /** A film of its own, from another one's file. */
+  async function copyFilm(raw: unknown, name: string) {
+    const f = unpack(raw);
+    if (!f) return notify("That film can't be read here.", { warn: true });
+    const made = { ...f, id: newFilm().id, name, named: true, created: Date.now(), edited: Date.now() };
+    await films.save(made.id, pack(made)).catch((e) => notify(`${e}`, { warn: true }));
+    const from = firstPath(made.edit);
+    if (from) await films.picture(made.id, from);
+    await refresh();
+  }
+
+  const offs: Promise<() => void>[] = [];
   onMount(async () => {
     document.title = "FoxCull Edit";
-    await restoreSaved();
-    await drainInbox();
-    unlisten = await api.onToolInbox(() => void drainInbox()).catch(() => null);
+    offs.push(api.onToolInbox(() => void drainInbox()), hearFilm("film-do", (d) => void act(d, true)), hearFilm("film-files-moved", (p) => studio?.follow(p)));
+    await takeUp();
+    const had = await films.list().catch(() => ({ films: [] as FilmHead[], open: null }));
+    shelf = had.films;
+    const id = had.open ?? (await bringOld(had.films.map((f) => f.name)));
+    // Clips for a new film are waiting: the old one needn't open first.
+    if (!id || !(await open(id))) {
+      await refresh();
+      phase = "shelf";
+    }
+    await drainInbox(true);
   });
   onDestroy(() => {
-    unlisten?.();
-    if (saveTimer) clearTimeout(saveTimer);
-    save();
+    offs.forEach((o) => void o.then((off) => off()));
+    clearTimeout(telling);
+    leave();
   });
 </script>
 
 <!-- A close within half a second of a change must not lose it. -->
-<svelte:window {onkeydown} ondragend={() => (dropHot = false)} onpagehide={save} onblur={save} />
+<svelte:window {onkeydown} ondragend={() => (dropHot = false)} onpagehide={leave} onblur={() => void keep()} onfocus={() => { if (studio) void studio.recheck(); else if (phase === "shelf") void refresh(); }} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- dropcapture: a drop on a track stops propagation (it's handled there),
      so the hint is cleared on the way down instead. -->
 <div class="editWin" class:dropHot ondragover={onDragOver} ondragleave={onDragLeave} ondrop={onDrop} ondropcapture={() => (dropHot = false)}>
-  <EditStudio bind:this={studio} onchange={persist} onsidebyside={sideBySide} onadded={(r) => void report(r)} note={notify} />
+  {#if film}
+    {#key film}
+      <EditStudio
+        bind:this={studio}
+        start={film}
+        name={meta.name}
+        onchange={changed}
+        onview={() => keepIn(4000)}
+        onfilms={() => void toShelf()}
+        onrename={rename}
+        onlibrary={(p) => void toLibrary(p)}
+        onsidebyside={sideBySide}
+        onadded={(r) => void report(r)}
+        onpaste={() => void paste()}
+        oncopied={(pieces) => void api.stashSet("clips", { pieces })}
+        note={notify}
+      />
+    {/key}
+  {:else if phase === "shelf"}
+    <FilmShelf
+      films={shelf}
+      onopen={(id) => void open(id)}
+      onnew={() => void startFilm()}
+      onrename={(id, name) => void films.rename(id, name).then(refresh, (e) => notify(`${e}`, { warn: true }))}
+      onduplicate={(f) => void films.load(f.id).then((raw) => copyFilm(raw, `${f.name} copy`), (e) => notify(`${e}`, { warn: true }))}
+      onearlier={(f, raw, when) => void copyFilm(raw, `${f.name}, ${when}`)}
+      ondelete={(f) => void remove(f)}
+      onlibrary={() => void toLibrary()}
+      onpaste={() => void paste()}
+    />
+  {/if}
   {#if dropHot}
-    <div class="dropHint" aria-hidden="true">Drop to add at the end, or on the timeline to choose the place</div>
+    <div class="dropHint" aria-hidden="true">{film ? "Drop to add at the end, or on the timeline to choose the place" : "Drop to start a new film with these"}</div>
   {/if}
   {#if notices.length}
     <div class="notices" role="status" aria-live="polite">
       {#each notices as n (n.id)}
         <div class="notice" class:warn={n.warn}>
           <span>{n.text}</span>
-          {#if n.action}
-            <button class="act" onclick={() => { n.action?.run(); dismiss(n.id); }}>{n.action.label}</button>
-          {/if}
+          {#each n.actions as a (a.label)}
+            <button class="act" onclick={() => { a.run(); dismiss(n.id); }}>{a.label}</button>
+          {/each}
           <button class="x" onclick={() => dismiss(n.id)} aria-label="Dismiss">×</button>
         </div>
       {/each}

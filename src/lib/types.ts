@@ -53,7 +53,8 @@ export interface MediaItem {
 export interface ClipRef {
   path: string;
   name: string;
-  kind: "image" | "raw" | "video" | "other";
+  /** "audio": a song copied in Explorer. */
+  kind: "image" | "raw" | "video" | "audio" | "other";
   ext: string;
   mtime: number;
   size: number;
@@ -62,12 +63,14 @@ export interface ClipRef {
   missing?: boolean;
 }
 
-/** What the library sends the Edit window. `seed` only fills an EMPTY
- *  timeline (the toolbar's Edit button); `append` always adds. */
+/** What the library sends the Edit window: clips for the open film (a new one
+ *  when none is), or for a new film whatever is open. */
 export interface EditInbox {
   type: "add";
   clips: ClipRef[];
-  mode: "append" | "seed";
+  to: "open" | "new";
+  /** The owner stayed in the library: say there what happened. */
+  stay: boolean;
 }
 
 /** What the library sends the Reel window. */

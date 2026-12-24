@@ -8,6 +8,7 @@
 //! Everything here is in PHYSICAL pixels: with a 100 % laptop panel beside a
 //! 150 % monitor there is no single logical coordinate space to store.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
@@ -29,9 +30,12 @@ pub struct Saved {
     pub main: Option<Placement>,
     /// The screen the second-screen viewer was last on (`second_screen::key`).
     pub viewer_screen: Option<String>,
+    /// Edit and the library while Edit is open, for each set of screens.
+    #[serde(default)]
+    pub edit: BTreeMap<String, crate::edit_screens::Places>,
 }
 
-static STATE: Mutex<Saved> = Mutex::new(Saved { main: None, viewer_screen: None });
+static STATE: Mutex<Saved> = Mutex::new(Saved { main: None, viewer_screen: None, edit: BTreeMap::new() });
 
 fn file(data_root: &Path) -> PathBuf {
     data_root.join("window-state.json")
@@ -55,9 +59,18 @@ pub fn set_viewer_screen(app: &AppHandle, key: String) {
     save(app);
 }
 
+pub fn edit_places(screens: &str) -> Option<crate::edit_screens::Places> {
+    STATE.lock().edit.get(screens).copied()
+}
+pub fn set_edit_places(app: &AppHandle, screens: String, p: crate::edit_screens::Places) {
+    if STATE.lock().edit.insert(screens, p) != Some(p) {
+        save(app);
+    }
+}
+
 /// How much of `p` lies on a screen, 0..=1. A saved place whose screen has
 /// been unplugged scores 0 and is ignored.
-fn share_on(p: &Placement, x: i32, y: i32, w: u32, h: u32) -> f64 {
+pub(crate) fn share_on(p: &Placement, x: i32, y: i32, w: u32, h: u32) -> f64 {
     let ix = (p.x + p.w as i32).min(x + w as i32) - p.x.max(x);
     let iy = (p.y + p.h as i32).min(y + h as i32) - p.y.max(y);
     if ix <= 0 || iy <= 0 || p.w == 0 || p.h == 0 {
@@ -116,12 +129,14 @@ pub fn note(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else { return };
     let Some(now) = current(&win) else { return };
     let mut st = STATE.lock();
-    st.main = Some(if now.maximized {
-        let normal = st.main.filter(|p| share_on(p, now.x, now.y, now.w, now.h) > 0.5);
-        Placement { maximized: true, ..normal.unwrap_or(now) }
-    } else {
-        now
-    });
+    st.main = Some(keeping_normal(st.main, now));
+}
+pub fn keeping_normal(last: Option<Placement>, now: Placement) -> Placement {
+    if !now.maximized {
+        return now;
+    }
+    let normal = last.filter(|p| share_on(p, now.x, now.y, now.w, now.h) > 0.5);
+    Placement { maximized: true, ..normal.unwrap_or(now) }
 }
 
 /// At launch: back to where it was, or a size that suits the screen it opens

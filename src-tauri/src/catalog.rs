@@ -79,6 +79,26 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Files named like `names` in the catalog at `db`: the index in `names` and
+/// the path it knows. Opened read-only and apart from the active catalog, so any
+/// connected drive can be asked.
+pub fn names_in(db: &Path, names: &[String]) -> Vec<(usize, String)> {
+    let Ok(conn) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Vec::new() };
+    let mut out = Vec::new();
+    // Every video ever listed has a length or a shape here, marked or not.
+    for table in ["durations", "shapes", "captures", "decisions"] {
+        let Ok(mut q) = conn.prepare(&format!("SELECT rel FROM {table} WHERE rel = ?1 COLLATE NOCASE OR rel LIKE ?2 ESCAPE '\\'")) else { continue };
+        for (i, name) in names.iter().enumerate() {
+            let like = format!("%/{}", name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let rows = q.query_map([name, &like], |r| r.get::<_, String>(0));
+            out.extend(rows.into_iter().flatten().flatten().map(|rel| (i, rel)));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 impl Catalog {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Ok(Self {

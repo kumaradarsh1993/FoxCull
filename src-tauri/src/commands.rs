@@ -231,6 +231,15 @@ fn resolve_library(data_root: &Path, root: &Path) -> Library {
     }
 }
 
+/// Where the catalog of the drive `root` knows files of these names: the index
+/// in `names`, and the path from the drive's root. Only looks: a drive FoxCull
+/// has no catalog for stays untouched.
+pub(crate) fn catalog_names(data_root: &Path, root: &Path, names: &[String]) -> Vec<(usize, String)> {
+    let on_drive = root.join(LIB_DIRNAME).join("catalog.sqlite");
+    let here = data_root.join("libraries").join(drive_id(root)).join("catalog.sqlite");
+    [on_drive, here].iter().filter(|p| p.is_file()).flat_map(|p| crate::catalog::names_in(p, names)).collect()
+}
+
 /// One-time move of an existing hidden `_FoxCull\recycle` into the visible
 /// `<drive>\FoxCull Trash`, flattening the mirrored folder tree.
 ///
@@ -592,7 +601,7 @@ fn validate_media_anywhere(state: &AppState, path: &str) -> Result<PathBuf, Stri
     Ok(p)
 }
 
-fn is_audio_file(path: &Path) -> bool {
+pub(crate) fn is_audio_file(path: &Path) -> bool {
     matches!(
         media::ext_lower(path).as_str(),
         "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aif" | "aiff"
@@ -6606,6 +6615,9 @@ pub async fn move_media_files(
         out.cancelled,
         out.dest
     ));
+    if !copy_mode {
+        crate::films::moved(&app, out.files.iter().map(|f| (f.from.clone(), f.to.clone())).collect());
+    }
     Ok(out)
 }
 
@@ -6686,6 +6698,7 @@ fn rel_name(rel: &str) -> &str {
 ///    flagged so the UI can show a "?" and let the user point at the file.
 #[tauri::command]
 pub async fn catalog_scan(
+    app: AppHandle,
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     relink: bool,
@@ -6809,6 +6822,7 @@ pub async fn catalog_scan(
             catalog
                 .move_media_entries(&relinked)
                 .map_err(|e| format!("relink failed: {e}"))?;
+            crate::films::moved(&app, abs_pairs(&root, &relinked));
             let resolved: HashSet<String> = relinked.iter().map(|(f, _)| f.clone()).collect();
             missing.retain(|m| !resolved.contains(m));
         }
@@ -6838,6 +6852,12 @@ pub async fn catalog_scan(
     Ok(report)
 }
 
+/// Catalog paths as the full paths films use.
+fn abs_pairs(root: &Path, rels: &[(String, String)]) -> Vec<(String, String)> {
+    let abs = |rel: &str| root.join(rel).to_string_lossy().to_string();
+    rels.iter().map(|(a, b)| (abs(a), abs(b))).collect()
+}
+
 /// Every unresolved "?" entry, so the UI can offer a relink list.
 #[tauri::command]
 pub fn list_missing(catalog: State<'_, Catalog>) -> Vec<String> {
@@ -6847,6 +6867,7 @@ pub fn list_missing(catalog: State<'_, Catalog>) -> Vec<String> {
 /// Point one missing catalog entry at the file the user picked.
 #[tauri::command]
 pub fn relink_missing(
+    app: AppHandle,
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     rel: String,
@@ -6862,8 +6883,9 @@ pub fn relink_missing(
         return Ok(to);
     }
     catalog
-        .move_media_entries(&[(rel, to.clone())])
+        .move_media_entries(&[(rel.clone(), to.clone())])
         .map_err(|e| format!("relink failed: {e}"))?;
+    crate::films::moved(&app, abs_pairs(&root, &[(rel, to.clone())]));
     Ok(to)
 }
 
@@ -6879,6 +6901,7 @@ pub struct RelinkOutcome {
 /// flat filename match in `new_dir` as the fallback.
 #[tauri::command]
 pub fn relink_folder(
+    app: AppHandle,
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     // Invoked from JS as `relDir` / `newDir` — Tauri 2 camelCases argument
@@ -6917,6 +6940,7 @@ pub fn relink_folder(
         catalog
             .move_media_entries(&pairs)
             .map_err(|e| format!("relink failed: {e}"))?;
+        crate::films::moved(&app, abs_pairs(&root, &pairs));
     }
     crate::log::line(&format!(
         "RELINK-FOLDER from={prefix} to={dest_rel} relinked={} unresolved={}",

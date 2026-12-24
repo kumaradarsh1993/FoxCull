@@ -41,7 +41,20 @@ export type Clip = {
   look: Look;
   /** 0..1 */
   volume: number;
+  /** A photo. Its "file" is `STILL_FILE` seconds of the same picture and it sits
+   *  in the middle of that, so both ends pull in and out like any clip's. */
+  still?: boolean;
+  /** A photo that zooms in slowly while it shows. */
+  drift?: boolean;
 };
+
+export const STILL_FILE = 3600;
+/** How long a photo shows when it comes in. */
+export const STILL_S = 3;
+/** Zoom gained per second by a photo that drifts. Counted in the "file's" time,
+ *  so splitting one doesn't change what is seen. */
+export const DRIFT = 0.02;
+export const driftAt = (c: Clip, fileTime: number) => (c.still && c.drift ? Math.max(1, 1 + DRIFT * (fileTime - STILL_FILE / 2)) : 1);
 
 /** A clip shown over the ones below. It belongs to the clip it starts on, `at`
  *  seconds in, so a clip added earlier in the film doesn't pull it off its
@@ -190,8 +203,8 @@ function settle(next: Edit, before: Edit): Edit {
 }
 
 const asClip = (c: Clip): Clip => {
-  const { id, path, name, inS, outS, duration, cropX, cropY, zoom, look, volume } = c;
-  return { id, path, name, inS, outS, duration, cropX, cropY, zoom, look, volume };
+  const { id, path, name, inS, outS, duration, cropX, cropY, zoom, look, volume, still, drift } = c;
+  return { id, path, name, inS, outS, duration, cropX, cropY, zoom, look, volume, ...(still ? { still } : {}), ...(drift ? { drift } : {}) };
 };
 
 // ── changes ────────────────────────────────────────────────────────────────
@@ -354,17 +367,68 @@ export function split(e: Edit, t: number, ids: Set<string> = new Set()): Edit {
   );
 }
 
-export function duplicate(e: Edit, id: string): Edit {
-  const i = e.clips.findIndex((c) => c.id === id);
-  if (i >= 0) return insertClips(e, [{ ...e.clips[i], id: newId() }], i + 1);
-  const cover = placeCovers(e).find((p) => p.item.id === id);
-  if (cover) return addCovers(e, [{ ...cover.item, id: newId() }], cover.end);
-  const song = placeSongs(e).find((p) => p.item.id === id);
-  return song ? moveSong({ ...e, songs: [...e.songs, { ...song.item, id: newId(), start: song.end }] }, "", 0) : e;
+// ── copy and paste ─────────────────────────────────────────────────────────
+
+/** Where a copied cover or song stood: `after` seconds into the copied clip
+ *  number `on`, or after the first thing copied when it lay on none of them. */
+type Stood = { on: number | null; after: number };
+/** Things lifted out of a film with everything done to them: cuts, framing,
+ *  look, volume. Can be put into any film. */
+export type Pieces = { clips: Clip[]; covers: { item: Clip; at: Stood }[]; songs: { item: Song; at: Stood }[] };
+
+export function copyOf(e: Edit, ids: Set<string>): Pieces | null {
+  const clips = placeClips(e).filter((p) => ids.has(p.item.id));
+  const covers = placeCovers(e).filter((p) => ids.has(p.item.id));
+  const songs = placeSongs(e).filter((p) => ids.has(p.item.id));
+  const first = Math.min(...[...clips, ...covers, ...songs].map((p) => p.start));
+  if (!Number.isFinite(first)) return null;
+  const stood = (t: number): Stood => {
+    const on = clips.findIndex((p) => t >= p.start - EPS && t < p.end - EPS);
+    return on >= 0 ? { on, after: Math.max(0, t - clips[on].start) } : { on: null, after: t - first };
+  };
+  return {
+    clips: clips.map((p) => asClip(p.item)),
+    covers: covers.map((p) => ({ item: asClip(p.item), at: stood(p.start) })),
+    songs: songs.map((p) => ({ item: { ...p.item }, at: stood(p.start) })),
+  };
+}
+
+/** Put copied things into the film: clips at the cut `index`, covers and songs
+ *  where they stood relative to them. With no clips among them, from `t`. */
+export function pasteInto(e: Edit, p: Pieces, index: number, t: number): { edit: Edit; ids: string[] } {
+  const fresh = <T extends { id: string }>(x: T): T => ({ ...x, id: newId() });
+  // Covers with no film to lie over are the film.
+  const loose = !p.clips.length && !e.clips.length;
+  const clips = (loose ? p.covers.map((c) => c.item) : p.clips).map(fresh);
+  let next = insertClips(e, clips, index);
+  const placed = placeClips(next);
+  const starts = clips.map((c) => placed.find((x) => x.item.id === c.id)!.start);
+  const from = starts[0] ?? Math.max(0, t);
+  const time = (at: Stood) => (at.on != null && at.on in starts ? starts[at.on] : from) + at.after;
+  const covers: Cover[] = [];
+  if (!loose)
+    for (const c of p.covers) {
+      const tied = tie(placed, time(c.at));
+      if (tied) covers.push({ ...fresh(c.item), ...tied });
+    }
+  if (covers.length) next = settle({ ...next, covers: [...next.covers, ...covers] }, next);
+  const songs = p.songs.map((s) => ({ ...fresh(s.item), start: Math.max(0, time(s.at)) }));
+  // One that would lie on another starts when that one ends.
+  if (songs.length) next = moveSong({ ...next, songs: [...next.songs, ...songs] }, "", 0);
+  return { edit: next, ids: [...clips, ...covers, ...songs].map((x) => x.id) };
+}
+
+/** The same things again, right after themselves. */
+export function duplicate(e: Edit, ids: Set<string>): { edit: Edit; ids: string[] } {
+  const p = copyOf(e, ids);
+  if (!p) return { edit: e, ids: [] };
+  const last = e.clips.map((c) => ids.has(c.id)).lastIndexOf(true);
+  const end = Math.max(...[...placeCovers(e), ...placeSongs(e)].filter((x) => ids.has(x.item.id)).map((x) => x.end), 0);
+  return pasteInto(e, p, last + 1, end);
 }
 
 /** Change fields that don't move anything: crop, look, volume. */
-export function patch(e: Edit, ids: Set<string> | "all", p: Partial<Pick<Clip, "cropX" | "cropY" | "zoom" | "look" | "volume">>): Edit {
+export function patch(e: Edit, ids: Set<string> | "all", p: Partial<Pick<Clip, "cropX" | "cropY" | "zoom" | "look" | "volume" | "drift">>): Edit {
   const hit = (id: string) => ids === "all" || ids.has(id);
   return {
     ...e,
@@ -394,7 +458,7 @@ export function patchSong(e: Edit, id: string, p: Partial<Pick<Song, "volume" | 
 /** The file turned out shorter than its header said. */
 export function setDuration(e: Edit, path: string, duration: number): Edit {
   const fix = <T extends Clip>(c: T): T => {
-    if (c.path !== path || Math.abs(c.duration - duration) < 0.005) return c;
+    if (c.path !== path || c.still || Math.abs(c.duration - duration) < 0.005) return c;
     const outS = Math.min(c.outS, duration);
     return { ...c, duration, outS: Math.max(outS, Math.min(c.inS + MIN_S, duration)), inS: Math.min(c.inS, Math.max(0, duration - MIN_S)) };
   };
@@ -425,6 +489,7 @@ export function pictures(e: Edit): Picture[] {
       last.clip.cropX === clip.cropX &&
       last.clip.cropY === clip.cropY &&
       last.clip.zoom === clip.zoom &&
+      !last.clip.drift === !clip.drift &&
       sameLook(last.clip.look, clip.look)
     ) {
       last.end = to;
@@ -463,8 +528,8 @@ export function sounds(e: Edit): Sound[] {
     }
     out.push(s);
   };
-  for (const p of placeClips(e)) push({ path: p.item.path, inS: p.item.inS, outS: p.item.outS, at: p.start, volume: p.item.volume * e.clipSound, fadeOut: 0, kind: "clip" });
-  for (const p of placeCovers(e)) push({ path: p.item.path, inS: p.item.inS, outS: p.item.inS + Math.min(film, p.end) - p.start, at: p.start, volume: p.item.volume * e.clipSound, fadeOut: 0, kind: "cover" });
+  for (const p of placeClips(e)) if (!p.item.still) push({ path: p.item.path, inS: p.item.inS, outS: p.item.outS, at: p.start, volume: p.item.volume * e.clipSound, fadeOut: 0, kind: "clip" });
+  for (const p of placeCovers(e)) if (!p.item.still) push({ path: p.item.path, inS: p.item.inS, outS: p.item.inS + Math.min(film, p.end) - p.start, at: p.start, volume: p.item.volume * e.clipSound, fadeOut: 0, kind: "cover" });
   for (const p of placeSongs(e)) {
     if (p.start >= film) continue;
     push({ path: p.item.path, inS: p.item.inS, outS: p.item.inS + Math.min(film, p.end) - p.start, at: p.start, volume: p.item.volume, fadeOut: p.item.fadeOut, kind: "song" });
@@ -473,7 +538,7 @@ export function sounds(e: Edit): Sound[] {
 }
 
 /** Does every clip play with its own sound as recorded, and nothing else? */
-export const soundUntouched = (e: Edit) => !e.songs.length && !e.covers.length && e.clipSound === 1 && e.clips.every((c) => c.volume === 1);
+export const soundUntouched = (e: Edit) => !e.songs.length && !e.covers.length && e.clipSound === 1 && e.clips.every((c) => c.volume === 1 && !c.still);
 
 // ── saving ─────────────────────────────────────────────────────────────────
 
@@ -575,6 +640,12 @@ export class History {
     this.past.push(this.now);
     this.lastKey = "";
     return (this.now = e);
+  }
+  /** Change every step alike: a file the film uses has moved. */
+  rewrite(fn: (e: Edit) => Edit) {
+    this.past = this.past.map(fn);
+    this.future = this.future.map(fn);
+    this.now = fn(this.now);
   }
   get canUndo() {
     return this.past.length > 0;

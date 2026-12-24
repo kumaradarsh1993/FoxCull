@@ -1,8 +1,11 @@
 mod beats;
 mod cast;
 mod catalog;
+mod clipboard;
 mod commands;
 mod config;
+mod edit_screens;
+mod films;
 mod log;
 mod media;
 mod procs;
@@ -230,6 +233,19 @@ pub fn run() {
             tool_windows::quit_app,
             tool_windows::stash_set,
             tool_windows::stash_get,
+            clipboard::copied_files,
+            films::films_list,
+            films::film_now,
+            films::film_set_open,
+            films::film_load,
+            films::film_save,
+            films::film_before,
+            films::film_rename,
+            films::film_delete,
+            films::film_undelete,
+            films::film_picture,
+            films::film_files,
+            films::film_find,
             second_screen::viewer_open,
             second_screen::viewer_close,
             second_screen::viewer_swap,
@@ -299,7 +315,7 @@ pub fn run() {
         }
         tauri::RunEvent::WindowEvent { label, event, .. } => match (label.as_str(), event) {
             ("main", tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) => {
-                if !second_screen::moved_the_library() {
+                if !second_screen::moved_the_library() && !edit_screens::made_room(app) {
                     window_state::note(app);
                 }
             }
@@ -311,6 +327,14 @@ pub fn run() {
                 std::thread::spawn(move || app.state::<Catalog>().checkpoint());
             }
             (second_screen::LABEL, tauri::WindowEvent::Destroyed) => second_screen::ended(app),
+            (edit_screens::LABEL, tauri::WindowEvent::Focused(false) | tauri::WindowEvent::CloseRequested { .. }) => edit_screens::note(app),
+            (edit_screens::LABEL, tauri::WindowEvent::Destroyed) => edit_screens::ended(app),
+            // Back from Alt+Tab, perhaps after its screen was unplugged.
+            ("main" | edit_screens::LABEL, tauri::WindowEvent::Focused(true)) => {
+                if let Some(w) = app.get_webview_window(&label) {
+                    edit_screens::rescue(&w);
+                }
+            }
             _ => {}
         },
         tauri::RunEvent::Exit => {

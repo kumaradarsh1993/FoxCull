@@ -31,9 +31,10 @@ import type {
 
 export const api = {
   // ── separate windows (Edit, Merge) ────────────────────────────────────────
-  /** Open or focus the Edit/Merge window, queueing `payload` (JSON) for it. */
-  openToolWindow: (kind: "edit" | "merge" | "reel", payload: unknown = null) =>
-    invoke<void>("open_tool_window", { kind, payload: payload == null ? null : JSON.stringify(payload) }),
+  /** Open or focus the Edit/Merge window, queueing `payload` (JSON) for it.
+   *  `quiet`: if it is open already, stay where you are. */
+  openToolWindow: (kind: "edit" | "merge" | "reel", payload: unknown = null, quiet = false) =>
+    invoke<void>("open_tool_window", { kind, payload: payload == null ? null : JSON.stringify(payload), quiet }),
   /** Everything queued for this window since it last looked. */
   takeToolInbox: <T>(kind: "edit" | "merge" | "reel") =>
     invoke<string[]>("take_tool_inbox", { kind }).then((xs) => xs.map((x) => JSON.parse(x) as T)),
@@ -68,8 +69,8 @@ export const api = {
     destDir: string;
     name: string;
   }) => invoke<{ path: string; mode: string; reencoded: boolean }>("reel_export", { req }),
-  /** Bring the library forward with this clip selected in its folder. */
-  showInLibrary: (path: string) => invoke<void>("show_in_library", { path }),
+  /** Bring the library forward, with this clip selected in its folder if given. */
+  showInLibrary: (path: string | null = null) => invoke<void>("show_in_library", { path }),
   /** A tool window asked the library to show a clip (library window only). */
   onLibraryReveal: (cb: (path: string) => void): Promise<UnlistenFn> =>
     listen<string>("library-reveal", (e) => cb(e.payload)),
