@@ -155,6 +155,8 @@ pub struct Rendering {
     pub tone: Vec<f32>,
     /// What to add to the toned colour, on a grid of `CORR`³, red fastest.
     pub corr: Vec<[f32; 3]>,
+    /// How noisy the photo is, in JPEG values: sharpening leaves that much alone.
+    pub noise: f32,
 }
 pub const CORR: usize = 9;
 
@@ -767,34 +769,28 @@ pub enum Channels {
 pub fn render(p: &Picture, d: &Develop, out: Channels) -> Vec<u8> {
     if d.noise > 0.0 {
         let quiet = denoise(p, d.noise / 100.0);
-        return render_quiet(&quiet, d, out);
+        return render_quiet(&quiet, d, out, 0.0);
     }
-    render_quiet(p, d, out)
+    render_quiet(p, d, out, 0.0)
 }
+
+/// Rows finished together. Sharpening looks a few rows past them, so nothing the
+/// size of the whole photo has to be kept in between.
+const BAND: usize = 48;
 
 /// [`render`] for a picture whose noise has been dealt with already
 /// ([`denoise`] is slow, and doesn't change with the other sliders).
-pub fn render_quiet(p: &Picture, d: &Develop, out: Channels) -> Vec<u8> {
+/// `crisp` (0..1) is extra sharpening for a picture that was just made smaller.
+pub fn render_quiet(p: &Picture, d: &Develop, out: Channels, crisp: f32) -> Vec<u8> {
     let n = out as usize;
     let mut buf = vec![255u8; p.w * p.h * n];
-    let grain = Grain::new(d, p.w.max(p.h));
-    let put = |row: &mut [u8], y: usize, colours: &[[f32; 3]]| {
-        for (x, (o, c)) in row.chunks_exact_mut(n).zip(colours).enumerate() {
-            let c = match &grain {
-                Some(g) => g.on(*c, x, y),
-                None => *c,
-            };
-            for k in 0..3 {
-                o[k] = dither(c[k], x, y);
-            }
-        }
-    };
+    let sharp = Sharpen::new(p, d, crisp);
     let only_as_is = d.is_neutral() || {
         let mut rest = d.clone();
         rest.noise = 0.0;
         rest.is_neutral()
     };
-    if only_as_is && p.rendering.is_none() {
+    if only_as_is && p.rendering.is_none() && sharp.is_none() {
         // Nothing to work out: the very same values, not even dithered.
         let table: Vec<u8> = (0..=u16::MAX).map(|v| (color::encode(light(v)).min(1.0) * 255.0 + 0.5) as u8).collect();
         buf.par_chunks_mut(p.w * n).zip(p.px.par_chunks(p.w * 3)).for_each(|(o, i)| {
@@ -806,21 +802,31 @@ pub fn render_quiet(p: &Picture, d: &Develop, out: Channels) -> Vec<u8> {
         });
         return buf;
     }
+    let grain = Grain::new(d, p.w.max(p.h));
     let paint = Painter::new(p, d);
-    if d.sharpen > 0.0 {
-        let mut full = vec![[0.0f32; 3]; p.w * p.h];
-        full.par_chunks_mut(p.w).enumerate().for_each(|(y, row)| paint.row(y, row));
-        sharpen(&mut full, p.w, p.h, d.sharpen / 100.0);
-        buf.par_chunks_mut(p.w * n).zip(full.par_chunks(p.w)).enumerate().for_each(|(y, (o, c))| put(o, y, c));
-    } else {
-        buf.par_chunks_mut(p.w * n).enumerate().for_each_init(
-            || vec![[0.0f32; 3]; p.w],
-            |colours, (y, o)| {
-                paint.row(y, colours);
-                put(o, y, colours);
-            },
-        );
-    }
+    let reach = sharp.as_ref().map_or(0, |s| s.reach());
+    buf.par_chunks_mut(p.w * n * BAND).enumerate().for_each_init(
+        || vec![[0.0f32; 3]; p.w * (BAND + 2 * reach)],
+        |rows, (i, out)| {
+            let (y0, count) = (i * BAND, out.len() / (p.w * n));
+            let (from, to) = (y0.saturating_sub(reach), (y0 + count + reach).min(p.h));
+            let rows = &mut rows[..(to - from) * p.w];
+            for (y, row) in rows.chunks_exact_mut(p.w).enumerate() {
+                paint.row(from + y, row);
+            }
+            if let Some(s) = &sharp {
+                s.on(rows, p.w, y0 - from, count);
+            }
+            for (y, (o, row)) in out.chunks_exact_mut(p.w * n).zip(rows[(y0 - from) * p.w..].chunks_exact(p.w)).enumerate() {
+                for (x, (o, c)) in o.chunks_exact_mut(n).zip(row).enumerate() {
+                    let c = grain.as_ref().map_or(*c, |g| g.on(*c, x, y0 + y));
+                    for k in 0..3 {
+                        o[k] = dither(c[k], x, y0 + y);
+                    }
+                }
+            }
+        },
+    );
     buf
 }
 
@@ -946,47 +952,92 @@ impl<'a> Painter<'a> {
 /// Crisper edges: the difference between each pixel's brightness and its
 /// surroundings, added back. Held back where that difference is already large, so
 /// no light line appears around things, and where it is tiny, so noise stays put.
-fn sharpen(px: &mut [[f32; 3]], w: usize, h: usize, amount: f32) {
-    let sigma = (w.max(h) as f32 / 4200.0).max(0.45);
-    let y: Vec<f32> = px.par_iter().with_min_len(1 << 14).map(|c| color::luma(*c)).collect();
-    let soft = gaussian(&y, w, h, sigma);
-    let k = amount * 1.9;
-    px.par_iter_mut().zip(y.par_iter().zip(&soft)).with_min_len(1 << 14).for_each(|(c, (y, s))| {
-        let d = y - s;
-        let a = d.abs();
-        let add = k * d * (a / (a + 0.006)) / (1.0 + a * 9.0);
-        *c = c.map(|v| (v + add).clamp(0.0, 1.0));
-    });
+struct Sharpen {
+    /// Each kind: half of a blur's weights, and how strongly to add.
+    kinds: Vec<(Vec<f32>, f32)>,
+    /// Differences below this are taken for noise.
+    quiet: f32,
 }
 
-fn gaussian(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+impl Sharpen {
+    fn new(p: &Picture, d: &Develop, crisp: f32) -> Option<Self> {
+        let edge = p.w.max(p.h) as f32;
+        let mut kinds = Vec::new();
+        if let Some(r) = &p.rendering {
+            // A filter pattern blurs every photo a little. The camera sharpens that
+            // away in its JPEG, so a RAW gets the same; in a small preview the blur
+            // has already gone.
+            let real = color::smooth(0.35, 0.8, edge / p.full_edge as f32);
+            if real > 0.0 && r.noise.is_finite() {
+                kinds.push((bell(0.8), 1.15 * real));
+            }
+        }
+        if d.sharpen > 0.0 {
+            kinds.push((bell((edge / 4200.0).max(0.45)), 1.9 * d.sharpen / 100.0));
+        }
+        if crisp > 0.0 {
+            kinds.push((bell(0.55), 0.9 * crisp));
+        }
+        let noise = p.rendering.as_ref().map_or(0.0, |r| r.noise);
+        (!kinds.is_empty()).then_some(Self { kinds, quiet: 0.006 + 1.6 * noise })
+    }
+
+    fn reach(&self) -> usize {
+        self.kinds.iter().map(|k| k.0.len() - 1).max().unwrap_or(0)
+    }
+
+    /// Rows `first..first + count` of `px`; the others are only looked at.
+    fn on(&self, px: &mut [[f32; 3]], w: usize, first: usize, count: usize) {
+        let h = px.len() / w;
+        let y: Vec<f32> = px.iter().map(|c| color::luma(*c)).collect();
+        let mut wide = vec![0.0f32; px.len()];
+        let mut soft = vec![0.0f32; w];
+        let mut add = vec![0.0f32; w * count];
+        for (k, strength) in &self.kinds {
+            let r = k.len() - 1;
+            for (o, i) in wide.chunks_exact_mut(w).zip(y.chunks_exact(w)) {
+                for (x, o) in o.iter_mut().enumerate() {
+                    *o = i[x] * k[0];
+                    if x >= r && x + r < w {
+                        for (j, k) in k.iter().enumerate().skip(1) {
+                            *o += k * (i[x - j] + i[x + j]);
+                        }
+                    } else {
+                        for (j, k) in k.iter().enumerate().skip(1) {
+                            *o += k * (i[x.saturating_sub(j)] + i[(x + j).min(w - 1)]);
+                        }
+                    }
+                }
+            }
+            for (n, add) in add.chunks_exact_mut(w).enumerate() {
+                let yy = first + n;
+                soft.iter_mut().zip(&wide[yy * w..]).for_each(|(s, v)| *s = v * k[0]);
+                for (j, k) in k.iter().enumerate().skip(1) {
+                    let (up, dn) = (&wide[yy.saturating_sub(j) * w..], &wide[(yy + j).min(h - 1) * w..]);
+                    for ((s, u), d) in soft.iter_mut().zip(up).zip(dn) {
+                        *s += k * (u + d);
+                    }
+                }
+                for ((a, y), s) in add.iter_mut().zip(&y[yy * w..]).zip(&soft) {
+                    let d = y - s;
+                    let size = d.abs();
+                    *a += strength * d * (size / (size + self.quiet)) / (1.0 + size * 9.0);
+                }
+            }
+        }
+        for (c, a) in px[first * w..].iter_mut().zip(&add) {
+            *c = c.map(|v| (v + a).clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// Half of a bell curve's weights, the middle first; the whole adds up to 1.
+fn bell(sigma: f32) -> Vec<f32> {
     let r = (sigma * 2.6).ceil() as usize;
     let mut k: Vec<f32> = (0..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
     let sum = k[0] + 2.0 * k[1..].iter().sum::<f32>();
     k.iter_mut().for_each(|v| *v /= sum);
-    let mut a = vec![0.0f32; w * h];
-    a.par_chunks_mut(w).zip(v.par_chunks(w)).for_each(|(o, i)| {
-        for (x, o) in o.iter_mut().enumerate() {
-            let mut s = i[x] * k[0];
-            for (j, k) in k.iter().enumerate().skip(1) {
-                s += k * (i[x.saturating_sub(j)] + i[(x + j).min(w - 1)]);
-            }
-            *o = s;
-        }
-    });
-    let mut b = vec![0.0f32; w * h];
-    b.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
-        for (o, v) in o.iter_mut().zip(&a[y * w..]) {
-            *o = v * k[0];
-        }
-        for (j, k) in k.iter().enumerate().skip(1) {
-            let (up, dn) = (&a[y.saturating_sub(j) * w..], &a[(y + j).min(h - 1) * w..]);
-            for ((o, u), d) in o.iter_mut().zip(up).zip(dn) {
-                *o += k * (u + d);
-            }
-        }
-    });
-    b
+    k
 }
 
 /// Take noise out while keeping edges: the picture is split into detail of 1, 2,
@@ -1083,4 +1134,189 @@ pub fn cube(d: &Develop) -> String {
 /// 33x33, one under the other (a 33 x 1089 texture).
 pub fn lut_rgba(d: &Develop) -> Vec<u8> {
     video_table(d, LUT).iter().flat_map(|c| [(c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8, 255]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scene with a sky, a dark foreground, skin and strong colours, at any size.
+    fn scene(w: usize, h: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let c = if fy < 0.5 {
+                    [0.55 + 0.3 * fx, 0.68 + 0.2 * fx, 0.92]
+                } else if fx < 0.5 {
+                    let t = 0.04 + 0.2 * fx;
+                    [t * 1.2, t, t * 0.8]
+                } else {
+                    [0.76, 0.56 + 0.1 * fx, 0.44]
+                };
+                v.extend(c.map(|c| (c * 255.0 + 0.5) as u8));
+            }
+        }
+        v
+    }
+    fn picture(w: usize, h: usize) -> Picture {
+        Picture::from_srgb(w, h, &scene(w, h), 6000)
+    }
+    fn busy() -> Develop {
+        Develop {
+            look: Some("teal-orange".into()),
+            exposure: 0.4,
+            contrast: 20.0,
+            shadows: 40.0,
+            highlights: -30.0,
+            clarity: 15.0,
+            dehaze: 10.0,
+            vibrance: 25.0,
+            temp: 8.0,
+            vignette: -15.0,
+            ..Develop::default()
+        }
+    }
+
+    #[test]
+    fn nothing_set_gives_the_same_pixels_back() {
+        let every: Vec<u8> = (0..256 * 4 * 3).map(|i| (i * 7 % 256) as u8).collect();
+        let p = Picture::from_srgb(256, 4, &every, 256);
+        assert_eq!(render(&p, &Develop::default(), Channels::Rgb), every);
+        // A look at nothing is nothing.
+        let off = Develop { look: Some("vivid".into()), amount: 0.0, ..Develop::default() };
+        assert!(off.is_neutral());
+        assert_eq!(render(&p, &off, Channels::Rgb), every);
+        let rgba = render(&p, &Develop::default(), Channels::Rgba);
+        assert!(rgba.chunks(4).zip(every.chunks(3)).all(|(a, b)| a[..3] == *b && a[3] == 255));
+    }
+
+    #[test]
+    fn sharpening_is_the_same_across_its_bands() {
+        // A pattern that repeats every 16 rows has to stay one, wherever a band ends.
+        let (w, h) = (64usize, 160usize);
+        let v: Vec<u8> = (0..h).flat_map(|y| (0..w * 3).map(move |x| if (y % 16 < 8) ^ (x / 3 % 16 < 8) { 90 } else { 160 })).collect();
+        let p = Picture::from_srgb(w, h, &v, 6000);
+        let g = Painter::new(&p, &Develop::default());
+        let s = Sharpen::new(&p, &Develop { sharpen: 80.0, ..Develop::default() }, 0.5).unwrap();
+        let whole = |from: usize, to: usize, first: usize, count: usize| {
+            let mut px = vec![[0.0f32; 3]; w * (to - from)];
+            px.chunks_exact_mut(w).enumerate().for_each(|(y, r)| g.row(from + y, r));
+            s.on(&mut px, w, first, count);
+            px[first * w..(first + count) * w].to_vec()
+        };
+        assert_eq!(whole(0, h, 40, 20), whole(40 - s.reach(), 60 + s.reach(), s.reach(), 20));
+        assert!(whole(0, h, 40, 20) != vec![[90.0 / 255.0; 3]; 20 * w]);
+    }
+
+    #[test]
+    fn a_preview_looks_like_the_full_picture() {
+        let (small, large) = (picture(480, 320), picture(1920, 1280));
+        let d = busy();
+        let (a, b) = (render(&small, &d, Channels::Rgb), render(&large, &d, Channels::Rgb));
+        let mut worst = 0.0f32;
+        // Away from the seams, where a cell of the grid sees both sides.
+        for (fx, fy) in [(0.2, 0.2), (0.8, 0.25), (0.25, 0.8), (0.75, 0.75), (0.9, 0.9), (0.1, 0.7)] {
+            let mean = |v: &[u8], w: usize, h: usize| {
+                let (x, y, r) = ((fx * w as f32) as usize, (fy * h as f32) as usize, w / 80);
+                let mut s = [0.0f32; 3];
+                for yy in y - r..y + r {
+                    for xx in x - r..x + r {
+                        for k in 0..3 {
+                            s[k] += v[(yy * w + xx) * 3 + k] as f32;
+                        }
+                    }
+                }
+                s.map(|s| s / (4 * r * r) as f32)
+            };
+            let (a, b) = (mean(&a, 480, 320), mean(&b, 1920, 1280));
+            worst = (0..3).map(|k| (a[k] - b[k]).abs()).fold(worst, f32::max);
+        }
+        assert!(worst < 1.2, "{worst}");
+    }
+
+    #[test]
+    fn brighter_in_is_never_darker_out() {
+        for d in [
+            Develop { exposure: 2.0, ..Develop::default() },
+            Develop { exposure: -2.0, contrast: 100.0, ..Develop::default() },
+            Develop { contrast: -100.0, whites: 100.0, blacks: -100.0, ..Develop::default() },
+            Develop { contrast: 100.0, whites: -100.0, blacks: 100.0, ..Develop::default() },
+        ] {
+            let g = Grade::new(&d, None);
+            let mut last = -1.0;
+            for i in 0..=255 {
+                let v = i as f32 / 255.0;
+                let c = g.from_srgb([v; 3]);
+                assert!(c[1] >= last - 1e-4, "{d:?} at {i}");
+                assert!(c.iter().all(|x| (x - c[1]).abs() < 2e-3), "grey got a colour: {c:?}");
+                last = c[1];
+            }
+        }
+    }
+
+    /// A slow sky after a strong edit: neighbouring means never step by more than
+    /// one value, so no bands show.
+    #[test]
+    fn skies_have_no_steps() {
+        let (w, h) = (2048usize, 32usize);
+        let px: Vec<u16> = (0..h)
+            .flat_map(|_| (0..w).flat_map(|x| [0.30f32, 0.42, 0.62].map(|c| code(color::decode(c + 0.06 * x as f32 / 2048.0)))))
+            .collect();
+        let p = Picture::new(w, h, px, None, w);
+        let v = render(&p, &Develop { look: Some("vivid".into()), contrast: 40.0, dehaze: 30.0, ..Develop::default() }, Channels::Rgb);
+        let mean = |x: usize, k: usize| {
+            let mut s = 0.0;
+            for y in 0..h {
+                for xx in x..x + 32 {
+                    s += v[(y * w + xx) * 3 + k] as f32;
+                }
+            }
+            s / (32 * h) as f32
+        };
+        for k in 0..3 {
+            for x in (64..w - 128).step_by(16) {
+                assert!((mean(x, k) - mean(x + 16, k)).abs() < 0.6, "step at {x} in {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn shadows_lift_the_dark_and_leave_the_sky() {
+        let p = picture(480, 320);
+        let (a, b) = (render(&p, &Develop::default(), Channels::Rgb), render(&p, &Develop { shadows: 60.0, ..Develop::default() }, Channels::Rgb));
+        let at = |v: &[u8], x: usize, y: usize| v[(y * 480 + x) * 3 + 1] as f32;
+        assert!(at(&b, 120, 260) > at(&a, 120, 260) * 1.3);
+        assert!((at(&b, 240, 40) - at(&a, 240, 40)).abs() < 3.0);
+        // Right above the edge between sky and ground there is no glow.
+        assert!((at(&b, 120, 156) - at(&b, 120, 80)).abs() < (at(&a, 120, 156) - at(&a, 120, 80)).abs() + 6.0);
+    }
+
+    #[test]
+    fn settings_survive_and_bad_ones_are_mended() {
+        let d = busy();
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(text.contains("\"vignette\":-15.0") && text.contains("\"look\":\"teal-orange\""));
+        assert_eq!(serde_json::from_str::<Develop>(&text).unwrap(), d);
+        // Older or partial settings fill up with "nothing".
+        assert!(serde_json::from_str::<Develop>("{}").unwrap().is_neutral());
+        let bad = Develop { look: Some("gone".into()), exposure: f32::NAN, contrast: 900.0, grain: -4.0, ..Develop::default() }.clean();
+        assert_eq!((bad.look, bad.exposure, bad.contrast, bad.grain), (None, 0.0, 100.0, 0.0));
+        assert_ne!(d.key(), Develop::default().key());
+        assert_eq!(d.key(), d.clone().key());
+    }
+
+    #[test]
+    fn the_video_table_is_a_cube_ffmpeg_reads() {
+        let text = cube(&Develop::default());
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("TITLE \"FoxCull\""));
+        assert_eq!(lines.next(), Some("LUT_3D_SIZE 33"));
+        let rows: Vec<Vec<f32>> = lines.map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
+        assert_eq!(rows.len(), 33 * 33 * 33);
+        // Red first, and nothing changed when nothing is set.
+        assert!((rows[1][0] - 1.0 / 32.0).abs() < 2e-3 && rows[1][1] < 1e-3);
+        assert!((rows[33][1] - 1.0 / 32.0).abs() < 2e-3);
+        assert_eq!(lut_rgba(&busy()).len(), 33 * 33 * 33 * 4);
+    }
 }

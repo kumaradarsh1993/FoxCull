@@ -45,19 +45,17 @@ pub struct Opened {
 pub fn open(path: &Path, edge: Option<usize>, embedded: impl Fn(&[u8], u32) -> Result<Vec<u8>, String> + Sync) -> Result<Opened, String> {
     let bytes = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
     let turn = media::orientation(path);
-    // The largest one, though only an eighth of its size is looked at: the smaller
+    // The largest one, though only a quarter of its size is looked at: the smaller
     // ones some cameras add are cut a few pixels differently, and then every edge
     // in the photo argues with the fit.
-    let camera = || embedded(&bytes, u32::MAX).ok().and_then(|b| decode_eighth(&b));
+    let camera = || embedded(&bytes, u32::MAX).ok().and_then(|b| decode_quarter(&b));
     match open_sensor(path, bytes.clone(), edge, camera, turn) {
         Ok(o) => Ok(o),
         Err(why) => {
             let want = edge.map_or(u32::MAX, |e| e as u32);
             let (w, h, rgb) = decode_jpeg(&embedded(&bytes, want)?)?;
-            let (nw, nh) = edge.map_or((w, h), |e| fit(w, h, e));
-            let rgb = shrink8(rgb, w, h, nw, nh)?;
-            let (rgb, nw, nh) = upright(&rgb, nw, nh, 3, turn);
-            Ok(Opened { picture: Picture::from_srgb(nw, nh, &rgb, w.max(h)), note: Some(why), match_error: None })
+            let (rgb, w, h) = if turn > 1 { upright(&rgb, w, h, 3, turn) } else { (rgb, w, h) };
+            Ok(Opened { picture: from_rgb(rgb, w, h, edge), note: Some(why), match_error: None })
         }
     }
 }
@@ -67,46 +65,78 @@ fn decode_jpeg(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     Ok((im.width() as usize, im.height() as usize, im.into_raw()))
 }
 
-/// A JPEG at an eighth of its size, which it can give without working out the
-/// rest: the averages of its 8x8 blocks.
-fn decode_eighth(b: &[u8]) -> Option<Jpeg> {
+/// A JPEG at a quarter of its size, which it can give without working out the
+/// rest. (An eighth would be faster still, but the decoder rounds that down, and
+/// the whole photo comes out half a step too green.)
+fn decode_quarter(b: &[u8]) -> Option<Jpeg> {
     let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(b));
     d.read_info().ok()?;
     let i = d.info()?;
     if i.width.max(i.height) >= 2400 {
-        d.scale(i.width / 8, i.height / 8).ok()?;
+        d.scale(i.width / 4, i.height / 4).ok()?;
     }
     let px = d.decode().ok()?;
     let i = d.info()?;
     (i.pixel_format == jpeg_decoder::PixelFormat::RGB24).then_some((i.width as usize, i.height as usize, px))
 }
 
-fn shrink8(rgb: Vec<u8>, w: usize, h: usize, nw: usize, nh: usize) -> Result<Vec<u8>, String> {
+/// Shrink a picture of codes (or enlarge it, which nothing here asks for). They are
+/// roots of light, so a fine bright line comes out a touch darker than it should;
+/// at these sizes that can't be seen, and staying in the one form keeps this fast.
+/// Each new pixel is the mean of what it covers, with a soft edge (a triangle one
+/// pixel wide each way), worked out along rows and then columns on every core.
+pub fn shrink_codes(px: Vec<u16>, w: usize, h: usize, nw: usize, nh: usize) -> Vec<u16> {
     if (w, h) == (nw, nh) {
-        return Ok(rgb);
+        return px;
     }
-    resize(rgb, w, h, nw, nh, fast_image_resize::PixelType::U8x3)
+    let across = weights(w, nw);
+    let mut wide = vec![0.0f32; nw * h * 3];
+    wide.par_chunks_mut(nw * 3).zip(px.par_chunks(w * 3)).for_each(|(o, i)| {
+        for (o, (first, k)) in o.chunks_exact_mut(3).zip(&across) {
+            let mut c = [0.0f32; 3];
+            for (p, k) in i[first * 3..].chunks_exact(3).zip(k) {
+                c[0] += p[0] as f32 * k;
+                c[1] += p[1] as f32 * k;
+                c[2] += p[2] as f32 * k;
+            }
+            o.copy_from_slice(&c);
+        }
+    });
+    drop(px);
+    let down = weights(h, nh);
+    let mut out = vec![0u16; nw * nh * 3];
+    out.par_chunks_mut(nw * 3).zip(&down).for_each_init(
+        || vec![0.0f32; nw * 3],
+        |sum, (o, (first, k))| {
+            sum.fill(0.0);
+            for (row, k) in wide[first * nw * 3..].chunks_exact(nw * 3).zip(k) {
+                for (s, v) in sum.iter_mut().zip(row) {
+                    *s += v * k;
+                }
+            }
+            for (o, s) in o.iter_mut().zip(sum.iter()) {
+                *o = (s + 0.5) as u16;
+            }
+        },
+    );
+    out
 }
 
-/// Shrink codes. They are roots of light, so a fine bright line comes out a touch
-/// darker than it should; at these sizes that can't be seen, and staying in the
-/// one form keeps this fast.
-pub fn shrink_codes(px: Vec<u16>, w: usize, h: usize, nw: usize, nh: usize) -> Result<Vec<u16>, String> {
-    if (w, h) == (nw, nh) {
-        return Ok(px);
-    }
-    let bytes: Vec<u8> = px.par_iter().with_min_len(1 << 16).flat_map_iter(|v| v.to_ne_bytes()).collect();
-    let out = resize(bytes, w, h, nw, nh, fast_image_resize::PixelType::U16x3)?;
-    Ok(out.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect())
-}
-
-fn resize(bytes: Vec<u8>, w: usize, h: usize, nw: usize, nh: usize, t: fast_image_resize::PixelType) -> Result<Vec<u8>, String> {
-    use fast_image_resize as fr;
-    let src = fr::images::Image::from_vec_u8(w as u32, h as u32, bytes, t).map_err(|e| e.to_string())?;
-    let mut dst = fr::images::Image::new(nw as u32, nh as u32, t);
-    let how = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom));
-    fr::Resizer::new().resize(&src, &mut dst, &how).map_err(|e| e.to_string())?;
-    Ok(dst.into_vec())
+/// For each of `to` new positions: the first old one it covers and their shares.
+fn weights(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    let step = from as f32 / to as f32;
+    // Slightly narrower than a full triangle: crisper, and still no stair steps.
+    let reach = (step * 0.85).max(1.0);
+    (0..to)
+        .map(|i| {
+            let mid = (i as f32 + 0.5) * step - 0.5;
+            let first = (mid - reach).ceil().max(0.0) as usize;
+            let last = ((mid + reach).floor() as usize).min(from - 1).max(first);
+            let k: Vec<f32> = (first..=last).map(|x| (1.0 - (x as f32 - mid).abs() / reach).max(1e-4)).collect();
+            let sum: f32 = k.iter().sum();
+            (first, k.into_iter().map(|v| v / sum).collect())
+        })
+        .collect()
 }
 
 /// Turn a picture of `n` values per pixel the right way up (EXIF orientation).
@@ -417,9 +447,9 @@ fn half(s: &Sensor) -> (usize, usize, Vec<u16>) {
 
 /// Rows worked on at a time, and how far beyond them the filters look.
 const BAND: usize = 64;
-const REACH: usize = 8;
+const REACH: usize = 12;
 
-fn full(s: &Sensor, high: &Highlights, m: &[[f32; 3]; 3]) -> Vec<u16> {
+fn full(s: &Sensor, high: &Highlights, m: &[[f32; 3]; 3], noise: f32) -> Vec<u16> {
     let mut out = vec![0u16; s.w * s.h * 3];
     let done = |c: [f32; 3]| {
         let c = high.fix(c);
@@ -441,6 +471,7 @@ fn full(s: &Sensor, high: &Highlights, m: &[[f32; 3]; 3]) -> Vec<u16> {
             return;
         }
         b.demosaic(s, y, rows.len() / (s.w * 3));
+        b.quieten(noise);
         for (i, row) in rows.chunks_exact_mut(s.w * 3).enumerate() {
             let r = (i + REACH) * b.w + REACH;
             for (x, o) in row.chunks_exact_mut(3).enumerate() {
@@ -618,6 +649,82 @@ impl Band {
     }
 }
 
+impl Band {
+    /// Coloured specks out, and the finest of the brightness ones, both only as far
+    /// as this photo's own noise goes: a clean photo loses nothing.
+    fn quieten(&mut self, noise: f32) {
+        if noise < 5e-4 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        for (step, t) in [(1usize, 3.2f32), (2, 1.8)] {
+            for p in [&mut self.red, &mut self.blue] {
+                calm(p, &mut self.spare, &mut self.trust, w, h, step, t * noise);
+            }
+        }
+        calm(&mut self.green, &mut self.spare, &mut self.trust, w, h, 1, 0.9 * noise);
+    }
+}
+
+/// Differences to the surroundings fainter than `t` go, stronger ones stay, with
+/// no seam between.
+fn calm(v: &mut [f32], a: &mut [f32], soft: &mut [f32], w: usize, h: usize, step: usize, t: f32) {
+    let e = 2 * step;
+    for (o, i) in a.chunks_exact_mut(w).zip(v.chunks_exact(w)) {
+        for x in e..w - e {
+            o[x] = 0.375 * i[x] + 0.25 * (i[x - step] + i[x + step]) + 0.0625 * (i[x - e] + i[x + e]);
+        }
+    }
+    for y in e..h - e {
+        let row = |y: usize| &a[y * w..(y + 1) * w];
+        let (c, u, d, uu, dd) = (row(y), row(y - step), row(y + step), row(y - e), row(y + e));
+        for (x, o) in soft[y * w..(y + 1) * w].iter_mut().enumerate() {
+            *o = 0.375 * c[x] + 0.25 * (u[x] + d[x]) + 0.0625 * (uu[x] + dd[x]);
+        }
+    }
+    let t2 = t * t;
+    for y in e..h - e {
+        for (v, s) in v[y * w + e..(y + 1) * w - e].iter_mut().zip(&soft[y * w + e..]) {
+            let d = *v - s;
+            *v = s + d * (d * d / (d * d + t2));
+        }
+    }
+}
+
+/// How noisy the green channel is, in roots of light, from the half-size picture:
+/// the usual difference between a pixel and its two neighbours where nothing else
+/// is going on. In roots, the noise of light itself is the same everywhere.
+fn noise_of(w: usize, h: usize, px: &[u16]) -> f32 {
+    let mut blocks: Vec<f32> = (0..(h / 32) * (w / 32))
+        .into_par_iter()
+        .filter_map(|i| {
+            let (x0, y0) = (i % (w / 32) * 32 + 8, i / (w / 32) * 32 + 8);
+            let (mut s, mut n) = (0.0f32, 0.0f32);
+            for y in (y0..y0 + 16).step_by(2) {
+                for x in x0..x0 + 16 {
+                    let at = |x: usize| px[(y * w + x) * 3 + 1] as f32;
+                    let v = at(x);
+                    if !(2500.0..31000.0).contains(&v) {
+                        return None;
+                    }
+                    let d = v - 0.5 * (at(x - 1) + at(x + 1));
+                    s += d * d;
+                    n += 1.0;
+                }
+            }
+            Some((s / n).sqrt())
+        })
+        .collect();
+    if blocks.len() < 40 {
+        return 0.0;
+    }
+    // The calmest tenth of the photo has nothing in it but noise.
+    let at = blocks.len() / 10;
+    let calm = *blocks.select_nth_unstable_by(at, f32::total_cmp).1;
+    // Two greens were averaged (x sqrt 2), and three samples compared (/ sqrt 1.5).
+    calm * 1.155 / 65535.0 * TOP.sqrt()
+}
+
 /// A 5x5 mean with a gentle slope to its sides. `dx`, `dy` shift it so that it is
 /// centred on differences taken towards the next pixels.
 fn blur5(v: &mut [f32], t: &mut [f32], w: usize, h: usize, dx: isize, dy: isize) {
@@ -701,25 +808,28 @@ fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, edge: Option<usize>, camera: im
             }
         }
     });
+    let noise = noise_of(hw, hh, &small);
     clock.tell("half");
-    let (matrix, rendering, error) = match camera.map(|j| match_camera(hw, hh, &small, &s.matrix, &j)) {
+    let (matrix, mut rendering, error) = match camera.map(|j| match_camera(hw, hh, &small, &s.matrix, &j)) {
         Some(m) => (color::mul3(&m.matrix, &s.matrix), m.rendering, Some(m.error).filter(|e| e.is_finite())),
         None => (s.matrix, plain_rendering(), None),
     };
-    clock.tell("match");
+    // The curve is steepest in the shadows; in JPEG values the noise is about this.
+    rendering.noise = noise * 0.9;
+    clock.tell(&format!("noise {noise:.4} match"));
     let edge_full = s.w.max(s.h);
     let (w, h, px) = match edge {
         Some(e) if e <= hw.max(hh) => {
             let (nw, nh) = fit(hw, hh, e);
-            (nw, nh, through(shrink_codes(small, hw, hh, nw, nh)?, &matrix))
+            (nw, nh, through(shrink_codes(small, hw, hh, nw, nh), &matrix))
         }
         _ => {
             drop(small);
-            let px = full(&s, &high, &matrix);
+            let px = full(&s, &high, &matrix, noise);
             let (w, h) = (s.w, s.h);
             drop(s);
             let (nw, nh) = edge.map_or((w, h), |e| fit(w, h, e));
-            (nw, nh, shrink_codes(px, w, h, nw, nh)?)
+            (nw, nh, shrink_codes(px, w, h, nw, nh))
         }
     };
     clock.tell("pixels");
@@ -791,7 +901,7 @@ fn usual_tone(stretch: f32) -> Vec<f32> {
 
 /// For a RAW without a picture of the camera's to go by.
 fn plain_rendering() -> Rendering {
-    Rendering { tone: usual_tone(1.0), corr: vec![[0.0; 3]; CORR * CORR * CORR] }
+    Rendering { tone: usual_tone(1.0), corr: vec![[0.0; 3]; CORR * CORR * CORR], noise: 0.0 }
 }
 
 /// One patch of the photo, seen by the sensor and in the camera's JPEG.
@@ -812,7 +922,7 @@ fn patches(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpeg) ->
     if (a / b - 1.0).abs() > 0.02 {
         return Vec::new();
     }
-    let (gw, gh) = fit(w, h, (jw.max(jh) / 2).min(400));
+    let (gw, gh) = fit(w, h, (jw.max(jh) / 2).min(300));
     let table: Vec<f32> = (0..256).map(|v| v as f32 / 255.0).collect();
     (0..gh)
         .into_par_iter()
@@ -859,6 +969,22 @@ fn patches(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpeg) ->
         .collect()
 }
 
+#[cfg(feature = "lab")]
+pub fn lab_patches(path: &Path, embedded: impl Fn(&[u8], u32) -> Result<Vec<u8>, String>) -> Result<Vec<f32>, String> {
+    let bytes = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
+    let j = decode_quarter(&embedded(&bytes, u32::MAX)?).ok_or("jpeg")?;
+    let s = read_sensor(path, bytes)?;
+    let (hw, hh, small) = half(&s);
+    let p = patches(hw, hh, &small, &IDENTITY, &j);
+    let (gw, gh) = fit(hw, hh, (j.0.max(j.1) / 2).min(300));
+    let mut out = vec![gw as f32, gh as f32];
+    out.extend(s.matrix.iter().flatten());
+    out.extend(s.full);
+    out.resize(16, 0.0);
+    p.iter().for_each(|q| out.extend(q.raw.iter().chain(&q.jpg).chain([&q.weight])));
+    Ok(out)
+}
+
 fn match_camera(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpeg) -> Matched {
     let p = patches(w, h, px, to_srgb, j);
     let none = || Matched { matrix: IDENTITY, rendering: plain_rendering(), error: f32::NAN };
@@ -871,15 +997,12 @@ fn match_camera(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpe
         m = fit_matrix(&p, &tone, &m);
         tone = fit_tone(&p, &m);
     }
-    let r = Rendering { tone, corr: vec![[0.0; 3]; CORR * CORR * CORR] };
+    let r = Rendering { tone, corr: vec![[0.0; 3]; CORR * CORR * CORR], noise: 0.0 };
     let corr = fit_corr(&p, &m, &r);
     let r = Rendering { corr, ..r };
-    let (mut e, mut n) = (0.0, 0.0);
-    for q in p.iter().step_by(3) {
-        e += color::delta_e(color::decode3(rendered(&r, &m, q.raw)), color::decode3(q.jpg));
-        n += 1.0;
-    }
-    Matched { matrix: m, rendering: r, error: e / n }
+    let some: Vec<&Patch> = p.iter().step_by(7).collect();
+    let e: f32 = some.par_iter().map(|q| color::delta_e(color::decode3(rendered(&r, &m, q.raw)), color::decode3(q.jpg))).sum();
+    Matched { matrix: m, rendering: r, error: e / some.len() as f32 }
 }
 
 fn toned(tone: &[f32], v: f32) -> f32 {
@@ -909,22 +1032,17 @@ fn fit_tone(p: &[Patch], m: &[[f32; 3]; 3]) -> Vec<f32> {
         })
         .collect();
     // Best stretch of the usual curve.
-    let mut best = (f32::MAX, 1.0);
-    for i in 0..60 {
-        let s = 0.45 * 1.035f32.powi(i);
-        let t = usual_tone(s);
-        let mut e = 0.0;
-        for (x, y, w) in pairs.iter().step_by(7) {
-            if *y < 0.97 {
-                let d = look(&t, *x) - y;
-                e += w * d.abs().min(0.15);
-            }
-        }
-        if e < best.0 {
-            best = (e, s);
-        }
-    }
-    let usual = usual_tone(best.1);
+    let best = (0..60)
+        .into_par_iter()
+        .map(|i| {
+            let s = 0.45 * 1.035f32.powi(i);
+            let t = usual_tone(s);
+            let miss = |(x, y, w): &(f32, f32, f32)| if *y < 0.97 { w * (look(&t, *x) - y).abs().min(0.15) } else { 0.0 };
+            (pairs.iter().step_by(13).map(miss).sum::<f32>(), s)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(1.0, |b| b.1);
+    let usual = usual_tone(best);
     // What is left over, by brightness.
     const BINS: usize = 128;
     let mut sum = [0.0f64; BINS];
@@ -1060,14 +1178,14 @@ fn fit_matrix(p: &[Patch], tone: &[f32], now: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
 /// What is still different, as an offset for each region of colour: smooth, and
 /// nothing where the photo has no such colour.
 fn fit_corr(p: &[Patch], m: &[[f32; 3]; 3], r: &Rendering) -> Vec<[f32; 3]> {
-    const FINE: usize = 17;
+    const FINE: usize = 33;
     let n = CORR * CORR * CORR;
     let mut corr = vec![[0.0f32; 3]; n];
-    let plain: Vec<[f32; 3]> = p.iter().map(|q| color::mul(m, q.raw).map(|v| toned(&r.tone, v))).collect();
-    for width in [0.26f32, 0.13] {
+    let plain: Vec<[f32; 3]> = p.par_iter().map(|q| color::mul(m, q.raw).map(|v| toned(&r.tone, v))).collect();
+    for width in [0.26f32, 0.13, 0.08] {
         // Gather the patches on a fine grid first: 50,000 become a few hundred.
         let mut cells = vec![([0.0f32; 3], [0.0f32; 3], 0.0f32); FINE * FINE * FINE];
-        let now = Rendering { tone: Vec::new(), corr: corr.clone() };
+        let now = Rendering { tone: Vec::new(), corr: corr.clone(), noise: 0.0 };
         for (q, c) in p.iter().zip(&plain) {
             if q.jpg.iter().all(|v| *v > 0.985) {
                 continue;
@@ -1120,16 +1238,16 @@ fn fit_corr(p: &[Patch], m: &[[f32; 3]; 3], r: &Rendering) -> Vec<[f32; 3]> {
 
 /// The same for a photo that is not a RAW: every pixel, or shrunk to `edge`.
 /// `rgb` is 8-bit sRGB, already upright.
-pub fn from_rgb(rgb: Vec<u8>, w: usize, h: usize, edge: Option<usize>) -> Result<Picture, String> {
+pub fn from_rgb(rgb: Vec<u8>, w: usize, h: usize, edge: Option<usize>) -> Picture {
     let (nw, nh) = edge.map_or((w, h), |e| fit(w, h, e));
     if (nw, nh) == (w, h) {
-        return Ok(Picture::from_srgb(w, h, &rgb, w.max(h)));
+        return Picture::from_srgb(w, h, &rgb, w.max(h));
     }
     // Shrunk as 16-bit codes, so a smooth sky gains steps instead of losing them.
     let table: Vec<u16> = (0..256).map(|v| code(color::decode(v as f32 / 255.0))).collect();
     let px: Vec<u16> = rgb.par_iter().with_min_len(1 << 16).map(|v| table[*v as usize]).collect();
     drop(rgb);
-    Ok(Picture::new(nw, nh, shrink_codes(px, w, h, nw, nh)?, None, w.max(h)))
+    Picture::new(nw, nh, shrink_codes(px, w, h, nw, nh), None, w.max(h))
 }
 
 #[cfg(test)]
@@ -1162,7 +1280,7 @@ mod tests {
 
     fn whole(s: &Sensor) -> Vec<u16> {
         let (w, h, small) = half(s);
-        full(s, &Highlights::new(s, w, h, &small), &IDENTITY)
+        full(s, &Highlights::new(s, w, h, &small), &IDENTITY, 0.0)
     }
 
     fn worst(s: &Sensor, px: &[u16], f: impl Fn(usize, usize) -> [f32; 3]) -> f32 {
