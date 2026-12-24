@@ -1,0 +1,365 @@
+//! The facts of a photo (when, where, with what) for a JPEG made from it.
+//!
+//! They are read from the original's own tags and written as a small block of
+//! their own, so a gallery sorts the new file exactly where the original was.
+//! Left out on purpose: previews (of the unedited photo), and the camera maker's
+//! private notes, whose inner offsets break when they are moved.
+
+use std::path::Path;
+
+use crate::media::{self, Kind};
+
+struct Tag {
+    id: u16,
+    kind: u16,
+    count: u32,
+    data: Vec<u8>,
+}
+
+const ASCII: u16 = 2;
+const SHORT: u16 = 3;
+const LONG: u16 = 4;
+const RATIONAL: u16 = 5;
+
+/// Bytes of one value of each kind.
+const SIZE: [usize; 14] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4];
+
+struct Tiff<'a> {
+    d: &'a [u8],
+    le: bool,
+}
+
+impl<'a> Tiff<'a> {
+    fn new(d: &'a [u8]) -> Option<Self> {
+        let le = match d.get(..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        Some(Self { d, le })
+    }
+    fn u16(&self, i: usize) -> Option<u16> {
+        let b = self.d.get(i..i.checked_add(2)?)?.try_into().ok()?;
+        Some(if self.le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    }
+    fn u32(&self, i: usize) -> Option<u32> {
+        let b = self.d.get(i..i.checked_add(4)?)?.try_into().ok()?;
+        Some(if self.le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    }
+    /// The tags of the directory at `at`, without any whose values are missing or
+    /// larger than a fact ever is.
+    fn dir(&self, at: usize) -> Vec<Tag> {
+        let n = self.u16(at).unwrap_or(0).min(400) as usize;
+        (0..n)
+            .filter_map(|i| {
+                let e = at + 2 + i * 12;
+                let (id, kind, count) = (self.u16(e)?, self.u16(e + 2)?, self.u32(e + 4)?);
+                let len = (*SIZE.get(kind as usize)?).checked_mul(count as usize).filter(|l| *l > 0)?;
+                let from = if len <= 4 { e + 8 } else { self.u32(e + 8)? as usize };
+                // The maker's notes are read, though never written.
+                if len > 4096 && id != 0x927C {
+                    return None;
+                }
+                Some(Tag { id, kind, count, data: self.d.get(from..from.checked_add(len)?)?.to_vec() })
+            })
+            .collect()
+    }
+}
+
+/// What the new picture is.
+pub struct Facts {
+    pub w: u32,
+    pub h: u32,
+    pub location: bool,
+}
+
+/// An EXIF block for a JPEG made from `src`, or `None` when it has no facts to
+/// carry (screenshots, pictures from chat apps).
+pub fn for_copy_of(src: &Path, f: &Facts) -> Option<Vec<u8>> {
+    if media::classify(src) == Kind::Raw {
+        return rebuilt(&std::fs::read(src).ok()?, f);
+    }
+    let file = std::fs::File::open(src).ok()?;
+    let e = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()?;
+    rebuilt(e.buf(), f)
+}
+
+fn rebuilt(d: &[u8], f: &Facts) -> Option<Vec<u8>> {
+    let t = Tiff::new(d)?;
+    let first = t.dir(t.u32(4)? as usize);
+    let pointer = |tags: &[Tag], id: u16| {
+        let v = &tags.iter().find(|t| t.id == id)?.data;
+        Tiff { d: v, le: t.le }.u32(0).map(|v| v as usize)
+    };
+    let mut exif = pointer(&first, 0x8769).map(|at| t.dir(at)).unwrap_or_default();
+    let gps = pointer(&first, 0x8825).filter(|_| f.location).map(|at| t.dir(at)).unwrap_or_default();
+    let maker = exif.iter().position(|t| t.id == 0x927C).map(|i| exif.remove(i).data);
+
+    let int = |id: u16, kind: u16, v: u32| Tag { id, kind, count: 1, data: if kind == SHORT { t.b16(v as u16) } else { t.b32(v) } };
+    // Description, maker, model, resolution, software, dates, author, copyright.
+    let mut main: Vec<Tag> = first
+        .into_iter()
+        .filter(|t| matches!(t.id, 0x010E | 0x010F | 0x0110 | 0x011A | 0x011B | 0x0128 | 0x0131 | 0x0132 | 0x013B | 0x8298))
+        .collect();
+    main.push(int(0x0112, SHORT, 1));
+    // Facts about the original's own pixels and compression would be wrong here.
+    exif.retain(|t| !matches!(t.id, 0x9101 | 0x9102 | 0xA001 | 0xA002 | 0xA003 | 0xA005 | 0xA300 | 0xA301 | 0xA302 | 0x9000 | 0xA000));
+    if exif.is_empty() && !main.iter().any(|t| matches!(t.id, 0x0132 | 0x010F)) && gps.is_empty() {
+        return None;
+    }
+    exif.push(Tag { id: 0x9000, kind: 7, count: 4, data: b"0232".to_vec() });
+    exif.push(Tag { id: 0xA000, kind: 7, count: 4, data: b"0100".to_vec() });
+    exif.push(int(0xA001, SHORT, 1));
+    exif.push(int(0xA002, LONG, f.w));
+    exif.push(int(0xA003, LONG, f.h));
+    if let Some(n) = maker.as_deref().and_then(nikon) {
+        let has = |id: u16| exif.iter().any(|t| t.id == id);
+        let text = |id: u16, s: &str| Tag { id, kind: ASCII, count: s.len() as u32 + 1, data: [s.as_bytes(), &[0]].concat() };
+        let mut add = Vec::new();
+        if let (false, Some(zone)) = (has(0x9011), &n.zone) {
+            for id in [0x9010, 0x9011, 0x9012] {
+                add.push(text(id, zone));
+            }
+        }
+        if let (false, Some((spec, name))) = (has(0xA434), &n.lens) {
+            add.push(Tag { id: 0xA432, kind: RATIONAL, count: 4, data: spec.iter().flat_map(|v| t.b32(*v)).collect() });
+            add.push(text(0xA434, name));
+        }
+        exif.retain(|t| !add.iter().any(|a| a.id == t.id));
+        exif.extend(add);
+    }
+    Some(t.write(main, exif, gps))
+}
+
+impl Tiff<'_> {
+    fn b16(&self, v: u16) -> Vec<u8> {
+        if self.le { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() }
+    }
+    fn b32(&self, v: u32) -> Vec<u8> {
+        if self.le { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() }
+    }
+
+    /// Three directories one after the other, each followed by its values, in the
+    /// byte order of the original (so its values are copied as they are).
+    fn write(&self, mut main: Vec<Tag>, exif: Vec<Tag>, gps: Vec<Tag>) -> Vec<u8> {
+        let size = |tags: &[Tag]| 6 + tags.len() * 12 + tags.iter().map(|t| if t.data.len() > 4 { t.data.len().next_multiple_of(2) } else { 0 }).sum::<usize>();
+        let point = |id: u16, at: usize| Tag { id, kind: LONG, count: 1, data: self.b32(at as u32) };
+        main.push(point(0x8769, 0));
+        if !gps.is_empty() {
+            main.push(point(0x8825, 0));
+        }
+        let exif_at = 8 + size(&main);
+        let gps_at = exif_at + size(&exif);
+        for t in &mut main {
+            match t.id {
+                0x8769 => t.data = self.b32(exif_at as u32),
+                0x8825 => t.data = self.b32(gps_at as u32),
+                _ => {}
+            }
+        }
+        let mut out = if self.le { b"II*\0".to_vec() } else { b"MM\0*".to_vec() };
+        out.extend(self.b32(8));
+        for mut tags in [main, exif, gps] {
+            if tags.is_empty() {
+                continue;
+            }
+            tags.sort_by_key(|t| t.id);
+            let mut values = Vec::new();
+            let values_at = out.len() + 6 + tags.len() * 12;
+            out.extend(self.b16(tags.len() as u16));
+            for t in &tags {
+                out.extend(self.b16(t.id));
+                out.extend(self.b16(t.kind));
+                out.extend(self.b32(t.count));
+                if t.data.len() > 4 {
+                    out.extend(self.b32((values_at + values.len()) as u32));
+                    values.extend(&t.data);
+                    if values.len() % 2 == 1 {
+                        values.push(0);
+                    }
+                } else {
+                    let mut v = t.data.clone();
+                    v.resize(4, 0);
+                    out.extend(v);
+                }
+            }
+            out.extend([0; 4]); // no further directory
+            out.extend(values);
+        }
+        out
+    }
+}
+
+/// What older Nikons say only in their private notes.
+struct Nikon {
+    zone: Option<String>,
+    lens: Option<([u32; 8], String)>,
+}
+
+fn nikon(d: &[u8]) -> Option<Nikon> {
+    if d.get(..6)? != b"Nikon\0" {
+        return None;
+    }
+    let t = Tiff::new(d.get(10..)?)?;
+    let tags = t.dir(t.u32(4)? as usize);
+    let find = |id: u16| tags.iter().find(|t| t.id == id).map(|t| &t.data);
+    let zone = find(0x0024).and_then(|v| {
+        let minutes = Tiff { d: v, le: t.le }.u16(0)? as i16;
+        // Zero is what a camera says whose clock was set and time zone wasn't.
+        // India has no summer time, whatever the camera was told.
+        let summer = if v.get(2) == Some(&1) && minutes != 330 { 60 } else { 0 };
+        let m = minutes + summer;
+        (minutes != 0 && m.abs() <= 14 * 60).then(|| format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60))
+    });
+    let lens = find(0x0084).and_then(|v| {
+        let v = Tiff { d: v, le: t.le };
+        let mut spec = [0u32; 8];
+        for (i, s) in spec.iter_mut().enumerate() {
+            *s = v.u32(i * 4)?;
+        }
+        let r = |i: usize| spec[i * 2] as f32 / spec[i * 2 + 1].max(1) as f32;
+        let show = |v: f32| if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") };
+        if !(1.0..3000.0).contains(&r(0)) {
+            return None;
+        }
+        let range = |a: f32, b: f32| if a == b { show(a) } else { format!("{}-{}", show(a), show(b)) };
+        let bits = find(0x0083).and_then(|b| b.first().copied()).unwrap_or(0);
+        let kind = if bits & 4 != 0 { "G" } else if bits & 2 != 0 { "D" } else { "" };
+        let steady = if bits & 8 != 0 { " VR" } else { "" };
+        Some((spec, format!("{}mm f/{}{kind}{steady}", range(r(0), r(1)), range(r(2), r(3)))))
+    });
+    Some(Nikon { zone, lens })
+}
+
+/// Put an EXIF block into a finished JPEG, right after its start.
+pub fn put(jpeg: &[u8], tiff: &[u8]) -> Option<Vec<u8>> {
+    let len = tiff.len() + 8;
+    if jpeg.get(..2)? != [0xFF, 0xD8] || len > 0xFFFF {
+        return None;
+    }
+    let mut out = Vec::with_capacity(jpeg.len() + len + 2);
+    out.extend([0xFF, 0xD8, 0xFF, 0xE1, (len >> 8) as u8, len as u8]);
+    out.extend(b"Exif\0\0");
+    out.extend(tiff);
+    out.extend(&jpeg[2..]);
+    Some(out)
+}
+
+/// A JPEG without the place it was taken, its picture untouched to the last bit.
+pub fn without_location(jpeg: &[u8]) -> Vec<u8> {
+    let mut out = jpeg.to_vec();
+    let mut i = 2;
+    while i + 4 <= out.len() && out[i] == 0xFF && out[i + 1] != 0xDA {
+        let len = u16::from_be_bytes([out[i + 2], out[i + 3]]) as usize;
+        let end = (i + 2 + len).min(out.len());
+        if out[i + 1] == 0xE1 {
+            if out[i + 4..end].starts_with(b"Exif\0\0") {
+                blank_gps(&mut out[i + 10..end]);
+            } else if out[i + 4..end].windows(3).any(|w| w == b"GPS") {
+                // The same again as text (XMP).
+                out.drain(i..end);
+                continue;
+            }
+        }
+        i = end.max(i + 4);
+    }
+    out
+}
+
+fn blank_gps(d: &mut [u8]) {
+    let mut wipe = Vec::new();
+    {
+        let Some(t) = Tiff::new(d) else { return };
+        let Some(first) = t.u32(4).map(|v| v as usize) else { return };
+        for i in 0..t.u16(first).unwrap_or(0) as usize {
+            let e = first + 2 + i * 12;
+            if t.u16(e) != Some(0x8825) {
+                continue;
+            }
+            let Some(at) = t.u32(e + 8).map(|v| v as usize) else { continue };
+            let n = t.u16(at).unwrap_or(0).min(64) as usize;
+            for k in 0..n {
+                let g = at + 2 + k * 12;
+                let len = t.u16(g + 2).and_then(|k| SIZE.get(k as usize)).copied().unwrap_or(0) * t.u32(g + 4).unwrap_or(0) as usize;
+                if len > 4 {
+                    if let Some(from) = t.u32(g + 8) {
+                        wipe.push((from as usize, len));
+                    }
+                }
+            }
+            wipe.push((at, 2 + n * 12));
+        }
+    }
+    for (from, len) in wipe {
+        if let Some(b) = from.checked_add(len).and_then(|to| d.get_mut(from..to)) {
+            b.fill(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up original in either byte order, with everything a photo can have.
+    fn original(le: bool) -> Vec<u8> {
+        let t = Tiff { d: &[], le };
+        let text = |id, s: &str| Tag { id, kind: ASCII, count: s.len() as u32 + 1, data: [s.as_bytes(), &[0]].concat() };
+        let mut note = b"Nikon\0\x02\x10\0\0".to_vec();
+        let nt = Tiff { d: &[], le: false };
+        // Notes have one directory; the writer adds an empty second one, unread.
+        let zone = Tag { id: 0x24, kind: 7, count: 4, data: [nt.b16(330), vec![0, 2]].concat() };
+        let lens: Vec<u8> = [180u32, 10, 550, 10, 35, 10, 56, 10].iter().flat_map(|v| nt.b32(*v)).collect();
+        note.extend(nt.write(vec![zone, Tag { id: 0x83, kind: 1, count: 1, data: vec![14] }, Tag { id: 0x84, kind: RATIONAL, count: 4, data: lens }], Vec::new(), Vec::new()));
+        t.write(
+            vec![text(0x010F, "NIKON CORPORATION"), text(0x0110, "NIKON D5200"), Tag { id: 0x0112, kind: SHORT, count: 1, data: t.b16(6) }],
+            vec![
+                text(0x9003, "2016:10:17 11:20:05"),
+                Tag { id: 0x927C, kind: 7, count: note.len() as u32, data: note },
+                Tag { id: 0x829A, kind: RATIONAL, count: 1, data: [t.b32(1), t.b32(250)].concat() },
+            ],
+            vec![text(1, "N"), Tag { id: 2, kind: RATIONAL, count: 3, data: [12u32, 1, 58, 1, 30, 1].iter().flat_map(|v| t.b32(*v)).collect() }],
+        )
+    }
+
+    fn read(tiff: Vec<u8>) -> exif::Exif {
+        exif::Reader::new().read_raw(tiff).unwrap()
+    }
+
+    #[test]
+    fn facts_survive_in_both_byte_orders() {
+        for le in [true, false] {
+            let e = read(rebuilt(&original(le), &Facts { w: 6000, h: 4000, location: true }).unwrap());
+            let show = |t| e.get_field(t, exif::In::PRIMARY).map(|f| f.display_value().to_string()).unwrap_or_default();
+            assert_eq!(show(exif::Tag::Model), "\"NIKON D5200\"");
+            assert_eq!(show(exif::Tag::DateTimeOriginal), "2016-10-17 11:20:05");
+            assert_eq!(show(exif::Tag::OffsetTimeOriginal), "\"+05:30\"");
+            assert_eq!(show(exif::Tag::ExposureTime), "1/250");
+            assert_eq!(show(exif::Tag::LensModel), "\"18-55mm f/3.5-5.6G VR\"");
+            assert_eq!(e.get_field(exif::Tag::Orientation, exif::In::PRIMARY).unwrap().value.get_uint(0), Some(1));
+            assert_eq!(show(exif::Tag::PixelXDimension), "6000");
+            assert!(show(exif::Tag::GPSLatitude).starts_with("12 deg 58 min"), "{}", show(exif::Tag::GPSLatitude));
+            assert!(e.get_field(exif::Tag::MakerNote, exif::In::PRIMARY).is_none());
+        }
+    }
+
+    #[test]
+    fn location_can_be_left_out() {
+        let small = Facts { w: 10, h: 10, location: false };
+        let e = read(rebuilt(&original(true), &small).unwrap());
+        assert!(e.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_none());
+        // And taken out of a JPEG that is otherwise left as it is.
+        let jpeg = put(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 7, 7, 0xFF, 0xD9], &original(false)).unwrap();
+        let clean = without_location(&jpeg);
+        assert_eq!(clean.len(), jpeg.len());
+        let e = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&clean)).unwrap();
+        assert!(e.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_none());
+        assert!(e.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY).is_some());
+    }
+
+    #[test]
+    fn rubbish_gives_nothing() {
+        assert!(rebuilt(b"II*\0\xff\xff\xff\xff", &Facts { w: 1, h: 1, location: true }).is_none());
+        assert!(rebuilt(b"hello", &Facts { w: 1, h: 1, location: true }).is_none());
+    }
+}

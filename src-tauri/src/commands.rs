@@ -336,7 +336,7 @@ fn emit_activity(app: &AppHandle, id: &str, label: &str, done: u64, total: u64, 
     );
 }
 
-fn emit_job(app: &AppHandle, a: Activity) {
+pub(crate) fn emit_job(app: &AppHandle, a: Activity) {
     let _ = app.emit("activity", a);
 }
 
@@ -349,13 +349,13 @@ static JOB_CANCELS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>>
 
 /// Register a cancellable job and return its flag. Re-registering an id that
 /// is still running hands back a fresh flag (the old run is finished by then).
-fn job_token(id: &str) -> Arc<AtomicBool> {
+pub(crate) fn job_token(id: &str) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     JOB_CANCELS.lock().insert(id.to_string(), flag.clone());
     flag
 }
 
-fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
+pub(crate) fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
     let mut map = JOB_CANCELS.lock();
     if map.get(id).is_some_and(|f| Arc::ptr_eq(f, flag)) {
         map.remove(id);
@@ -396,7 +396,7 @@ fn now() -> i64 {
 
 /// If `path` is taken, append " (2)", " (3)", … before the extension — used so a
 /// recycle move or a restore never clobbers an existing file.
-fn uniquify(path: PathBuf) -> PathBuf {
+pub(crate) fn uniquify(path: PathBuf) -> PathBuf {
     if !path.exists() {
         return path;
     }
@@ -483,7 +483,7 @@ pub struct TrashOutcome {
 
 /// Path relative to the active library root, using `/` separators so the same
 /// catalog key is produced on Windows and macOS.
-fn rel_of(root: &Option<PathBuf>, abs: &str) -> String {
+pub(crate) fn rel_of(root: &Option<PathBuf>, abs: &str) -> String {
     if let Some(r) = root {
         if let Ok(rel) = Path::new(abs).strip_prefix(r) {
             return rel.to_string_lossy().replace('\\', "/");
@@ -528,16 +528,16 @@ fn within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
-fn canonical_active_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn canonical_active_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
     let root = root.as_ref().ok_or("open a folder first")?;
     canonical_dir(root)
 }
 
-fn canonical_lib_dir(lib_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_lib_dir(lib_dir: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(lib_dir).ok()
 }
 
-fn validate_active_media_file(
+pub(crate) fn validate_active_media_file(
     active_root: &Path,
     lib_dir: Option<&PathBuf>,
     path: &str,
@@ -748,6 +748,7 @@ pub fn set_library_root(
     }
 
     *state.root.lock() = Some(drive.clone());
+    crate::developed::set_root(&drive);
     let _ = app.asset_protocol_scope().allow_directory(&drive, true);
 
     Ok(LibraryInfo {
@@ -7097,7 +7098,7 @@ fn export_target(dest: &Path, src: &Path, force_ext: Option<&str>) -> PathBuf {
 /// Stamp `out`'s modified time with the shot's capture date (EXIF), falling
 /// back to the source file's own mtime — so exports sort chronologically in
 /// any file manager instead of clumping at "just now".
-fn stamp_capture_time(src: &Path, out: &Path) {
+pub(crate) fn stamp_capture_time(src: &Path, out: &Path) {
     let ts = media::capture_date(src).or_else(|| {
         std::fs::metadata(src)
             .ok()
@@ -7184,6 +7185,9 @@ fn cache_files_for(cache_dir: &Path, src: &str) -> Vec<PathBuf> {
         if let Some(cp) = thumbs::cache_path(cache_dir, p, max) {
             out.push(cp);
         }
+    }
+    if let Some(d) = crate::developed::of(p) {
+        out.extend(thumbs::TIERS.iter().filter_map(|max| thumbs::developed_path(cache_dir, p, *max, &d)));
     }
     out.extend(thumbs::retired_paths(cache_dir, p));
     out.push(video::poster_path(cache_dir, p));

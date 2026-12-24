@@ -7,14 +7,21 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::develop::Develop;
+
 pub struct Catalog {
     conn: Mutex<Connection>,
+    /// The open library's catalog, whose developed photos `developed` knows. The
+    /// catalog of another drive, opened for a moment to move files there, isn't.
+    main: AtomicBool,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -40,6 +47,8 @@ pub struct MediaMeta {
     pub decision: Option<(i64, Option<String>, Option<String>)>,
     pub tags: Vec<String>,
     pub trim: Option<(f64, f64)>,
+    /// Develop settings, as stored.
+    pub develop: Option<String>,
     /// (idx, in_s, out_s)
     pub segments: Vec<(i64, f64, f64)>,
     /// (captured, mtime, size): still valid after a copy, which keeps the mtime.
@@ -48,6 +57,18 @@ pub struct MediaMeta {
     pub duration: Option<(f64, i64, i64)>,
     /// Event names (ids differ between catalogs).
     pub events: Vec<String>,
+}
+
+/// Every photo's Develop settings. One that can't be read (written by a later
+/// version, say) is left in the catalog and simply not applied.
+fn develops_in(conn: &Connection) -> HashMap<String, Arc<Develop>> {
+    let Ok(mut st) = conn.prepare("SELECT rel, json FROM develops") else { return HashMap::new() };
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+    let Ok(rows) = rows else { return HashMap::new() };
+    rows.flatten()
+        .filter_map(|(rel, json)| Some((rel, Arc::new(serde_json::from_str::<Develop>(&json).ok()?.clean()))))
+        .filter(|(_, d)| !d.is_neutral())
+        .collect()
 }
 
 #[derive(Serialize, Clone)]
@@ -83,7 +104,21 @@ impl Catalog {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Ok(Self {
             conn: Mutex::new(Self::open_conn(path)?),
+            main: AtomicBool::new(false),
         })
+    }
+
+    /// This is the open library's catalog from now on.
+    pub fn lead(&self) {
+        self.main.store(true, Ordering::SeqCst);
+        self.tell_developed(&self.conn.lock());
+    }
+
+    /// Keep the copy in memory in step (see `developed.rs`).
+    fn tell_developed(&self, conn: &Connection) {
+        if self.main.load(Ordering::SeqCst) {
+            crate::developed::set_all(develops_in(conn));
+        }
     }
 
     /// Re-point the catalog at a different file (the user moved it onto their
@@ -94,6 +129,7 @@ impl Catalog {
         // unplugged next, or copied without its `-wal`.
         self.checkpoint();
         let conn = Self::open_conn(path)?;
+        self.tell_developed(&conn);
         *self.conn.lock() = conn;
         Ok(())
     }
@@ -139,6 +175,15 @@ impl Catalog {
                 rel   TEXT PRIMARY KEY,
                 in_s  REAL NOT NULL,
                 out_s REAL NOT NULL
+            )",
+            [],
+        )?;
+        // Per-photo Develop settings, as JSON (`develop::Develop`).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS develops (
+                rel     TEXT PRIMARY KEY,
+                json    TEXT NOT NULL,
+                updated INTEGER NOT NULL
             )",
             [],
         )?;
@@ -424,6 +469,7 @@ impl Catalog {
                WHERE rating <> 0 OR label IS NOT NULL OR flag IS NOT NULL
              UNION SELECT rel FROM tags
              UNION SELECT rel FROM trims
+             UNION SELECT rel FROM develops
              UNION SELECT rel FROM video_segments
              UNION SELECT rel FROM event_members",
         ) {
@@ -613,6 +659,26 @@ impl Catalog {
     pub fn clear_trim(&self, rel: &str) {
         let conn = self.conn.lock();
         let _ = conn.execute("DELETE FROM trims WHERE rel = ?1", params![rel]);
+    }
+
+    /// Save Develop settings for photos, or take them away (`None`).
+    pub fn set_develops(&self, rows: &[(String, Option<Develop>)]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let t = now();
+        for (rel, d) in rows {
+            match d {
+                Some(d) => tx.execute(
+                    "INSERT INTO develops(rel, json, updated) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(rel) DO UPDATE SET json = ?2, updated = ?3",
+                    params![rel, serde_json::to_string(d).unwrap_or_default(), t],
+                )?,
+                None => tx.execute("DELETE FROM develops WHERE rel = ?1", params![rel])?,
+            };
+        }
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(())
     }
 
     pub fn get_video_segments(&self, rel: &str) -> Vec<VideoSegment> {
@@ -909,6 +975,7 @@ impl Catalog {
             let _ = conn.execute("DELETE FROM decisions WHERE rel = ?1", params![rel]);
             let _ = conn.execute("DELETE FROM tags WHERE rel = ?1", params![rel]);
             let _ = conn.execute("DELETE FROM trims WHERE rel = ?1", params![rel]);
+            let _ = conn.execute("DELETE FROM develops WHERE rel = ?1", params![rel]);
             let _ = conn.execute("DELETE FROM video_segments WHERE rel = ?1", params![rel]);
             let _ = conn.execute("DELETE FROM captures WHERE rel = ?1", params![rel]);
             let _ = conn.execute("DELETE FROM event_members WHERE rel = ?1", params![rel]);
@@ -918,6 +985,7 @@ impl Catalog {
             );
             let _ = conn.execute("DELETE FROM missing WHERE rel = ?1", params![rel]);
         }
+        self.tell_developed(&conn);
     }
 
     /// Move per-file metadata after the original file is physically moved.
@@ -950,6 +1018,11 @@ impl Catalog {
                     params![from, to],
                 )?;
                 tx.execute("DELETE FROM trims WHERE rel = ?1", params![from])?;
+
+                if from != to {
+                    tx.execute("DELETE FROM develops WHERE rel = ?1", params![to])?;
+                    tx.execute("UPDATE develops SET rel = ?2 WHERE rel = ?1", params![from, to])?;
+                }
 
                 tx.execute("DELETE FROM video_segments WHERE rel = ?1", params![to])?;
                 tx.execute(
@@ -988,7 +1061,9 @@ impl Catalog {
             }
             tx.execute("DELETE FROM dir_counts", [])?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(())
     }
 
     /// Everything the catalog knows about each rel, for carrying it to another
@@ -1020,6 +1095,7 @@ impl Catalog {
                             Ok((r.get(0)?, r.get(1)?))
                         })
                         .ok(),
+                    develop: one("SELECT json FROM develops WHERE rel = ?1").pop(),
                     segments: conn
                         .prepare("SELECT idx, in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")
                         .and_then(|mut st| {
@@ -1055,7 +1131,7 @@ impl Catalog {
         {
             let t = now();
             for (rel, m) in rows {
-                for table in ["decisions", "tags", "trims", "video_segments", "captures", "durations", "event_members", "missing"] {
+                for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "durations", "event_members", "missing"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
                 }
                 if let Some((rating, label, flag)) = &m.decision {
@@ -1069,6 +1145,9 @@ impl Catalog {
                 }
                 if let Some((a, b)) = m.trim {
                     tx.execute("INSERT INTO trims(rel, in_s, out_s) VALUES(?1, ?2, ?3)", params![rel, a, b])?;
+                }
+                if let Some(json) = &m.develop {
+                    tx.execute("INSERT INTO develops(rel, json, updated) VALUES(?1, ?2, ?3)", params![rel, json, t])?;
                 }
                 for (idx, a, b) in &m.segments {
                     tx.execute(
@@ -1102,7 +1181,9 @@ impl Catalog {
             }
             tx.execute("DELETE FROM dir_counts", [])?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(())
     }
 
     /// A copied file inherits its original's marks, tags, trims and events.
@@ -1255,6 +1336,34 @@ mod transfer_tests {
     /// A file moved to another drive keeps everything: its marks, tags, trims,
     /// segments, cached dates and lengths, and its events (matched by name,
     /// created in the destination catalog when it has no such event).
+    /// Develop settings go wherever the file goes, and go away with it.
+    #[test]
+    fn develop_settings_follow_the_file() {
+        let dir = std::env::temp_dir().join(format!("foxcull-develops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Catalog::open(&dir.join("a.sqlite")).unwrap();
+        let d = Develop { exposure: 0.5, look: Some("clean".into()), ..Develop::default() };
+        c.set_develops(&[("a.NEF".into(), Some(d.clone())), ("b.NEF".into(), Some(d.clone()))]).unwrap();
+        assert!(c.tracked_rels().contains(&"a.NEF".to_string()));
+        c.move_media_entries(&[("a.NEF".into(), "Trip/a.NEF".into())]).unwrap();
+        let all = develops_in(&c.conn.lock());
+        assert!(!all.contains_key("a.NEF") && *all["Trip/a.NEF"] == d);
+        // To another drive's catalog, and as a copy.
+        let other = Catalog::open(&dir.join("b.sqlite")).unwrap();
+        let rows = c.export_entries(&["Trip/a.NEF".into()]).into_iter().map(|m| ("x/a.NEF".to_string(), m)).collect::<Vec<_>>();
+        other.import_entries(&rows).unwrap();
+        assert_eq!(*develops_in(&other.conn.lock())["x/a.NEF"], d);
+        c.copy_media_entries(&[("b.NEF".into(), "b (2).NEF".into())]).unwrap();
+        c.forget(&["b.NEF".into()]);
+        let all = develops_in(&c.conn.lock());
+        assert!(!all.contains_key("b.NEF") && *all["b (2).NEF"] == d);
+        c.set_develops(&[("b (2).NEF".into(), None)]).unwrap();
+        assert_eq!(develops_in(&c.conn.lock()).len(), 1);
+        drop((c, other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn records_travel_between_catalogs() {
         let (a, da) = temp_catalog("a");

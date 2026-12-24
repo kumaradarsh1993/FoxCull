@@ -383,7 +383,7 @@ pub static LOOKS: &[Look] = &[
         shadows: Tint(262.0, 0.042),
         mids: Tint(255.0, 0.022),
         highlights: Tint(62.0, 0.012),
-        skin: 0.55,
+        skin: 0.74,
         ..BASE
     },
     Look {
@@ -687,18 +687,21 @@ mod tests {
     /// No look may turn a face green, grey or orange.
     #[test]
     fn skin_stays_skin() {
+        let mut bad = Vec::new();
         for l in LOOKS.iter().filter(|l| !l.mono) {
             let b = Baked::new(l);
+            // A neon sign may reach a face a little; nothing else may.
+            let most = if l.id == "neon" { 26.0 } else { 18.0 };
             for c in [[224, 172, 138], [198, 134, 94], [141, 85, 54], [104, 66, 46], [236, 188, 160]] {
                 let c = c.map(|v| v as f32 / 255.0);
                 let (p, q) = (color::oklab(color::decode3(c)), color::oklab(color::decode3(b.apply(c))));
                 let turn = color::hue_gap(color::hue(p), color::hue(q));
                 let k = color::chroma(q) / color::chroma(p);
-                // A neon sign may reach a face a little; nothing else may.
-                let most = if l.id == "neon" { 26.0 } else { 18.0 };
-                assert!(turn.abs() < most, "{} turns skin by {turn:.0} degrees", l.id);
-                assert!((0.5..1.5).contains(&k), "{} makes skin {k:.2} times as strong", l.id);
+                if turn.abs() > most || !(0.5..1.5).contains(&k) {
+                    bad.push(format!("{} turns {c:.2?} by {turn:.0} degrees, {k:.2} times as strong", l.id));
+                }
             }
         }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

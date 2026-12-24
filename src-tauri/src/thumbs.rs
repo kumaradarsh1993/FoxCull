@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use image::DynamicImage;
 
+use crate::develop::Develop;
 use crate::media::{self, Kind};
+use crate::raw_decode::Size;
 
 /// Every long edge the app asks for: grid and strip tiles (`thumbTier` in
 /// `display.svelte.ts`), then the two Focus sizes. Deleting a file removes its
@@ -66,6 +68,34 @@ pub fn cache_path(cache_dir: &Path, path: &Path, max: u32) -> Option<PathBuf> {
 /// focus is judged on. A new number makes every photo get a fresh one the next
 /// time it is opened; `ensure` removes the one it replaces.
 const FOCUS_RENDER: u32 = 2;
+
+/// Where a developed photo's picture goes: beside the plain one, under a name that
+/// changes with every setting (`Develop::key`), so an old edit is never shown.
+pub fn developed_path(cache_dir: &Path, path: &Path, max: u32, d: &Develop) -> Option<PathBuf> {
+    let plain = cache_path(cache_dir, path, max)?;
+    Some(cache_dir.join(format!("{}-{:016x}.jpg", plain.file_stem()?.to_string_lossy(), d.key())))
+}
+
+/// Remove every picture of `path` made with these settings.
+pub fn forget_developed(cache_dir: &Path, path: &Path, d: &Develop) {
+    for out in TIERS.iter().filter_map(|max| developed_path(cache_dir, path, *max, d)) {
+        let _ = std::fs::remove_file(out);
+    }
+}
+
+/// Tiles come from the picture inside a RAW, which is all a tile can show; the
+/// Focus sizes from the sensor's own data, as an export would.
+fn render_developed(path: &Path, kind: Kind, max: u32, d: &Develop, tmp: &Path) -> Result<(), String> {
+    let photo = if max >= LOUPE_HD {
+        crate::photo::open(path, Size::Quick(max as usize))?
+    } else {
+        crate::photo::open_tile(path, kind, max as usize)?
+    };
+    let p = &photo.picture;
+    let rgb = crate::develop::render(p, d, crate::develop::Channels::Rgb);
+    let rgb = image::RgbImage::from_raw(p.w as u32, p.h as u32, rgb).ok_or("the picture has an odd size")?;
+    write_jpeg(tmp, &rgb, max, None)
+}
 
 fn cache_key(abs: &str, mtime: i64, size: u64, max: u32) -> String {
     if max >= LOUPE_HD {
@@ -173,7 +203,7 @@ fn embedded_thumb(path: &Path, max: u32) -> Option<(DynamicImage, Option<Vec<u8>
 /// Decoded source image plus its ICC color profile (when the source carries
 /// one), so re-encoded thumbnails/previews keep wide-gamut colors instead of
 /// silently being reinterpreted as sRGB.
-fn load_source(path: &Path, kind: Kind, max: u32) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
+pub fn load_source(path: &Path, kind: Kind, max: u32) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
     match kind {
         // RAW: pull the embedded full-res JPEG preview rather than demosaic,
         // and DCT-scale that preview too. The profile (sRGB or — if the camera
@@ -353,7 +383,7 @@ mod tests {
 ///
 /// `fast_image_resize` uses the CPU's vector instructions; the `image` crate's
 /// own `thumbnail` does not, and took 166 ms of a 4K preview where this takes 58.
-fn shrink(img: DynamicImage, max: u32) -> Result<image::RgbImage, String> {
+pub fn shrink(img: DynamicImage, max: u32) -> Result<image::RgbImage, String> {
     use fast_image_resize as fr;
     let src = img.into_rgb8();
     let (w, h) = src.dimensions();
@@ -457,6 +487,11 @@ fn write_then_rename(out: &Path, build: impl FnOnce(&Path) -> Result<(), String>
 /// `path`; returns the cache file path. Idempotent — returns immediately if the
 /// keyed file already exists.
 pub fn ensure(cache_dir: &Path, path: &Path, kind: Kind, max: u32) -> Result<PathBuf, String> {
+    if let Some(d) = crate::developed::of(path) {
+        let out = developed_path(cache_dir, path, max, &d).ok_or("the file is gone")?;
+        build_file(&out, |tmp| render_developed(path, kind, max, &d, tmp))?;
+        return Ok(out);
+    }
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let mtime = mtime_secs(&meta);
     let abs = path.to_string_lossy().to_string();

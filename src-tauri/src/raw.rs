@@ -447,6 +447,14 @@ pub fn read_preview(path: &Path, want: u32) -> Result<Vec<u8>, String> {
     })
 }
 
+/// [`read_preview`] for a RAW that is in memory already.
+pub fn preview_in(data: &[u8], want: u32) -> Result<Vec<u8>, String> {
+    if let Some(jpg) = tagged_preview(&mut std::io::Cursor::new(data), want) {
+        return Ok(jpg);
+    }
+    best_embedded_preview(data).or_else(|e| media::largest_embedded_jpeg(data).map(|j| j.to_vec()).ok_or(e))
+}
+
 /// Width and height of the largest picture a RAW's index names, as stored (not
 /// turned upright), reading only the start of the file and of each picture.
 pub fn preview_size(path: &Path) -> Option<(u32, u32)> {

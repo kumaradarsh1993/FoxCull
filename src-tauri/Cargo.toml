@@ -43,6 +43,10 @@ jpeg-encoder = { version = "0.6", features = ["simd"] }
 # centerpiece: a 50MP phone JPEG decoded at 1/8 does ~64x less IDCT work, so
 # grid thumbnails on the user's Samsung library go from ~120ms to a few ms.
 jpeg-decoder = "0.3"
+# The sensor data of RAW photos (src/raw_decode.rs), from the makers of dnglab.
+# Pure Rust. LGPL-2.1: used unchanged, and this app's source is public, so anyone
+# can build it against another version of the library.
+rawler = { version = "0.8", default-features = false }
 # EXIF orientation (works on JPEG and TIFF-based RAW like NEF).
 kamadak-exif = "0.5"
 # Move rejected files to the OS Recycle Bin / Trash instead of hard-deleting.
@@ -92,7 +96,9 @@ tauri-plugin-single-instance = "2"
 [profile.release]
 # thin LTO + codegen-units=16: full LTO OOMs rustc on the dev host (see the
 # workspace CLAUDE.md). Don't tighten without confirming 16+ GB RAM.
-panic = "abort"
+# Not "abort": the RAW library panics on some damaged files, and one bad photo must
+# not close the app or end an export (`raw_decode::read_sensor` catches it).
+panic = "unwind"
 codegen-units = 16
 lto = "thin"
 # Built for speed, not size. This was "s" with the image crates overridden to 3,
@@ -119,4 +125,6 @@ opt-level = 3
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 [profile.dev.package.jpeg-encoder]
+opt-level = 3
+[profile.dev.package.rawler]
 opt-level = 3

@@ -28,6 +28,7 @@ use rawler::RawImageData;
 use rayon::prelude::*;
 
 use crate::color;
+use crate::icc::Profile;
 use crate::develop::{code, fit, light, Picture, Rendering, CORR, TOP};
 use crate::media;
 
@@ -39,23 +40,44 @@ pub struct Opened {
     pub match_error: Option<f32>,
 }
 
-/// Open a RAW. `edge` is the long side wanted, or `None` for every pixel.
+/// How large a picture is wanted: its long side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Size {
+    /// Every pixel.
+    Full,
+    /// This long, from every pixel if need be.
+    Edge(usize),
+    /// This long or as much as comes quickly: at most half a RAW's own width.
+    Quick(usize),
+}
+
+impl Size {
+    pub fn edge(self) -> Option<usize> {
+        match self {
+            Size::Full => None,
+            Size::Edge(e) | Size::Quick(e) => Some(e),
+        }
+    }
+}
+
+/// Open a RAW.
 /// `embedded` finds the camera's JPEG of at least so many pixels in the file's
 /// bytes.
-pub fn open(path: &Path, edge: Option<usize>, embedded: impl Fn(&[u8], u32) -> Result<Vec<u8>, String> + Sync) -> Result<Opened, String> {
+pub fn open(path: &Path, size: Size, embedded: impl Fn(&[u8], u32) -> Result<Vec<u8>, String> + Sync) -> Result<Opened, String> {
     let bytes = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
     let turn = media::orientation(path);
     // The largest one, though only a quarter of its size is looked at: the smaller
     // ones some cameras add are cut a few pixels differently, and then every edge
     // in the photo argues with the fit.
     let camera = || embedded(&bytes, u32::MAX).ok().and_then(|b| decode_quarter(&b));
-    match open_sensor(path, bytes.clone(), edge, camera, turn) {
+    match open_sensor(path, bytes.clone(), size, camera, turn) {
         Ok(o) => Ok(o),
         Err(why) => {
+            let edge = size.edge();
             let want = edge.map_or(u32::MAX, |e| e as u32);
             let (w, h, rgb) = decode_jpeg(&embedded(&bytes, want)?)?;
             let (rgb, w, h) = if turn > 1 { upright(&rgb, w, h, 3, turn) } else { (rgb, w, h) };
-            Ok(Opened { picture: from_rgb(rgb, w, h, edge), note: Some(why), match_error: None })
+            Ok(Opened { picture: from_rgb(rgb, w, h, edge, None), note: Some(why), match_error: None })
         }
     }
 }
@@ -792,7 +814,7 @@ fn median3(v: &mut [f32], t: &mut [f32], w: usize, h: usize) {
 
 type Jpeg = (usize, usize, Vec<u8>);
 
-fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, edge: Option<usize>, camera: impl FnOnce() -> Option<Jpeg> + Send, turn: u16) -> Result<Opened, String> {
+fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, size: Size, camera: impl FnOnce() -> Option<Jpeg> + Send, turn: u16) -> Result<Opened, String> {
     let clock = Clock::new();
     let (s, camera) = rayon::join(|| read_sensor(path, bytes), camera);
     let s = s?;
@@ -818,17 +840,22 @@ fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, edge: Option<usize>, camera: im
     rendering.noise = noise * 0.9;
     clock.tell(&format!("noise {noise:.4} match"));
     let edge_full = s.w.max(s.h);
-    let (w, h, px) = match edge {
-        Some(e) if e <= hw.max(hh) => {
+    let quick = match size {
+        Size::Full => None,
+        Size::Edge(e) => Some(e).filter(|e| *e <= hw.max(hh)),
+        Size::Quick(e) => Some(e),
+    };
+    let (w, h, px) = match quick {
+        Some(e) => {
             let (nw, nh) = fit(hw, hh, e);
             (nw, nh, through(shrink_codes(small, hw, hh, nw, nh), &matrix))
         }
-        _ => {
+        None => {
             drop(small);
             let px = full(&s, &high, &matrix, noise);
             let (w, h) = (s.w, s.h);
             drop(s);
-            let (nw, nh) = edge.map_or((w, h), |e| fit(w, h, e));
+            let (nw, nh) = size.edge().map_or((w, h), |e| fit(w, h, e));
             (nw, nh, shrink_codes(px, w, h, nw, nh))
         }
     };
@@ -1237,9 +1264,22 @@ fn fit_corr(p: &[Patch], m: &[[f32; 3]; 3], r: &Rendering) -> Vec<[f32; 3]> {
 }
 
 /// The same for a photo that is not a RAW: every pixel, or shrunk to `edge`.
-/// `rgb` is 8-bit sRGB, already upright.
-pub fn from_rgb(rgb: Vec<u8>, w: usize, h: usize, edge: Option<usize>) -> Picture {
+/// `rgb` is 8 bits a channel and already upright; `profile` says what colours
+/// they are when they aren't sRGB.
+pub fn from_rgb(rgb: Vec<u8>, w: usize, h: usize, edge: Option<usize>, profile: Option<&Profile>) -> Picture {
     let (nw, nh) = edge.map_or((w, h), |e| fit(w, h, e));
+    if let Some(p) = profile {
+        let mut px = vec![0u16; rgb.len()];
+        px.par_chunks_mut(3 * 4096).zip(rgb.par_chunks(3 * 4096)).for_each(|(o, i)| {
+            for (o, i) in o.chunks_exact_mut(3).zip(i.chunks_exact(3)) {
+                let l = color::mul(&p.to_srgb, [0, 1, 2].map(|k| p.curve[k][i[k] as usize]));
+                for k in 0..3 {
+                    o[k] = code(l[k].min(1.0));
+                }
+            }
+        });
+        return Picture::new(nw, nh, shrink_codes(px, w, h, nw, nh), None, w.max(h));
+    }
     if (nw, nh) == (w, h) {
         return Picture::from_srgb(w, h, &rgb, w.max(h));
     }

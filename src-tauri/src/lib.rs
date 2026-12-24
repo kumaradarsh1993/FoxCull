@@ -1,12 +1,23 @@
+mod auto;
 mod beats;
 mod cast;
 mod catalog;
+mod color;
 mod commands;
 mod config;
+mod develop;
+mod develop_cmds;
+mod developed;
+mod exif_write;
+mod icc;
 mod log;
+mod looks;
 mod media;
+mod photo;
+mod photo_export;
 mod procs;
 mod raw;
+mod raw_decode;
 mod second_screen;
 mod shapes;
 mod thumbs;
@@ -117,6 +128,7 @@ pub fn run() {
 
             let catalog = Catalog::open(&catalog_path)
                 .map_err(|e| format!("failed to open catalog: {e}"))?;
+            catalog.lead();
             app.manage(catalog);
 
             // Serve cached thumbnails/previews to the webview via the asset
@@ -210,6 +222,16 @@ pub fn run() {
             commands::set_trim,
             commands::clear_trim,
             commands::trim_video,
+            develop_cmds::develop_get,
+            develop_cmds::develop_set,
+            develop_cmds::develop_auto,
+            develop_cmds::develop_open,
+            develop_cmds::develop_preview,
+            develop_cmds::looks_list,
+            develop_cmds::look_strip,
+            develop_cmds::look_lut,
+            photo_export::export_photos,
+            photo_export::export_photos_estimate,
             commands::get_video_segments,
             commands::set_video_segments,
             commands::video_ranges,
