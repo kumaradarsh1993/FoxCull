@@ -223,19 +223,19 @@ impl Picture {
         Self { px, w: self.w, h: self.h, rendering: self.rendering.clone(), full_edge: self.full_edge, local: self.local.clone() }
     }
 
-    /// A small sRGB copy of the untouched photo, `edge` long: what [`crate::auto`]
-    /// looks at.
-    pub fn small(&self, edge: usize) -> (usize, usize, Vec<[f32; 3]>) {
+    /// A smaller copy, for looking at the photo as a whole.
+    pub fn shrunk(&self, edge: usize) -> Self {
         let (w, h) = fit(self.w, self.h, edge);
-        let g = Grade::new(&Develop::default(), self.rendering.as_deref());
-        let mut out = vec![[0.0f32; 3]; w * h];
-        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            for (x, o) in row.iter_mut().enumerate() {
-                let c = box_mean(self, x, y, w, h);
-                *o = g.from_codes(c);
+        let mut px = vec![0u16; w * h * 3];
+        px.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+            for (x, o) in row.chunks_exact_mut(3).enumerate() {
+                let c = block_mean(&self.px, self.w, self.h, x, y, w, h);
+                for k in 0..3 {
+                    o[k] = (c[k] * FULL + 0.5) as u16;
+                }
             }
         });
-        (w, h, out)
+        Self::new(w, h, px, self.rendering.clone(), self.full_edge)
     }
 }
 
@@ -251,9 +251,6 @@ pub fn fit(w: usize, h: usize, edge: usize) -> (usize, usize) {
 
 /// Mean light of the block of pixels under cell (x, y) of a `w` x `h` grid, as
 /// roots (0..1 of the 16-bit range).
-fn box_mean(p: &Picture, x: usize, y: usize, w: usize, h: usize) -> [f32; 3] {
-    block_mean(&p.px, p.w, p.h, x, y, w, h)
-}
 fn block_mean(px: &[u16], pw: usize, ph: usize, x: usize, y: usize, w: usize, h: usize) -> [f32; 3] {
     let (x0, x1) = (x * pw / w, ((x + 1) * pw / w).max(x * pw / w + 1));
     let (y0, y1) = (y * ph / h, ((y + 1) * ph / h).max(y * ph / h + 1));
