@@ -2087,11 +2087,12 @@
     clearAllFilters();
     settings.set({ typeFilter: "raw" });
     flagFilter = "reject";
-    if (develop.open) toggleDevelop();
     setView("grid");
   }
+  /** It keeps its place while you visit the grid; it only shows with a photo. */
+  let developShown = $derived(develop.open && !inTrashFolder && (viewMode === "loupe" || viewerOn));
   function toggleDevelop() {
-    if (develop.open) {
+    if (developShown) {
       if (developing && develop.item) {
         const left = { item: develop.item, develop: develop.shown };
         developLeaving = left;
@@ -3532,7 +3533,7 @@
                 { label: "Paste settings", icon: "⤓", keys: `${MOD}${isMac ? "⇧" : "Shift+"}V`, disabled: !develop.clip, action: () => develop.paste(developTargets.map((i) => i.path)) },
                 { label: "Reset", icon: "⟲", disabled: !ts.some((i) => develop.saved.has(i.path)), action: () => develop.resetMany(developTargets.map((i) => i.path)) },
                 { separator: true },
-                { label: develop.open ? "Close the panel" : "Open the panel", icon: "⛶", keys: ctx.kind === "video" ? undefined : "E", action: toggleDevelop },
+                { label: developShown ? "Close the panel" : "Open the panel", icon: "⛶", keys: ctx.kind === "video" ? undefined : "E", action: toggleDevelop },
               ],
             } as MenuEntry,
             { label: stills > 1 ? `Export ${stills} photos…` : "Export photo…", icon: "⇩", keys: `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openExport(ts) } as MenuEntry,
@@ -5004,7 +5005,7 @@
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="13" height="10" rx="1.6"/><path d="M8.5 14.5V18M5 18h7"/><rect x="17.5" y="9" width="4.5" height="9" rx="1"/></svg>
         </button>
-        <button class="btn sm developBtn" class:on={develop.open && (viewMode === "loupe" || viewerOn)} disabled={inTrashFolder || !currentDir} aria-pressed={develop.open} onclick={() => { if (develop.open && viewMode !== "loupe" && !viewerOn) setView("loupe"); else toggleDevelop(); }} title="Develop (E): Auto, looks, light and colour for photos">
+        <button class="btn sm developBtn" class:on={developShown} disabled={inTrashFolder || !currentDir} aria-pressed={developShown} onclick={toggleDevelop} title="Develop (E): Auto, looks, light and colour for photos">
           <svg class="btn-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>
           <span class="actionText">Develop</span>
         </button>
@@ -5459,7 +5460,7 @@
                 <DevelopMenu
                   photos={developTargets}
                   example={isPhoto(active) && !active.missing ? active : developTargets[0]}
-                  onopen={() => { closeAllPopovers(); if (!isPhoto(active)) activatePath(developTargets[0].path); if (!develop.open) toggleDevelop(); else setView("loupe"); }}
+                  onopen={() => { closeAllPopovers(); if (!isPhoto(active)) activatePath(developTargets[0].path); if (!developShown) toggleDevelop(); }}
                   onexport={() => openExport(developTargets)}
                   onclose={closeAllPopovers}
                 />
@@ -5572,7 +5573,7 @@
     {/if}
   </main>
 
-  {#if develop.open && !inTrashFolder && fsMode !== 2 && (viewMode === "loupe" || viewerOn)}
+  {#if developShown && fsMode !== 2}
     <DevelopPanel item={active} targets={developTargets} onclose={toggleDevelop} onedit={() => void toEdit()} onexport={() => openExport(developTargets)} />
   {/if}
 
