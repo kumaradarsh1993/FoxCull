@@ -84,6 +84,7 @@ codesign --verify --deep --strict --verbose=2 /Applications/FoxCull.app
 
 | Doc | What it is |
 |---|---|
+| `THETA_MEMORY.md` | **The project from 200 feet.** Turns and decisions, plus two tables: every question the owner raised with how sure the answer is, and the assumptions that turned out wrong. Read before reopening a question; add to it when the direction changes. |
 | `docs/PROJECT-LOG.md` | **Start here if you are new.** Append-only, plain-language story of how the app evolved: what the owner asked for, what broke, what was decided and why. Not a diff — that's `docs/changes/`. |
 | `CLAUDE_CODE_HANDOVER.md` | **Authoritative current state of the world.** Newest dated section first. Its "end of day" sections also carry the owner's working preferences and the releases table, so a new machine has continuity without local Claude memory. |
 | `docs/UX-AUDIT-2026-10.md` | The October 2026 UI/UX audit: measured problems, the six themes, the design-system numbers (type, radii, sizes, motion) and every finding with the nightly that addressed it. Read before changing how anything looks. |
