@@ -60,7 +60,9 @@
 
   let trouble = $derived(
     develop.failed
-      ? `This photo can't be opened: ${develop.failed}`
+      ? /os error [23]\b|no such file/i.test(develop.failed)
+        ? "This photo isn't there any more. It was moved or renamed, or its drive is unplugged."
+        : `This photo can't be opened: ${plain(develop.failed)}`
       : develop.saveError
         ? `Not saved: ${develop.saveError}`
         : null,

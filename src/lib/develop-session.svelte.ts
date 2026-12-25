@@ -367,7 +367,10 @@ class DevelopSession {
       this.stripFor = key;
       this.strip = got;
     } catch {
-      /* the photo says why it can't be read */
+      // The photo itself says why. The looks must not go on showing the last one.
+      if (mine !== this.stripAsk) return;
+      this.stripFor = "";
+      this.strip = [];
     }
   }
 

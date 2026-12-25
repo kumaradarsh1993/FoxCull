@@ -54,3 +54,37 @@ easy to put on. Light and fast, never bulky.
   made from their own data are marked.
 - **Untouched JPEGs are left out** of a full-size export beside the originals: it would only
   make a second copy.
+
+## Checked in the real app (Windows, test build, 43 copied files)
+
+26 RAWs (24 good ones, one damaged, one in Nikon's high efficiency format), 15 JPEGs, a
+panorama and a video. The laptop was also building other things (CPU 13 to 98 %), so the
+times are not those of a quiet machine.
+
+| What | Result |
+|---|---|
+| Slider move to picture, laptop size (1061 px) | median 44 ms, slowest 156 ms |
+| The same at the 4K screen's size (1586 px) | **median 82 to 89 ms**, slowest 166 ms: over the 60 ms target |
+| Next photo, already prepared | 13 to 26 ms |
+| One photo a second through the lot, final picture | median 51 ms, 9 of 10 within 243 ms, slowest 1.0 s |
+| Arrow key held for 30 photos, then let go | final picture after 2.1 s |
+| A RAW opened with nothing prepared | 0.7 to 0.9 s |
+| 100 % (24 megapixels) | 2.6 s |
+| Auto on 42 photos | 19 s |
+| Full-size export of 42 photos | 100 s, 687 MB became 243 MB (the sheet had said 271) |
+| Memory, app alone / with the web view | 103 / 837 MB before, 118 / 838 after 40 photos, 426 / 1104 during the export |
+
+- The whole flow: select all, Auto, step through, change two, export with "mark as rejected",
+  "Show the rejected RAWs". 24 RAWs were marked; the damaged one and the high efficiency one
+  were kept back and named. All 26 JPEGs from RAWs opened, with date taken and colour profile.
+- Saved when moving on at once and when closing at once; undo takes back both.
+- A photo that disappears says so and its looks go blank; the next one works.
+- Second window: follows the sliders, keeps the developed picture after the panel closes.
+- Locked folder: the sheet offers only "Another folder".
+- Graphite, Daylight and Paper; 1920x950 and 2560x1300 at 150 %.
+
+Not checked: macOS, a library of thousands, two real monitors (one was connected, so the second
+screen opened as a window), a drive that is truly read-only (a locked folder stood in for it).
+
+Older behaviour worth knowing: when a drive can't be written to, FoxCull works with a separate,
+empty catalog, so ratings and develop settings look gone. They were back once it was unlocked.
