@@ -9,15 +9,23 @@
 //
 // Saves go one after another: two marks on one photo must not arrive in the
 // wrong order, and a second try must not undo a later mark.
+//
+// Not only marks: Develop settings, in and out points, stacks taken apart and
+// event covers are saved here too. Each kind says with `on` how it goes back.
 
 import { api } from "$lib/api";
 import type { MediaItem } from "$lib/types";
 
-export type Field = "rating" | "label" | "flag" | "tags" | "events";
-type Value = MediaItem[Field];
+export type Mark = "rating" | "label" | "flag" | "tags" | "events";
+export type Field = Mark | "develop" | "segments" | "apart" | "cover";
+type Value = unknown;
+
+/** What a line about unsaved changes calls them. */
+const KINDS: Partial<Record<Field, "edits" | "cuts" | "stacks" | "cover">> = { develop: "edits", segments: "cuts", apart: "stacks", cover: "cover" };
+export type Kind = "marks" | "edits" | "cuts" | "stacks" | "cover" | "changes";
 
 /** A photo, as far as saving goes. */
-export type Marked = { path: string } & { [F in Field]?: MediaItem[F] };
+export type Marked = { path: string } & { [F in Mark]?: MediaItem[F] };
 export interface Shown {
   path: string;
   field: Field;
@@ -41,15 +49,21 @@ const QUIET_MS = 5000;
 const PAUSES = [300, 700, 1500, 2500];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const copy = <T extends Value>(v: T): T => (Array.isArray(v) ? ([...v] as T) : v);
+const copy = <T>(v: T): T => (Array.isArray(v) ? ([...v] as T) : v);
 
 export class Saves {
   /** Marks that couldn't be saved and were taken back: how many files, and why
    *  ("Drive E: isn't connected"). Null when all is well. */
-  trouble = $state<{ files: number; why: string; trying: boolean } | null>(null);
-  /** Puts values on the photos on screen, as far as they are there. Set by the
+  trouble = $state<{ what: Kind; files: number; why: string; trying: boolean } | null>(null);
+  /** Puts marks on the photos on screen, as far as they are there. Set by the
    *  library. */
   show: (to: Shown[]) => void = () => {};
+  /** Called after something was taken back, and is on screen as it was. */
+  tookBack: (to: Shown[]) => void = () => {};
+  /** The open drive takes nothing (and he has been told). Set by the library. */
+  blocked: () => boolean = () => false;
+  /** How the other kinds go back on screen. */
+  private shows = new Map<Field, (to: Shown[]) => void>();
   /** The drive that is open. */
   root: () => string = () => "";
 
@@ -62,16 +76,54 @@ export class Saves {
 
   /** Save what was just changed on `items`. `was`: what they had before. Answers
    *  whether it was saved; if not, it has been taken back on screen. */
-  add(field: Field, items: Marked[], was: Value[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
-    if (!items.length) return Promise.resolve(true);
+  add(field: Mark, items: Marked[], was: Value[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
+    return this.put(field, items.map((i) => i.path), items.map((i) => i[field]), was, run);
+  }
+
+  /** The same for any kind of change: `want` and `was` go with `paths`. */
+  put(field: Field, paths: string[], want: Value[], was: Value[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
+    if (!paths.length) return Promise.resolve(true);
+    if (this.blocked()) {
+      this.takeBack(paths.map((path, i) => ({ path, field, value: copy(was[i]) })));
+      return Promise.resolve(false);
+    }
     return new Promise((done) => {
-      items.forEach((it, i) => {
-        const k = this.key(field, it.path);
+      paths.forEach((p, i) => {
+        const k = this.key(field, p);
         if (!this.saved.has(k)) this.saved.set(k, copy(was[i]));
       });
-      this.queue.push({ field, root: this.root(), paths: items.map((i) => i.path), want: items.map((i) => copy(i[field] as Value)), run, done });
+      this.queue.push({ field, root: this.root(), paths: [...paths], want: want.map(copy), run, done });
       this.go();
     });
+  }
+
+  /** How changes of this kind are put back on screen (null: nobody shows them). */
+  on(field: Field, show: ((to: Shown[]) => void) | null) {
+    if (show) this.shows.set(field, show);
+    else this.shows.delete(field);
+  }
+  private tell(all: Shown[]) {
+    const marks = all.filter((s) => !(s.field in KINDS));
+    if (marks.length) this.show(marks);
+    for (const [field, show] of this.shows) {
+      const mine = all.filter((s) => s.field === field);
+      if (mine.length) show(mine);
+    }
+  }
+  private takeBack(all: Shown[]) {
+    this.tell(all);
+    this.tookBack(all);
+  }
+
+  /** What this file will have when everything on its way is saved. Undefined:
+   *  nothing is, so the catalog has the last word. */
+  coming(field: Field, path: string): Value | undefined {
+    for (let n = this.queue.length - 1; n >= 0; n--) {
+      const o = this.queue[n];
+      const at = o.field === field ? o.paths.indexOf(path) : -1;
+      if (at >= 0) return copy(o.want[at]);
+    }
+    return undefined;
   }
 
   /** Everything on its way is saved, or was given up. Before another drive's
@@ -99,7 +151,7 @@ export class Saves {
       }
       return new Promise<boolean>((done) => this.queue.push({ ...o, done }));
     });
-    this.show(mine.flatMap((o) => o.paths.map((path, i) => ({ path, field: o.field, value: copy(o.want[i]) }))));
+    this.tell(mine.flatMap((o) => o.paths.map((path, i) => ({ path, field: o.field, value: copy(o.want[i]) }))));
     this.go();
     await Promise.all(all);
     if (this.trouble) this.trouble.trying = false;
@@ -121,6 +173,10 @@ export class Saves {
   }
   private count() {
     return new Set(this.failed.flatMap((o) => o.paths)).size;
+  }
+  private what(): Kind {
+    const kinds = new Set(this.failed.map((o) => KINDS[o.field] ?? "marks"));
+    return kinds.size === 1 ? [...kinds][0] : "changes";
   }
 
   private go() {
@@ -147,7 +203,7 @@ export class Saves {
         });
         this.failed = this.failed.filter((f) => f.paths.length);
         if (this.trouble && !this.trouble.trying) {
-          if (this.failed.length) this.trouble.files = this.count();
+          if (this.failed.length) Object.assign(this.trouble, { files: this.count(), what: this.what() });
           else this.forget();
         }
         op.done(true);
@@ -164,9 +220,9 @@ export class Saves {
           back.set(k, { path, field: o.field, value: copy(value) });
         }
       }
-      this.show([...back.values()]);
+      this.takeBack([...back.values()]);
       this.failed.push(...lost);
-      this.trouble = { files: this.count(), why, trying: false };
+      this.trouble = { what: this.what(), files: this.count(), why, trying: false };
       for (const o of lost) o.done(false);
     }
     this.saved.clear();

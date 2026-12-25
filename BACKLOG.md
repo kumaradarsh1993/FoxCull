@@ -28,7 +28,7 @@ Priorities: **P0** do next · **P1** high value soon · **P2** scheduled ·
 
 ## P1 — high value
 
-- [ ] **ffmpeg outlives the app.** Closing FoxCull while it converts a clip or
+- [x] **ffmpeg outlives the app.** (Done 25 December 2026, `procs.rs`.) Closing FoxCull while it converts a clip or
       builds a poster leaves ffmpeg running to the end, and its result is thrown
       away. End the children on exit (a Windows job object for ffmpeg only, so
       players opened from FoxCull stay).

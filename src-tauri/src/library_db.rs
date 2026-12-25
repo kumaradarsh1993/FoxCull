@@ -153,8 +153,14 @@ impl Catalog {
         rows.map(|it| it.flatten().collect()).unwrap_or_default()
     }
 
-    pub fn set_apart(&self, rels: &[String], on: bool) {
-        self.for_each(if on { "INSERT OR IGNORE INTO apart(rel) VALUES(?1)" } else { "DELETE FROM apart WHERE rel = ?1" }, rels);
+    pub fn set_apart(&self, rels: &[String], on: bool) -> rusqlite::Result<()> {
+        let sql = if on { "INSERT OR IGNORE INTO apart(rel) VALUES(?1)" } else { "DELETE FROM apart WHERE rel = ?1" };
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for rel in rels {
+            tx.execute(sql, params![rel])?;
+        }
+        tx.commit()
     }
 
     // ── cameras ─────────────────────────────────────────────────────────────
@@ -352,11 +358,11 @@ mod tests {
     #[test]
     fn a_file_taken_out_of_its_stack_stays_out() {
         let c = temp("apart");
-        c.set_apart(&["a/1.NEF".into(), "a/1.JPG".into()], true);
+        c.set_apart(&["a/1.NEF".into(), "a/1.JPG".into()], true).unwrap();
         c.move_media_entries(&[("a/1.NEF".into(), "b/1.NEF".into())]).unwrap();
         c.forget(&["a/1.JPG".into()]);
         assert_eq!(c.apart_all(), HashSet::from(["b/1.NEF".to_string()]));
-        c.set_apart(&["b/1.NEF".into()], false);
+        c.set_apart(&["b/1.NEF".into()], false).unwrap();
         assert!(c.apart_all().is_empty());
     }
 

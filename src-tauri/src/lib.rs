@@ -19,6 +19,7 @@ pub mod faces;
 mod films;
 mod folders;
 mod icc;
+mod jobs;
 mod library;
 mod library_db;
 mod removed;
@@ -198,7 +199,14 @@ pub fn run() {
             updates::update_status,
             updates::download_and_install,
             commands::set_library_root,
+            commands::merge_again,
+            jobs::work_running,
+            jobs::out_of_the_way,
+            jobs::look_at_me,
+            jobs::pause_job,
+            jobs::drive_state,
             away::catalog_trouble,
+            away::bring_marks_home,
             commands::list_drives,
             commands::list_tree,
             commands::set_scan_excludes,

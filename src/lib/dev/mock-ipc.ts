@@ -302,6 +302,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     on_drive: true,
     writable: true,
     marks: "drive",
+    left_here: 0,
   }),
   set_apart: (a) => {
     for (const p of a.paths as string[]) a.apart ? apart.add(p) : apart.delete(p);

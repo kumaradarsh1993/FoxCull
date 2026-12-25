@@ -551,6 +551,21 @@ impl Catalog {
         }
     }
 
+    /// When each file was changed and how large it was, in seconds and bytes, as
+    /// noted when its date, length or shape was read. Files never read aren't in it.
+    pub fn stamps(&self) -> HashMap<String, (i64, i64)> {
+        let conn = self.conn.lock();
+        let read = || -> rusqlite::Result<HashMap<String, (i64, i64)>> {
+            let mut st = conn.prepare(
+                "SELECT rel, mtime, size FROM shapes UNION ALL SELECT rel, mtime, size FROM durations
+                 UNION ALL SELECT rel, mtime, size FROM captures",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            rows.collect()
+        };
+        read().unwrap_or_default()
+    }
+
     /// Replace the whole missing set with `rels`, preserving the `since`
     /// timestamp of entries that were already flagged.
     pub fn set_missing(&self, rels: &[String]) -> rusqlite::Result<()> {
@@ -749,24 +764,12 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn get_video_segments(&self, rel: &str) -> Vec<VideoSegment> {
+    /// An error is not "none": what is shown here is written back as a whole.
+    pub fn get_video_segments(&self, rel: &str) -> rusqlite::Result<Vec<VideoSegment>> {
         let conn = self.conn.lock();
-        let mut stmt = match conn
-            .prepare("SELECT in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")
-        {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params![rel], |r| {
-            Ok(VideoSegment {
-                in_s: r.get(0)?,
-                out_s: r.get(1)?,
-            })
-        });
-        match rows {
-            Ok(it) => it.flatten().collect(),
-            Err(_) => Vec::new(),
-        }
+        let mut stmt = conn.prepare("SELECT in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")?;
+        let rows = stmt.query_map(params![rel], |r| Ok(VideoSegment { in_s: r.get(0)?, out_s: r.get(1)? }))?;
+        rows.collect()
     }
 
     pub fn set_video_segments(&self, rel: &str, segments: &[VideoSegment]) -> rusqlite::Result<()> {

@@ -105,6 +105,8 @@ pub struct PhotosOutcome {
     /// Not photos (videos).
     pub skipped: usize,
     pub cancelled: bool,
+    /// A drive that is full or gone ended it: what happened and what to do.
+    pub stopped_by: Option<String>,
     pub bytes: u64,
     pub original_bytes: u64,
 }
@@ -157,7 +159,8 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
     let out = Mutex::new(PhotosOutcome::default());
     let done = AtomicUsize::new(0);
     side_by_side(photos, |path| {
-        if stop.load(Ordering::SeqCst) {
+        crate::procs::hold(job, &stop);
+        if stop.load(Ordering::SeqCst) || out.lock().stopped_by.is_some() {
             return;
         }
         let src = Path::new(path);
@@ -178,6 +181,13 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
             Ok(None) => return, // stopped half way
             Err(reason) => {
                 crate::log::line(&format!("EXPORT-FAIL {path:?}: {reason}"));
+                // What the decoder says is for the log.
+                let reason = if reason.contains("decoding") { "it can't be read: the file is damaged, or isn't a photo".into() } else { reason };
+                let to = o.folder.as_deref().filter(|_| o.place == Place::Folder).map_or(src, Path::new);
+                if let Some(why) = crate::jobs::drive_fault(&reason, src, to) {
+                    out.lock().stopped_by = Some(why);
+                    return;
+                }
                 out.lock().failed.push(Failed { path: path.clone(), reason });
             }
         }
@@ -187,22 +197,32 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
     let mut out = out.into_inner();
     out.cancelled = stop.load(Ordering::SeqCst);
     job_finished(job, &stop);
+    crate::procs::set_paused(job, false);
     let done = done.into_inner() as u64;
-    match out.failed.first() {
-        _ if out.cancelled => tell(done, "cancelled", Some(format!("{} of {total} were exported before that", out.made.len()))),
-        None => tell(done, "done", None),
-        Some(f) => emit_job(
-            app,
-            Activity {
-                id: job.to_string(),
-                label: if total == 1 { "The photo couldn't be exported".into() } else { format!("{} of {total} photos couldn't be exported", out.failed.len()) },
-                done,
-                total,
-                state: "error".into(),
-                detail: Some(f.reason.clone()),
-                ..Default::default()
-            },
-        ),
+    if let Some(why) = &out.stopped_by {
+        let detail = Some(format!("{why} {} of {total} are done.", out.made.len()));
+        emit_job(app, Activity { id: job.to_string(), label: "The export stopped half way".into(), done, total, state: "error".into(), detail, ..Default::default() });
+    } else {
+        match out.failed.first() {
+            _ if out.cancelled => tell(done, "cancelled", Some(format!("{} of {total} were exported before that", out.made.len()))),
+            None => {
+                let n = out.made.len();
+                let label = format!("Exported {n} photo{}", if n == 1 { "" } else { "s" });
+                emit_job(app, Activity { id: job.to_string(), label, done, total, state: "done".into(), ..Default::default() })
+            }
+            Some(f) => emit_job(
+                app,
+                Activity {
+                    id: job.to_string(),
+                    label: if total == 1 { "The photo couldn't be exported".into() } else { format!("{} of {total} photos couldn't be exported", out.failed.len()) },
+                    done,
+                    total,
+                    state: "error".into(),
+                    detail: Some(format!("{}: {}", Path::new(&f.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), f.reason)),
+                    ..Default::default()
+                },
+            ),
+        }
     }
     crate::log::line(&format!(
         "EXPORT photos={} made={} copied={} from-preview={} failed={} bytes={} of {}",
