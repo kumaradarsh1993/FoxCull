@@ -125,6 +125,7 @@
   const SEP = 5;
   const EDGE = 10; // how much of a clip's end pulls it
   const SIDE = 48; // this near a side the timeline moves along
+  const STRAIGHT = 6; // a hand going straight up or down wavers this much
 
   let view = $state<HTMLDivElement | null>(null);
   let viewW = $state(0);
@@ -244,7 +245,7 @@
     const [nv, na] = [edit.video.length, edit.audio.length];
     const room = Math.max(120, viewH - RULER - 2 * NEW - SEP);
     const v = Math.max(42, Math.min(112, Math.floor((room * 0.62) / nv)));
-    const a = Math.max(30, Math.min(68, Math.floor((room - v * nv) / na)));
+    const a = Math.max(26, Math.min(68, Math.floor((room - v * nv) / na)));
     return { v, a };
   });
   type Row = { kind: Kind; track: number; y: number; h: number; fresh: boolean };
@@ -468,7 +469,9 @@
     const moved = edges.map((x) => x + by);
     const c = snap ? snapTo(moved, d.targets, scale, d.caught, home) : { d: 0, caught: null };
     d.caught = c.caught;
-    return c.caught ? by + c.d : onFrame(by, fps);
+    if (c.caught) return by + c.d;
+    // Straight up or down to another track: the time stays what it was.
+    return d.mode === "move" && d.over !== d.track && Math.abs(by) * scale < STRAIGHT ? 0 : onFrame(by, fps);
   }
 
   function move(e: PointerEvent) {
@@ -680,6 +683,7 @@
   let after = $derived(plan?.next ?? landing?.next ?? null);
   let makesRoom = $derived(!!after && (plan?.m.aside || landing?.at.aside));
   let base = $derived(makesRoom && after ? after : edit);
+  let ends = $derived(filmLength(after ?? edit));
   let hits = $derived(plan?.hits ?? landing?.hits ?? []);
   const itemsOn = <K extends Kind>(kind: K, track: number) => {
     const items = (base[kind][track]?.items ?? []) as (Clip | Sound)[];
@@ -712,13 +716,19 @@
     }
     return out;
   }
-  /** Its loudness as a filled outline, only what is in sight. */
+  /** Its loudness as a filled outline, only what is in sight. Drawn once for each
+   *  piece of 400 px: in a drag of twenty clips it is asked for at every move. */
+  const drawn = new Map<string, string>();
   function outline(s: Sound, w: number, h: number): string {
     const b = waves[s.path];
     if (!b?.wave.length) return "";
-    const x0 = Math.max(0, Math.floor((scrollX - HEAD - s.start * scale - 160) / 2) * 2);
-    const x1 = Math.min(w, scrollX + viewW - HEAD - s.start * scale + 160);
+    const from = scrollX - HEAD - s.start * scale;
+    const x0 = Math.max(0, Math.floor((from - 160) / 400) * 400);
+    const x1 = Math.min(w, Math.ceil((from + viewW + 160) / 400) * 400);
     if (x1 <= x0) return "";
+    const key = [s.path, s.inS, s.volume, scale, w, h, x0, x1].join();
+    const had = drawn.get(key);
+    if (had != null) return had;
     const top: string[] = [];
     const low: string[] = [];
     const mid = h / 2;
@@ -732,7 +742,10 @@
       top.push(`${x},${(mid - y).toFixed(1)}`);
       low.unshift(`${x},${(mid + y).toFixed(1)}`);
     }
-    return `M${top.join("L")}L${low.join("L")}Z`;
+    const d = `M${top.join("L")}L${low.join("L")}Z`;
+    if (drawn.size > 500) drawn.clear();
+    drawn.set(key, d);
+    return d;
   }
   const stem = (n: string) => n.replace(/\.[^.]+$/, "");
 </script>
@@ -746,13 +759,13 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="piece {kind}"
-    class:on={ghost || sel.has(c.id)}
+    class:on={ghost || (sel.has(c.id) && !landing)}
     class:ghost
     class:left={!ghost && !makesRoom && held.has(c.id)}
     class:gone={lost}
     class:short={h < 30}
     data-id={c.id}
-    style="left:{HEAD + c.start * scale}px; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - film) * scale)}px` : ''}"
+    style="left:{HEAD + c.start * scale}px; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - ends) * scale)}px` : ''}"
     role="button"
     tabindex="-1"
     onpointerdown={(e) => down(e, kind, c.id, "move")}
@@ -770,10 +783,11 @@
       <svg class="wave" width={w} height={h - 2} aria-hidden="true"><path d={outline(c as Sound, w, h - 2)} /></svg>
     {/if}
     {#if lost}<span class="lost">{w > 100 ? "Not connected" : "?"}</span>{/if}
-    {#if w > 46 && h > 26}
+    <!-- A clip's own sound says nothing its picture doesn't say already. -->
+    {#if kind === "video" && w > 46 && h > 26 && !ghost}
       <span class="tag">{len(lengthOf(c))}{#if why}<b aria-label="Differs from most of the film">≠</b>{/if}</span>
     {/if}
-    {#if w > 110 && (h > 44 || !(w > 46 && h > 26))}<span class="file">{stem(c.name)}</span>{/if}
+    {#if w > 90 && (kind === "video" ? h > 40 : !c.link)}<span class="file">{stem(c.name)}</span>{/if}
     <span class="edge l" role="presentation" onpointerdown={(e) => down(e, kind, c.id, "in")}></span>
     <span class="edge r" role="presentation" onpointerdown={(e) => down(e, kind, c.id, "out")}></span>
     {#if off && !ghost}
@@ -872,7 +886,7 @@
   </div>
 </div>
 {#if said?.lines.length}
-  <div class="said" class:stop={said.stop} style="left:{said.x}px; top:{said.y}px" role="status">{#each said.lines as l, i (i)}<span>{l}</span>{/each}</div>
+  <div class="said" class:stop={said.stop} class:flip={said.x > innerWidth - 260} style="left:{said.x}px; top:{said.y}px" role="status">{#each said.lines as l, i (i)}<span>{l}</span>{/each}</div>
 {/if}
 
 <style>
@@ -980,9 +994,7 @@
   }
   .tag { bottom: 4px; }
   .file { top: 4px; }
-  .audio .tag, .audio .file { background: none; padding: 0; left: 9px; color: var(--text); text-shadow: 0 0 3px var(--bg-elev), 0 0 3px var(--bg-elev); }
-  .audio .tag { bottom: 2px; color: var(--text-dim); }
-  .audio .file { top: 2px; }
+  .audio .file { top: 3px; }
   .tag b { margin-left: 4px; color: #ffd27a; font-weight: var(--fw-semibold); }
   .lost { position: absolute; z-index: 2; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 2px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.7); color: #fff; font-size: var(--fs-sm); white-space: nowrap; pointer-events: none; }
   .slip { position: absolute; z-index: 5; right: calc(var(--edge) + 3px); top: 4px; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--reject); color: #1a0505; font-size: var(--fs-xs); font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; cursor: pointer; }
@@ -993,16 +1005,17 @@
   .edge::after { content: ""; position: absolute; top: 50%; left: 50%; width: 3px; height: 20px; max-height: 60%; transform: translate(-50%, -50%); border-radius: 2px; background: #fff; box-shadow: 0 0 2px rgba(0, 0, 0, 0.7); opacity: 0; }
   .piece:hover .edge::after { opacity: 0.55; }
   .edge:hover::after { opacity: 1 !important; width: 4px; }
-  .razor .edge { pointer-events: none; }
+  .razor .edge { display: none; }
   .busy .edge::after { opacity: 0 !important; }
 
-  /* What a drop would cut away. */
+  /* What a drop would cut away: over the lower part, so that what is carried
+     still shows above it. */
   .hit {
     position: absolute;
     z-index: 5;
-    top: 1px;
+    top: 56%;
     bottom: 1px;
-    border-radius: 3px;
+    border-radius: 0 0 4px 4px;
     border: 1px solid var(--reject);
     background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--reject) 62%, transparent) 0 5px, rgba(0, 0, 0, 0.45) 5px 10px);
     pointer-events: none;
@@ -1032,6 +1045,7 @@
     white-space: pre;
     pointer-events: none;
   }
+  .said.flip { transform: translate(calc(-100% - 14px), -100%) translateY(-12px); }
   .said span + span { color: #c9ccd3; }
   .said.stop span:last-child { color: #ffb4a8; }
 </style>

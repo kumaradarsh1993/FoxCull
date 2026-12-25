@@ -4,6 +4,9 @@
 2026-10-04; `edit-window-rework.md` stays the owner's spec for how clips arrive
 (library is the picker, in/out ranges become segments, drag, copy and paste).
 
+**Since 2026-12-25 the timeline is another one: free tracks, see `edit-tracks.md`.**
+What this page says about the line of clips, covers and songs is history.
+
 The owner asked for Edit to be rethought "bottoms up, fundamentally". The old
 window looked fine. What was wrong was underneath: it showed one thing and
 exported another.

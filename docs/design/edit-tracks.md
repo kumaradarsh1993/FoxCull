@@ -112,6 +112,10 @@ out the black: times with no picture on any track.
 - What is dragged is drawn where it will land, on that track, at that time; where
   it came from stays, faint. Nothing else moves until you let go, except with
   Ctrl, when the others show how they make room.
+- What it would cut away is hatched red, exactly as long as it is, and the hint by
+  the pointer says how much of which clip.
+- Straight up or down to another track, the time stays what it was: a hand wavers
+  by up to 6 px, and that isn't a move.
 - Within 48 px of the sides the timeline scrolls, faster the nearer.
 - The zoom changes only when you ask, and when clips come into a film that was
   showing whole. Never after a trim, a move or a delete.
@@ -125,6 +129,13 @@ a moment before their cut. A sound that lies whole under its own picture is play
 by that picture's element (exactly in step, nothing extra to load); any other has
 an element of its own. The computer's clock is the clock, the elements follow; it
 waits for a picture that isn't there yet.
+
+**Loud on loud:** a song mastered to the brim over the wind in a microphone adds up
+to more than there is. In the window and in the export the sum goes through the
+same limiter (never over 0.97, 5 ms to turn down, 80 ms to come back), so it is
+turned down for a moment instead of crackling. `static/limiter.js` and ffmpeg's
+`alimiter`; `scripts/check-limiter.mjs` compares the two. A film with only one
+sound isn't touched by the export at all.
 
 ## Export
 

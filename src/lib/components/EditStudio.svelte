@@ -245,7 +245,8 @@
   let strips = $state<Record<string, FilmstripInfo | null>>({});
   /** Songs: how loud, and where the beats are. */
   let songs = $state<Record<string, BeatInfo | null>>({});
-  /** How loud every file with sound in the film is. */
+  /** How loud every file with sound in the film is. (Typed arrays: a plain one
+   *  would be watched number by number, and drawing it reads thousands.) */
   let waves = $state<Record<string, Outline | null>>({});
   /** Files that aren't where they were, and files that are but can't be used. */
   let gone = $state.raw<Set<string>>(new Set());
@@ -455,7 +456,9 @@
           void locate(p);
           films
             .wave(p)
-            .then((w) => (waves[p] = { wave: w.wave, rate: w.wave_rate, top: 100 }))
+            .then((w) => {
+              waves[p] = { wave: Uint8Array.from(w.wave), rate: w.wave_rate, top: 100 };
+            })
             .catch(() => {}); // it plays without a picture of it
           continue;
         }
@@ -463,7 +466,7 @@
           .analyzeBeats(p)
           .then((b) => {
             songs[p] = b;
-            waves[p] = { wave: b.wave, rate: b.wave_rate, top: 1, beats: b.major };
+            waves[p] = { wave: Float32Array.from(b.wave), rate: b.wave_rate, top: 1, beats: b.major };
             urls[p] = api.fileSrc(p);
           })
           .catch((e) => {
