@@ -45,3 +45,22 @@ the lines above, by what is so.
 - **`libraries/<drive>/catalog.sqlite` on this computer is never deleted.** An earlier FoxCull may have kept
   marks there; the log says so when that drive is opened.
 - `migrate_recycle` removed the old folder even when a file couldn't be moved out of it. It stays now.
+
+## Tested in the real app (Windows, on copies, on its own desktop)
+
+| Case | Result |
+|---|---|
+| Catalog locked for 3 s by another program, a photo marked 5 meanwhile | Saved once it is free; no message |
+| Locked for longer, two photos marked | After 5.5 s both marks go back, the line says why; Try again saved both |
+| A folder that can't be written to, with its own catalog | Its 3 stars show; 5 and X do nothing; the catalog and its `-wal` are the same to the byte |
+| The same without a catalog of its own | Opens; marks are kept on this computer and the line says so; nothing is written there |
+| Ctrl+Z 1.2 s into a delete of 6 large clips; at once; and with 8 of 76 gone | All files back, still rejected, stars kept |
+| One unreadable photo among two exported | "1 of 2 photos couldn't be exported" |
+| A merge stopped; FoxCull quit during one; FoxCull ended by force during one | No film, no part left (after the force: removed at the next start), no ffmpeg left |
+| A merge of 1.4 GB to the end | Under its real name only when whole; plays to the end |
+| Two photos moved within the drive and back | Marks went along both ways |
+| A folder on `C:` | Takes marks, no line |
+
+**How it was simulated:** the folder that can't be written to is a normal one with writing denied, reached through a
+`subst` drive, not a card with its lock on. A drive that is pulled out or full wasn't tried with a real one.
+macOS wasn't tried at all.
