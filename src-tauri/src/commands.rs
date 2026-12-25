@@ -4995,6 +4995,20 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Reachable by Pause (a merge) and by Quit (kill it, delete `dest`).
     let token = crate::procs::register(&child, Some(dest), w.job == "merge");
+    // Stop works at once, also while ffmpeg says nothing: a drive that went
+    // away can hold it for a minute.
+    let over = Arc::new(AtomicBool::new(false));
+    if let Some(stop) = w.flag.clone() {
+        let over = over.clone();
+        std::thread::spawn(move || {
+            while !over.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
+                    return crate::procs::kill(token);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
+    }
     let stderr_thread = child.stderr.take().map(|mut err| {
         std::thread::spawn(move || {
             use std::io::Read;
@@ -5032,6 +5046,7 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
         }
     }
     let status = child.wait();
+    over.store(true, Ordering::SeqCst);
     crate::procs::unregister(token);
     let status = status.map_err(|e| e.to_string())?;
     let err_text = stderr_thread
@@ -5759,7 +5774,7 @@ pub async fn edit_export(
         s.path = p.to_string_lossy().to_string();
     }
     if let Some(dest) = &mut req.destination {
-        let p = canonical_dir(Path::new(dest))?;
+        let p = canonical_dir(Path::new(dest)).map_err(|_| format!("The folder {} isn't there any more. Choose another one.", file_label(dest)))?;
         *dest = p.to_string_lossy().to_string();
     }
     let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;

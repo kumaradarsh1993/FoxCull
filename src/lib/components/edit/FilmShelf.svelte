@@ -43,6 +43,8 @@
     const name = n?.name.trim();
     if (keep && n && name && name !== films.find((f) => f.id === n.id)?.name) onrename(n.id, name);
   }
+  // "autofocus" counts once for a page, so it did nothing here.
+  const take = (el: HTMLInputElement) => el.focus();
   /** Once the menu is gone: it hands the focus back as it closes. */
   async function rename(f: FilmHead) {
     await tick();
@@ -101,8 +103,7 @@
               {#if naming?.id !== f.id}<strong title={f.name}>{f.name}</strong>{/if}
             </button>
             {#if naming?.id === f.id}
-              <!-- svelte-ignore a11y_autofocus -->
-              <input type="text" bind:value={naming.name} autofocus spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => named(true)} onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") named(true); else if (e.key === "Escape") named(false); }} />
+              <input type="text" bind:value={naming.name} use:take spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => named(true)} onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") named(true); else if (e.key === "Escape") named(false); }} />
             {/if}
             <span class="sub">{f.clips} clip{f.clips === 1 ? "" : "s"} · {ago(f.edited)}</span>
             <button class="more" onclick={(e) => void openMenu(e, f)} title="More" aria-label="More about {f.name}"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" /><circle cx="12" cy="12" r="1.4" /><circle cx="18" cy="12" r="1.4" /></svg></button>

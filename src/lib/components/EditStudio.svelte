@@ -772,6 +772,7 @@
   let aspect = $derived(frameAspect(edit, probes));
   // ── its name ────────────────────────────────────────────────────────────
   let naming = $state<string | null>(null);
+  const take = (el: HTMLInputElement) => el.focus();
   function nameDone(keep: boolean) {
     const n = naming?.trim();
     naming = null;
@@ -806,8 +807,7 @@
     <div class="ttl">
       <button class="ib" onclick={onfilms} title="All films (this one is kept as it is)" aria-label="All films"><svg viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5" /></svg></button>
       {#if naming != null}
-        <!-- svelte-ignore a11y_autofocus -->
-        <input class="name" type="text" bind:value={naming} autofocus spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => nameDone(true)} onkeydown={(e) => { if (e.key === "Enter") nameDone(true); else if (e.key === "Escape") nameDone(false); }} />
+        <input class="name" type="text" bind:value={naming} use:take spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => nameDone(true)} onkeydown={(e) => { if (e.key === "Enter") nameDone(true); else if (e.key === "Escape") nameDone(false); }} />
       {:else}
         <button class="name" onclick={() => (naming = name)} title="Rename the film">{name}</button>
         <span>{empty ? "Nothing in it yet" : `${edit.clips.length} clip${edit.clips.length === 1 ? "" : "s"} · ${runtime(film)}`}</span>

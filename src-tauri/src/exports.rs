@@ -179,7 +179,7 @@ fn name(p: &Path) -> String {
 /// "D:" or the folder, for a sentence about a drive.
 fn drive(p: &Path) -> String {
     let s = p.to_string_lossy();
-    match s.as_bytes() {
+    match s.strip_prefix(r"\\?\").unwrap_or(&s).as_bytes() {
         [c, b':', ..] if c.is_ascii_alphabetic() => format!("Drive {}:", (*c as char).to_ascii_uppercase()),
         _ => "The drive you export to".into(),
     }
@@ -275,6 +275,7 @@ mod tests {
         let full = "av_interleaved_write_frame(): No space left on device";
         assert!(why(full, &[h], &dest, None).unwrap().contains("is full"));
         assert!(why("odd", &[h], &dest, Some(1000)).unwrap().contains("is full"));
+        assert_eq!(drive(Path::new(r"\\?\e:\Clips\a.mp4")), "Drive E:");
         assert!(why("odd", &[h], &d.join("no/out.mp4"), None).unwrap().contains("isn't there"));
         assert_eq!(why("Driver does not support", &[h], &dest, Some(1 << 40)), None);
         std::fs::remove_dir_all(&d).unwrap();

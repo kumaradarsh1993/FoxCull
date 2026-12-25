@@ -22,13 +22,14 @@
   let notices = $state<Notice[]>([]);
   let seq = 0;
   /** `about`: one notice at a time about this (copying and pasting, say). */
-  function notify(text: string, o: { warn?: boolean; action?: Action; actions?: Action[]; about?: string } = {}) {
+  function notify(text: string, o: { warn?: boolean; stay?: boolean; action?: Action; actions?: Action[]; about?: string } = {}) {
     const id = ++seq;
     const actions = o.actions ?? (o.action ? [o.action] : []);
     // The same thing said twice is one notice.
     notices = [...notices.filter((n) => n.text !== text && !(o.about && n.about === o.about)), { id, text, warn: !!o.warn, actions, about: o.about }].slice(-4);
-    // Information fades; what the owner should act on stays until closed.
-    if (!o.warn) setTimeout(() => dismiss(id), actions.length ? 15000 : 6000);
+    // Information fades. What the owner should act on stays until closed, and so
+    // does a finished film: it may have taken an hour.
+    if (!o.warn && !o.stay) setTimeout(() => dismiss(id), actions.length ? 15000 : 6000);
   }
   const dismiss = (id: number) => (notices = notices.filter((n) => n.id !== id));
 
@@ -449,7 +450,7 @@
     if (x.path) {
       const path = x.path;
       if (p) learn(p.plan, p.hdr, x.seconds);
-      notify(`Exported ${baseName(path)}${x.reencoded ? "" : ", an exact copy"}.`, { action: { label: "Show in folder", run: () => void api.reveal(path) } });
+      notify(`Exported ${baseName(path)}${x.reencoded ? "" : ", an exact copy"}.`, { stay: true, action: { label: "Show in folder", run: () => void api.reveal(path) } });
     } else if (x.stopped) notify(`Stopped. ${x.name} wasn't exported and nothing was left behind.`);
     else notify(`${x.name} wasn't exported. ${x.error} Nothing was left behind.`, { warn: true });
   }
