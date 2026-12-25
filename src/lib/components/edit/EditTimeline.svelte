@@ -44,6 +44,7 @@
     oncancel,
     onpeek,
     onmenu,
+    onspot,
     ondropclips,
     isclipdrag,
     onaddsong,
@@ -66,7 +67,10 @@
     oncommit: () => void;
     oncancel: () => void;
     onpeek: (at: { clip: Clip; at: number } | null) => void;
-    onmenu: (e: MouseEvent, id: string) => void;
+    /** A right-click on a clip, or on the empty timeline (id null). */
+    onmenu: (e: MouseEvent, id: string | null) => void;
+    /** Where the timeline was clicked last: that is where a paste goes. */
+    onspot: (at: { lane: "film" | "cover"; t: number }) => void;
     ondropclips: (e: DragEvent, at: DropPlace) => void;
     isclipdrag: (e: DragEvent) => boolean;
     onaddsong: () => void;
@@ -118,6 +122,14 @@
     own = null;
     if (view) view.scrollLeft = 0;
   };
+  /** What is in sight, to come back to. */
+  export const sight = () => ({ zoom: own, scroll: view?.scrollLeft ?? 0 });
+  export async function lookAt(v: { zoom: number | null; scroll: number }) {
+    own = v.zoom;
+    await tick();
+    await tick(); // the playhead's own scrolling comes first
+    if (view) view.scrollLeft = v.scroll;
+  }
   /** 0 = the whole film, 1 = as close as it goes. */
   export const zoomLevel = () => Math.log(scale / fit) / Math.log(MAX / fit);
   export const setZoom = (v: number) => void zoomTo(fit * Math.pow(MAX / fit, v), anchor());
@@ -158,11 +170,19 @@
 
   const timeAt = (clientX: number) => (view ? (clientX - view.getBoundingClientRect().left + view.scrollLeft - HEAD) / scale : 0);
 
-  function scrub(e: PointerEvent) {
-    if (e.button !== 0) return;
+  function scrub(e: PointerEvent, lane: "film" | "cover" = "film") {
+    if (e.button !== 0) {
+      // The menu this opens has "Paste here".
+      if (e.button === 2) onspot({ lane, t: Math.max(0, Math.min(film, timeAt(e.clientX))) });
+      return;
+    }
     const el = e.currentTarget as HTMLElement;
     el.setPointerCapture(e.pointerId);
-    const go = (x: number) => onseek(Math.max(0, Math.min(film, timeAt(x))));
+    const go = (x: number) => {
+      const at = Math.max(0, Math.min(film, timeAt(x)));
+      onseek(at);
+      onspot({ lane, t: at });
+    };
     go(e.clientX);
     const mv = (ev: PointerEvent) => go(ev.clientX);
     const end = () => {
@@ -240,6 +260,10 @@
   };
 
   function down(e: PointerEvent, kind: Kind, id: string, mode: Drag["mode"]) {
+    if (e.button === 2) {
+      e.stopPropagation();
+      onspot({ lane: "film", t: timeAt(e.clientX) });
+    }
     if (e.button !== 0) return;
     e.stopPropagation();
     if (mode !== "move" && !sel.has(id)) onselect(new Set([id]));
@@ -380,6 +404,7 @@
     // Show what was clicked, unless it's on screen already.
     const p = [...clips, ...covers].find((x) => x.item.id === d.id);
     if (p && !playing && (t < p.start - 1e-3 || t >= p.end - 1e-3)) onseek(p.start);
+    onspot({ lane: "film", t: timeAt(e.clientX) });
   }
 
   // ── a drop from the library ─────────────────────────────────────────────
@@ -481,13 +506,13 @@
   onwheel={wheel}
   style="--head:{HEAD}px; --clip-h:{clipH}px; --cover-h:{COVER_H}px; --song-h:{SONG_H}px"
 >
-  <div class="canvas" style="width:{width}px">
+  <div class="canvas" style="width:{width}px" oncontextmenu={(e) => onmenu(e, null)}>
     <div class="ruler" onpointerdown={scrub} role="slider" tabindex="-1" aria-label="Move through the film" aria-valuemin={0} aria-valuemax={Math.round(film)} aria-valuenow={Math.round(t)}>
       {#each marks as m (m)}<span style="left:{HEAD + m * scale}px">{clock(m)}</span>{/each}
     </div>
 
     <!-- covers -->
-    <div class="lane cover" class:hot={landing?.lane === "cover" || drag?.over != null} class:none={!covers.length} bind:this={coverLane} onpointerdown={scrub} ondragover={(e) => over(e, "cover")} ondragleave={leave} ondrop={drop}>
+    <div class="lane cover" class:hot={landing?.lane === "cover" || drag?.over != null} class:none={!covers.length} bind:this={coverLane} onpointerdown={(e) => scrub(e, "cover")} ondragover={(e) => over(e, "cover")} ondragleave={leave} ondrop={drop}>
       <span class="name" title="A clip up here covers the ones below. Their sound goes on.">Cover</span>
       {#if !covers.length && !ghost && !empty}<span class="invite">Drop a clip here to show it over the film, with the film's sound going on</span>{/if}
       {#each covers as p (p.item.id)}
@@ -504,7 +529,7 @@
           tabindex="-1"
           onpointerdown={(e) => down(e, "cover", p.item.id, "move")}
           oncontextmenu={(e) => onmenu(e, p.item.id)}
-          title="{p.item.name}{gone.has(p.item.path) ? '\nNot there. Is its drive plugged in?' : ''}"
+          title="{p.item.name}{gone.has(p.item.path) ? '\nFile not found. Plug its drive in, or right-click to find it.' : ''}"
         >
           {@render body(p.item, p.start * scale, w, COVER_H - 6)}
           <span class="edge l" onpointerdown={(e) => down(e, "cover", p.item.id, "in")}></span>
@@ -535,10 +560,11 @@
           tabindex="-1"
           onpointerdown={(e) => down(e, "clip", p.item.id, "move")}
           oncontextmenu={(e) => onmenu(e, p.item.id)}
-          title="{p.item.name}{gone.has(p.item.path) ? '\nNot there. Is its drive plugged in?' : why ? `\nDiffers from the rest: ${why}` : ''}"
+          title="{p.item.name}{gone.has(p.item.path) ? '\nFile not found. Plug its drive in, or right-click to find it.' : why ? `\nDiffers from the rest: ${why}` : ''}"
         >
           {@render body(p.item, x, w, clipH)}
           <span class="edge l" onpointerdown={(e) => down(e, "clip", p.item.id, "in")}></span>
+          {#if gone.has(p.item.path)}<span class="lost">{w > 110 ? "File not found" : "?"}</span>{/if}
           {#if w > 46}
             <span class="tag">
               {len(lengthOf(p.item))}
@@ -687,7 +713,8 @@
   .clip.carried { z-index: 9; opacity: 0.86; cursor: grabbing; box-shadow: var(--shadow); }
   .clip.lifted { opacity: 0.35; }
   .clip.past { opacity: 0.4; }
-  .clip.gone, .tune.gone { opacity: 0.55; outline: 1px dashed var(--reject); outline-offset: -2px; }
+  .clip.gone, .tune.gone { outline: 1px dashed var(--reject); outline-offset: -2px; }
+  .clip.gone .pics, .tune.gone .wave { opacity: 0.35; }
   .pics { position: absolute; inset: 0; background-size: auto 100%; background-repeat: repeat-x; }
   .pics i { position: absolute; top: 0; bottom: 0; background-repeat: no-repeat; }
   /* On pictures: always light on dark, whatever the scheme. */
@@ -707,6 +734,7 @@
   .lane.cover .tag { bottom: 50%; transform: translateY(50%); }
   .tag svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
   .tag b { color: #ffd27a; font-weight: var(--fw-semibold); }
+  .lost { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 2px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.7); color: #fff; font-size: var(--fs-sm); white-space: nowrap; pointer-events: none; }
   .clip .file { top: 5px; max-width: calc(100% - 18px); overflow: hidden; text-overflow: ellipsis; }
   .edge { position: absolute; top: 0; bottom: 0; width: 9px; z-index: 2; cursor: ew-resize; touch-action: none; }
   .edge.l { left: 0; }

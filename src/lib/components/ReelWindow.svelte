@@ -434,7 +434,7 @@
     name: c.name,
     path: c.path,
     rel: "",
-    kind: c.kind,
+    kind: c.kind === "audio" ? "other" : c.kind,
     ext: c.ext,
     mtime: c.mtime,
     size: c.size,

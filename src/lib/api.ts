@@ -17,7 +17,8 @@ import type {
   ExportOutcome,
   MoveOutcome,
   EditExportRequest,
-  EditExportOutcome,
+  ExportEnded,
+  ExportNow,
   MediaProbe,
   EditSnapshotRequest,
   VideoSegment,
@@ -31,9 +32,10 @@ import type {
 
 export const api = {
   // ── separate windows (Edit, Merge) ────────────────────────────────────────
-  /** Open or focus the Edit/Merge window, queueing `payload` (JSON) for it. */
-  openToolWindow: (kind: "edit" | "merge" | "reel", payload: unknown = null) =>
-    invoke<void>("open_tool_window", { kind, payload: payload == null ? null : JSON.stringify(payload) }),
+  /** Open or focus the Edit/Merge window, queueing `payload` (JSON) for it.
+   *  `quiet`: if it is open already, stay where you are. */
+  openToolWindow: (kind: "edit" | "merge" | "reel", payload: unknown = null, quiet = false) =>
+    invoke<void>("open_tool_window", { kind, payload: payload == null ? null : JSON.stringify(payload), quiet }),
   /** Everything queued for this window since it last looked. */
   takeToolInbox: <T>(kind: "edit" | "merge" | "reel") =>
     invoke<string[]>("take_tool_inbox", { kind }).then((xs) => xs.map((x) => JSON.parse(x) as T)),
@@ -68,8 +70,8 @@ export const api = {
     destDir: string;
     name: string;
   }) => invoke<{ path: string; mode: string; reencoded: boolean }>("reel_export", { req }),
-  /** Bring the library forward with this clip selected in its folder. */
-  showInLibrary: (path: string) => invoke<void>("show_in_library", { path }),
+  /** Bring the library forward, with this clip selected in its folder if given. */
+  showInLibrary: (path: string | null = null) => invoke<void>("show_in_library", { path }),
   /** A tool window asked the library to show a clip (library window only). */
   onLibraryReveal: (cb: (path: string) => void): Promise<UnlistenFn> =>
     listen<string>("library-reveal", (e) => cb(e.payload)),
@@ -276,13 +278,13 @@ export const api = {
     invoke<void>("set_video_segments", { path, segments }).catch(() => {}),
   exportVideoSegments: (path: string, segments: VideoSegment[]) =>
     invoke<SegmentExportOutcome>("export_video_segments", { path, segments }),
-  editExport: (req: EditExportRequest) =>
-    invoke<EditExportOutcome>("edit_export", { req }),
-  /** Kill the in-flight edit export; its partial output file is deleted. */
-  cancelEditExport: () => invoke<void>("cancel_edit_export").catch(() => {}),
-  /** Percentage (0–100) stream for the in-flight edit export. */
-  onExportProgress: (cb: (pct: number) => void): Promise<UnlistenFn> =>
-    listen<number>("export-progress", (e) => cb(e.payload)),
+  /** Queue an export; its id. Exports run one after another. */
+  editExport: (req: EditExportRequest) => invoke<number>("edit_export", { req }),
+  exportsNow: () => invoke<ExportNow[]>("exports_now").catch(() => []),
+  /** Stop one, running or waiting; its unfinished file is deleted. */
+  stopExport: (id: number) => invoke<boolean>("export_stop", { id }),
+  onExports: (cb: (list: ExportNow[]) => void): Promise<UnlistenFn> => listen<ExportNow[]>("exports", (e) => cb(e.payload)),
+  onExportEnded: (cb: (end: ExportEnded) => void): Promise<UnlistenFn> => listen<ExportEnded>("export-ended", (e) => cb(e.payload)),
   /** Existence check for the export dialog's filename-taken hint. */
   pathExists: (path: string) =>
     invoke<boolean>("path_exists", { path }).catch(() => false),
