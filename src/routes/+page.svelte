@@ -1544,7 +1544,7 @@
     if (!viewerOn) return null;
     return {
       item: active ? $state.snapshot(active) : null,
-      position: active ? `${activeIndex + 1} of ${view.length}` : "",
+      position: active ? `${activeIndex + 1} of ${view.length}${selected.size < 2 && actionTargets.length > 1 ? `, stack of ${actionTargets.length}` : ""}` : "",
       showInfo: showInfoOverlay,
       origin: active && showInfoOverlay ? origins.info(active) : null,
       casting: !!castDevice,
@@ -2257,9 +2257,6 @@
   //  no longer does: Focus and armed grid tiles both decode frames live, so the
   //  prefetch was spending disk and CPU on artifacts nothing reads.)
 
-  // Restore grid position when returning from Focus: bring the shot you were
-  // looking at back into the middle of the grid, instead of snapping to the top
-  // (which happened because the grid component remounts at scroll 0).
   let prevViewMode: ViewMode = "grid";
   $effect(() => {
     const vm = viewMode;
@@ -2271,7 +2268,8 @@
     }
     prevViewMode = vm;
   });
-  // The grid is back, from Focus, Details or a comparison: at the photo you're on.
+  // The grid is back, from Focus, Details or a comparison: the photo you're on in
+  // the middle, not the top of the folder (it is a new component, at scroll 0).
   $effect(() => {
     if (gridComp) requestAnimationFrame(() => gridComp?.scrollToIndex(activeIndex, true));
   });
@@ -2438,6 +2436,14 @@
     let tagsTouched = false;
     let done = 0;
     let away: string | null = null;
+    // Saved together per value, like the marks themselves: one write for a
+    // whole selection, not one per file.
+    const writes = new Map<string, { paths: string[]; save: (paths: string[]) => Promise<unknown> }>();
+    const write = (key: string, path: string, save: (paths: string[]) => Promise<unknown>) => {
+      const w = writes.get(key);
+      if (w) w.paths.push(path);
+      else writes.set(key, { paths: [path], save });
+    };
     for (const [n, s] of snaps.entries()) {
       let it: MarkSnap | undefined = byPath.get(s.path);
       if (!it && !shownIn(openDirs, parentOf(s.path), settings.s.includeSub) && currentDir && samePath(rootForDir(s.path), rootForDir(currentDir))) {
@@ -2448,30 +2454,31 @@
       done++;
       if (it.rating !== s.rating) {
         it.rating = s.rating;
-        api.setRating(s.path, s.rating).catch(() => {});
+        write(`rating ${s.rating}`, s.path, (all) => api.setRatingMany(all, s.rating));
       }
       if (it.label !== s.label) {
         it.label = s.label;
-        api.setLabel(s.path, s.label).catch(() => {});
+        write(`label ${s.label}`, s.path, (all) => api.setLabelMany(all, s.label));
       }
       if (it.flag !== s.flag) {
         it.flag = s.flag;
-        api.setFlag(s.path, s.flag).catch(() => {});
+        write(`flag ${s.flag}`, s.path, (all) => api.setFlagMany(all, s.flag));
       }
       const cur = new Set(it.tags);
       const want = new Set(s.tags);
-      for (const t of want) if (!cur.has(t)) api.addTag([s.path], t).catch(() => {});
-      for (const t of cur) if (!want.has(t)) api.removeTag([s.path], t).catch(() => {});
+      for (const t of want) if (!cur.has(t)) write(`tag ${t}`, s.path, (all) => api.addTag(all, t));
+      for (const t of cur) if (!want.has(t)) write(`untag ${t}`, s.path, (all) => api.removeTag(all, t));
       if (cur.size !== want.size || [...cur].some((t) => !want.has(t))) {
         it.tags = [...s.tags];
         tagsTouched = true;
       }
     }
-    if (tagsTouched) refreshTags();
+    const saved = Promise.all([...writes.values()].map((w) => w.save(w.paths).catch(() => {})));
+    if (tagsTouched) void saved.then(refreshTags);
     // An undo you can't see is a guess: go to the photo it changed.
     if (byPath.size && !(here && byPath.has(here))) {
-      const i = Math.min(...[...byPath.keys()].map(displayIndexForPath).filter((i) => i >= 0));
-      if (Number.isFinite(i)) {
+      const i = view.findIndex((x) => stacks.expand([x]).some((f) => byPath.has(f.path)));
+      if (i >= 0) {
         setActiveTo(i);
         spot = { view, index: i, follows: true, flags: flagFilter }; // chosen in the new list, which the photo may just have joined
         requestAnimationFrame(scrollActive);
