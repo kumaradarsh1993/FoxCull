@@ -3469,7 +3469,10 @@
     holdMs = 0;
   }
   async function executeDelete() {
-    const paths = await api.listRejected();
+    // Exactly the ones the button counts: the rejects of the folder being viewed.
+    // It used to ask the catalog, which answers for the whole drive, so rejects
+    // left in other folders went along unseen.
+    const paths = items.filter((i) => i.flag === "reject" && !i.missing).map((i) => i.path);
     if (!paths.length) return;
     // A sprite build / warm pass may hold one of these files open — on Windows
     // that open handle makes the dispose rename fail "in use". Cancel background
@@ -5258,7 +5261,7 @@
           onpointerup={endHold}
           onpointerleave={endHold}
           onpointercancel={endHold}
-          title={rejectedCount ? `Hold to delete the ${rejectedCount} rejected` : "Nothing rejected here"}
+          title={rejectedCount ? `Hold to delete the ${rejectedCount} rejected here. Rejects in other folders stay.` : "Nothing rejected here"}
         >
           <span class="hold-fill" style="width:{(holdMs / HOLD_MS) * 100}%"></span>
           <span class="hold-lbl">
