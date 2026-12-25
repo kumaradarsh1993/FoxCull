@@ -9,6 +9,7 @@ without a word. The job centre comes after this.
 |---|---|
 | A star that couldn't be saved stayed on screen, unsaved, and nothing said so | It is tried again for a few seconds. Then the mark goes back to what is saved, and a line over the photos says how many files and why ("another program is using the catalog of drive E:"), with **Try again** and **Leave them**. The line stays until then |
 | A drive that can't be written to opened an empty catalog: every star and edit looked gone | Its own marks show. A line says "can't be written to: you can look, but marks won't be saved", and marking is off |
+| A move whose marks couldn't be taken along said "Moved" and nothing else | It says so, with the reason |
 | A folder that couldn't be opened was an empty folder | The line says why, with **Try again** |
 | Ctrl+Z during a delete took back the mark before it, and the delete went on | It takes back the delete: the file it is at is finished, the rest stays, what went comes back. No question, it is an undo |
 | Photo exports, subclips and Auto that failed for some files ended as done | They end as failed, with how many and the first reason |
@@ -39,6 +40,8 @@ the lines above, by what is so.
 - **`settled()` before another drive's catalog is opened**: catalog keys are paths on the drive.
 - **A copy, not the catalog itself**, on a drive that can't be written to: SQLite needs to write next to a
   catalog in use, and what a crash left in the `-wal` would be missing.
+- **The catalog decides whether a drive takes marks, not the top of the drive.** Nobody may write to `C:\` itself,
+  and its folders take everything; the line is for folders that really can't be written to.
 - **`libraries/<drive>/catalog.sqlite` on this computer is never deleted.** An earlier FoxCull may have kept
   marks there; the log says so when that drive is opened.
 - `migrate_recycle` removed the old folder even when a file couldn't be moved out of it. It stays now.

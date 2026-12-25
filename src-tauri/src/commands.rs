@@ -211,12 +211,15 @@ fn drive_id(root: &Path) -> String {
 /// on a Mac without Paragon — so rating/culling still works there). A read-only
 /// drive that has a catalog shows that one, and takes no marks (`away.rs`).
 fn resolve_library(data_root: &Path, root: &Path) -> Library {
-    let (dir, on_drive) = if is_writable(root) {
+    // The catalog decides, not only the top of the drive: on a drive where that
+    // takes an administrator, the folders below can be written to all the same.
+    let own = root.join(LIB_DIRNAME).join("catalog.sqlite");
+    let own_works = || is_writable(&root.join(LIB_DIRNAME)) && std::fs::OpenOptions::new().append(true).open(&own).is_ok();
+    let (dir, on_drive) = if is_writable(root) || own_works() {
         (root.join(LIB_DIRNAME), true)
     } else {
         (data_root.join("libraries").join(drive_id(root)), false)
     };
-    let own = root.join(LIB_DIRNAME).join("catalog.sqlite");
     let look = (!on_drive && own.is_file()).then_some(own);
     // The Trash sits beside the user's folders, not inside our hidden library —
     // that is the whole point of the move. A read-only mount can't host it, so
@@ -3956,6 +3959,14 @@ mod transfer_tests {
         d
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_is_the_same_in_the_long_form() {
+        for p in [r"\\?\P:\Trip\a.jpg", r"P:\Trip", "P:/Trip"] {
+            assert_eq!(super::drive_root(p), std::path::PathBuf::from(r"P:\"), "{p}");
+        }
+    }
+
     fn files(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         (0..3)
             .map(|i| {
@@ -4588,6 +4599,9 @@ pub fn video_ranges(
                 let cat = others.entry(droot.clone()).or_insert_with(|| {
                     // Never create a catalog just to read from it.
                     let lib = resolve_library(&state.data_root, &droot);
+                    if let Some(own) = &lib.look {
+                        let _ = crate::away::copy_to_look(own, &lib.catalog);
+                    }
                     if lib.catalog.exists() { Catalog::open(&lib.catalog).ok() } else { None }
                 });
                 cat.as_ref().map(|c| c.ranges_under(&rel).remove(&rel).unwrap_or_default()).unwrap_or_default()
@@ -6668,6 +6682,9 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
     let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
     let metas = catalog.export_entries(&froms);
     let dest_lib = resolve_library(data_root, &plan.dest_root);
+    if dest_lib.look.is_some() {
+        return Err(format!("the catalog of {} can't be written to", crate::away::drive_name(&plan.dest_root)));
+    }
     let _ = std::fs::create_dir_all(&dest_lib.dir);
     let rows: Vec<(String, crate::catalog::MediaMeta)> = pairs.iter().map(|(_, to)| to.clone()).zip(metas).collect();
     Catalog::open(&dest_lib.catalog)
@@ -6737,7 +6754,11 @@ pub async fn move_media_files(
     // Which catalog the destination belongs to. On a Mac the boot volume's
     // catalog covers everything under `/` except `/Volumes/*`, so this — not
     // `within(dest, root)` — is the test: `/Volumes/SSD` IS under `/`.
-    let dest_root = canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone());
+    let dest_root = if cfg!(windows) && within(&dest_dir, &root) {
+        root.clone()
+    } else {
+        canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone())
+    };
     let cross_drive = dest_root != root;
     let cache_dir = state.cache_dir.lock().clone();
     let cancel = job_token(&job);
@@ -6771,7 +6792,8 @@ pub async fn move_media_files(
     crate::procs::set_paused(&job, false);
 
     if let Err(e) = transfer_catalog(&catalog, &state.data_root, &plan, &pairs) {
-        out.errors.push(format!("catalog update failed: {e}"));
+        crate::log::line(&format!("MOVE marks not taken along: {e}"));
+        out.errors.push(format!("their stars, picks and tags couldn't go along: {e}"));
     }
     crate::log::line(&format!(
         "MOVE {} n={} failed={} cross_drive={cross_drive} cancelled={} dest={:?}",
@@ -7295,7 +7317,8 @@ fn remove_cache_path(p: &Path) {
 fn drive_root(path: &str) -> PathBuf {
     #[cfg(windows)]
     {
-        let b = path.as_bytes();
+        // `canonicalize` writes `\\?\P:\…`: the same drive.
+        let b = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
         if b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
             return PathBuf::from(format!("{}:\\", b[0] as char));
         }
