@@ -11,7 +11,6 @@
     LABEL_BY_DIGIT,
     LABEL_VAR,
     type MediaItem,
-    type PhotoExportOptions,
     type TreeDir,
     type LibraryInfo,
     type TrashItem,
@@ -42,6 +41,9 @@
   import { develop, isPhoto, type DevelopUndo } from "$lib/develop-session.svelte";
   import DevelopPanel from "$lib/components/develop/DevelopPanel.svelte";
   import DevelopStage from "$lib/components/develop/DevelopStage.svelte";
+  import DevelopMenu from "$lib/components/develop/DevelopMenu.svelte";
+  import ExportSheet from "$lib/components/develop/ExportSheet.svelte";
+  import { photoExport, type Outcome } from "$lib/photo-export.svelte";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -475,13 +477,14 @@
 
   /** True while any toolbar popover/menu is open (they share light-dismiss). */
   function anyPopoverOpen(): boolean {
-    return filtersOpen || arrangeOpen || clearOpen || castOpen;
+    return filtersOpen || arrangeOpen || clearOpen || castOpen || developOpen;
   }
   function closeAllPopovers() {
     filtersOpen = false;
     arrangeOpen = false;
     clearOpen = false;
     castOpen = false;
+    developOpen = false;
   }
   // Light dismiss, the way every native menu works: pressing anywhere outside
   // an open popover (or its toggle) closes it. Toggles keep working because
@@ -489,7 +492,7 @@
   function onGlobalPointerDown(e: PointerEvent) {
     if (!anyPopoverOpen()) return;
     const t = e.target as HTMLElement | null;
-    if (t?.closest(".filtermenu, .arrangeMenu, .clearMenu, .castMenu, .arrange, .filterwrap, .clearWrap, .castWrap, .gear")) return;
+    if (t?.closest(".filtermenu, .arrangeMenu, .clearMenu, .castMenu, .arrange, .filterwrap, .clearWrap, .castWrap, .developWrap, .gear")) return;
     closeAllPopovers();
   }
   let treeCollapsed = $state(false);
@@ -1923,6 +1926,30 @@
     void [items, items.length, currentDir];
     untrack(() => void develop.learn(items.filter(isPhoto).map((i) => i.path)));
   });
+  /** Develop for the whole selection, over the bottom bar. */
+  let developOpen = $state(false);
+  function openDevelopMenu() {
+    closeAllPopovers();
+    develop.start();
+    developOpen = true;
+  }
+  /** Every way to export photos leads to the one window. */
+  function openExport(ts: MediaItem[]) {
+    const photos = ts.filter((i) => isPhoto(i) && !i.missing);
+    if (!photos.length) return showUndoToast("Nothing to export here: this is for photos");
+    closeAllPopovers();
+    photoExport.open(photos);
+  }
+  async function afterExport(o: Outcome) {
+    if (currentDir && (o.made.length || o.rejected.length)) await refreshAfterMediaOutput(active?.path ?? null);
+  }
+  function showRejects() {
+    clearAllFilters();
+    settings.set({ typeFilter: "raw" });
+    flagFilter = "reject";
+    if (develop.open) toggleDevelop();
+    setView("grid");
+  }
   function toggleDevelop() {
     if (develop.open) {
       if (developing && develop.item) {
@@ -1944,6 +1971,11 @@
     if (inTrashFolder) return false;
     const mod = e.ctrlKey || e.metaKey;
     const paths = () => developTargets.map((i) => i.path);
+    if (mod && e.shiftKey && k === "e" && developTargets.length) {
+      openExport(developTargets);
+      e.preventDefault();
+      return true;
+    }
     if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
     else if (mod && e.shiftKey && k === "v" && developTargets.length) develop.paste(paths());
     else if (mod && e.altKey && k === "v" && developTargets.length) develop.asPrevious(paths());
@@ -3282,7 +3314,6 @@
 
     const videos = ts.filter((i) => i.kind === "video").length;
     const stills = ts.length - videos;
-    const raws = ts.filter((i) => i.kind === "raw").length;
     const same = <T,>(f: (i: MediaItem) => T): T | null => (ts.every((i) => f(i) === f(ts[0])) ? f(ts[0]) : null);
 
     // Events: a tick means the whole selection is in it, and choosing it again
@@ -3324,8 +3355,25 @@
         : []),
       ...(videos >= 2 ? [{ label: "Merge into one video…", icon: "⧉", action: openMerge } as MenuEntry] : []),
       ...(videos ? [{ label: "Make a reel to music…", icon: "♫", action: () => void openReel() } as MenuEntry] : []),
-      ...(stills ? [{ label: "Export to a folder…", icon: "⇩", action: () => exportTargets() } as MenuEntry] : []),
-      ...(raws ? [{ label: raws > 1 ? "Make JPEGs beside the RAWs" : "Make a JPEG beside the RAW", icon: "⤓", action: () => exportRawToJpeg(ctx) } as MenuEntry] : []),
+      ...(stills
+        ? [
+            {
+              label: "Develop",
+              icon: "≡",
+              sub: [
+                { label: stills > 1 ? `Auto for ${stills} photos` : "Auto", icon: "⚡", keys: "A", action: () => void develop.autoMany(developTargets.map((i) => i.path)) },
+                { label: "Looks…", icon: "▦", action: openDevelopMenu },
+                { separator: true },
+                { label: "Copy settings", icon: "⧉", keys: `${MOD}${isMac ? "⇧" : "Shift+"}C`, disabled: !develop.saved.has(ctx.path), action: () => develop.copy(ctx.path) },
+                { label: "Paste settings", icon: "⤓", keys: `${MOD}${isMac ? "⇧" : "Shift+"}V`, disabled: !develop.clip, action: () => develop.paste(developTargets.map((i) => i.path)) },
+                { label: "Reset", icon: "⟲", disabled: !ts.some((i) => develop.saved.has(i.path)), action: () => develop.resetMany(developTargets.map((i) => i.path)) },
+                { separator: true },
+                { label: develop.open ? "Close the panel" : "Open the panel", icon: "⛶", keys: videos ? undefined : "E", action: toggleDevelop },
+              ],
+            } as MenuEntry,
+            { label: stills > 1 ? `Export ${stills} photos…` : "Export photo…", icon: "⇩", keys: `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openExport(ts) } as MenuEntry,
+          ]
+        : []),
       { separator: true },
       events,
       ...(rel
@@ -3669,64 +3717,6 @@
     await applyFs(fsMode > 0 ? 0 : 1);
   }
 
-  // ── export (RAW → JPEG from its own data; edits applied) ───────────
-  async function exportTargets() {
-    const ts = targets().filter((i) => i.kind === "image" || i.kind === "raw");
-    if (!ts.length) {
-      activity.error("export-result", "Nothing to export (photos and RAW only)");
-      return;
-    }
-    const dest = await api.pickFolder();
-    if (!dest) return;
-    const rawCount = ts.filter((i) => i.kind === "raw").length;
-    const imageCount = ts.length - rawCount;
-    openAsk({
-      title: `Export ${ts.length} file${ts.length === 1 ? "" : "s"}?`,
-      body:
-        `To ${dest}. ` +
-        (rawCount ? `${rawCount} RAW file${rawCount === 1 ? " becomes a full-size JPEG" : "s become full-size JPEGs"}. ` : "") +
-        (imageCount ? `${imageCount} photo${imageCount === 1 ? " is copied as it is, or saved with its" : "s are copied as they are, or saved with their"} edits. ` : "") +
-        `The originals don't change.`,
-      confirmLabel: "Export",
-      onconfirm: () => runExport(ts, dest),
-    });
-  }
-  async function runExport(ts: MediaItem[], dest: string) {
-    if (!(await exportPhotos(ts, { place: "folder", folder: dest }, "export"))) return;
-    if (currentDir && (samePath(dest, currentDir) || (settings.s.includeSub && isUnder(dest, currentDir)))) {
-      await refreshAfterMediaOutput(active?.path ?? null);
-    }
-    // Show the result where the files are: open the destination folder.
-    api.openExternal(dest);
-  }
-  /** Run an export and say what went wrong. True when there are new files. */
-  async function exportPhotos(ts: MediaItem[], options: PhotoExportOptions, job: string): Promise<boolean> {
-    try {
-      const r = await api.exportPhotos(ts.map((i) => i.path), options, job);
-      if (r.failed.length) {
-        activity.error(`${job}-result`, `${r.failed.length} of ${ts.length} could not be exported: ${r.failed[0].reason}`);
-      }
-      return r.made.length > 0;
-    } catch (e) {
-      activity.error(`${job}-result`, `Export failed (${e})`);
-      return false;
-    }
-  }
-
-  // ── bulk RAW → JPEG (in-place, next to each source) ──────────────────────
-  async function exportRawToJpeg(ctx?: MediaItem) {
-    // Prefer the current selection/active targets; fall back to the right-clicked
-    // item so the context-menu entry works even on an unselected tile.
-    const pool = targets().length ? targets() : ctx ? [ctx] : [];
-    const raws = pool.filter((i) => i.kind === "raw");
-    if (!raws.length) {
-      activity.error("raw-export", "No RAW files to convert");
-      return;
-    }
-    // The new JPEGs land beside their RAWs and stack with them by name.
-    if (await exportPhotos(raws, { place: "beside" }, "raw-export")) await refreshAfterMediaOutput(active?.path ?? null);
-  }
-
   // ── in-app Trash (per-drive recycle folder) ──────────────────────────────
   // A mode of the library view, not an overlay: the grid, Details and Focus
   // still work (previewing a clip before deciding was the point of making the
@@ -3878,7 +3868,7 @@
     }
     // Settings is a modal sheet with its own keys (Esc, ⌘F); nothing reaches
     // the library behind it. ⌘, opens it, as in every Mac app.
-    if (settingsOpen) return;
+    if (settingsOpen || photoExport.stage !== "closed") return;
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       openSettings();
       e.preventDefault();
@@ -4907,6 +4897,7 @@
             <div class="kbRow"><span class="keys"><kbd>Z</kbd></span><span>100 % and back (or click the photo)</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>C</kbd> / <kbd>V</kbd></span><span>Copy / paste settings</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⌥" : "Alt"}</kbd>+<kbd>V</kbd></span><span>Same as the photo before</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Export photos</span></div>
             <div class="kbGroup">Video (Focus or second screen)</div>
             <div class="kbRow"><span class="keys"><kbd>Space</kbd></span><span>Play / pause</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Space</kbd></span><span>Glimpse — sweep the clip to see what's in it</span></div>
@@ -5023,6 +5014,10 @@
           </button>
         </div>
       </div>
+    {/if}
+
+    {#if photoExport.stage !== "closed"}
+      <ExportSheet {writable} ondone={afterExport} onrejects={showRejects} />
     {/if}
 
     <!-- Confirm/notice modal: filesystem actions that undo can trigger, and
@@ -5258,6 +5253,22 @@
         {/each}
         <button class="btn sm" class:on={active.flag === "pick"} onclick={() => flag("pick")} title="Pick (P)">Pick</button>
         <button class="btn sm danger" class:on={active.flag === "reject"} onclick={() => flag("reject")} title="Reject (X)">{active.flag === "reject" ? "Unreject" : "Reject"}</button>
+        {#if developTargets.length && (viewMode !== "loupe" || developTargets.length > 1)}
+          <div class="grp developWrap">
+            <button class="btn sm" class:on={developOpen} aria-expanded={developOpen} onclick={() => (developOpen ? closeAllPopovers() : openDevelopMenu())} title={developTargets.length > 1 ? `Auto, looks and settings for the ${developTargets.length} selected photos` : "Auto, looks and settings for this photo"}>Develop{developTargets.length > 1 ? ` ${developTargets.length}` : ""}</button>
+            {#if developOpen}
+              <div class="developMenu">
+                <DevelopMenu
+                  photos={developTargets}
+                  example={isPhoto(active) && !active.missing ? active : developTargets[0]}
+                  onopen={() => { closeAllPopovers(); if (!isPhoto(active)) activatePath(developTargets[0].path); if (!develop.open) toggleDevelop(); else setView("loupe"); }}
+                  onexport={() => openExport(developTargets)}
+                  onclose={closeAllPopovers}
+                />
+              </div>
+            {/if}
+          </div>
+        {/if}
         <!-- Clear lives with the marks it clears (it was on the top toolbar
              until 2026-10-04, next to a red Delete: the audit's L1). -->
         <div class="grp clearWrap">
@@ -5364,7 +5375,7 @@
   </main>
 
   {#if develop.open && !inTrashFolder && fsMode !== 2 && (viewMode === "loupe" || viewerOn)}
-    <DevelopPanel item={active} targets={developTargets} onclose={toggleDevelop} onedit={() => void openEditWindow("append")} onexport={() => {}} />
+    <DevelopPanel item={active} targets={developTargets} onclose={toggleDevelop} onedit={() => void openEditWindow("append")} onexport={() => openExport(developTargets)} />
   {/if}
 
   <!-- dim / lights-out scrim: darkens all chrome, the photo viewport stays lit -->
@@ -6078,6 +6089,8 @@
   .chp.kind { letter-spacing: 0.03em; }
   .chp.stars { color: var(--photo-star); font-size: 12px; letter-spacing: 0.04em; }
   .chp.evtdot { color: #a9c6ff; }
+  .developWrap { position: relative; }
+  .developMenu { position: absolute; bottom: 40px; left: 0; z-index: 130; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elev); box-shadow: var(--shadow); }
   .chp.devdot svg, .s-dev svg { display: block; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
   .s-dev { position: absolute; right: 3px; bottom: 3px; padding: 1px 2px; border-radius: 4px; background: rgba(12, 13, 14, 0.62); color: #fff; }
   .chp.dur { font-variant-numeric: tabular-nums; }
