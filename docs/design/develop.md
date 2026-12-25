@@ -108,7 +108,7 @@ usual `activity` events (`done`/`total` photos, `detail` = file name), and
 
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
-| `developOpen(path, edge, develop?)` | `develop_open` | `{ path, edge: number, develop?: Develop \| null }` | `{ width, height, fullEdge, raw, note }`, the sizes being the whole photo's. Reads the photo so that the first preview is instant; give the settings it will be shown with, because a cropped photo is read larger. Call it for the photo being opened, then for the next one |
+| `developOpen(path, edge, develop?, lane?)` | `develop_open` | `{ path, edge: number, develop?: Develop \| null, lane?: string }` | `{ width, height, fullEdge, raw, note }`, the sizes being the whole photo's. Reads the photo so that the first preview is instant; give the settings it will be shown with, because a cropped photo is read larger. Call it for the photo being opened, then for the next one, in a lane of its own. Fails with `"stale"` when a newer one in the same lane overtook it |
 | `developPreview(path, develop, edge, lane?, draft?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string, draft?: boolean }` | bytes: width and height (u32, low byte first), then a JPEG. The wrapper gives `{ width, height, image: ImageBitmap }`: `ctx.drawImage(p.image, 0, 0)`, then `p.image.close()`. Or `null` when a newer request overtook this one |
 
 - `edge` is the long side of what comes back (after the crop) in pixels, `0` for every pixel (the 100 % view). The picture can
@@ -121,9 +121,31 @@ usual `activity` events (`done`/`total` photos, `detail` = file name), and
   under 1,000 px), from the photo that is already open. Stretch it over the sharp picture on
   screen and ask for the sharp one again when the settings have stood still for a moment
   (`DevelopStage.svelte`: 140 ms). One click should ask for the sharp one straight away.
+- **Leafing.** Reading a RAW takes 0.35-0.7 s of every core, so at most two are read at a
+  time, and one that is still waiting when a newer photo is asked for in its lane is dropped.
+  The panel asks for a photo only when it has been in front for 0.22 s, or straight away when
+  the last page was turned more than 0.35 s ago. The sets of look thumbnails are made one at
+  a time, after the photo. Before this, every photo passed by was read to the end, and the
+  last one of forty had to wait for all of them.
 - `develop: null` is the photo as it came: the "before".
 - `note` says in words why a RAW is shown from the camera's JPEG (its format can't be read).
   Highlights can't come back then. `raw: false` for a JPEG.
+
+**Where the time goes** for one picture, photo already open, on a busy 12-thread laptop
+(measured in the app, the answer and the decoding of its JPEG in the window):
+
+| Size | Sharp | `draft` |
+|---|---|---|
+| 1600 px, light and colour only | 104 ms | 56 ms |
+| 1600 px, with a look and shadows | 120 ms | 69 ms |
+| 2400 px, light and colour only | 225 ms | 47 ms |
+| 2400 px, with a look and shadows | 252 ms | 75 ms |
+
+The engine itself needs 25-30 ms at 1600 px on an idle machine. Measured one by one on a fully
+loaded one: an empty call 4 ms, handing over 1.15 MB 38 ms, decoding a 1600 px picture in the
+window 31 ms; the rest is making the JPEG (4:4:4 colour at quality 93, a draft 4:2:0 at 88).
+Pictures travel as JPEGs because raw pixels cross the bridge at only about 50 MB a second:
+5.8 MB took 119 ms before anything was developed.
 
 **Kept in memory:** the last 4 photos opened, of which at most one at `edge` 0 (24 MP: 145 MB;
 a 1600 px one: 10 MB), and for each up to three pictures made from it: half
@@ -135,7 +157,7 @@ read again.
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
 | `looksList()` | `looks_list` | none | `{ id, name, group, note }[]` in the order to show them; groups are contiguous |
-| `lookStrip(path, edge, develop?)` | `look_strip` | `{ path, edge, develop?: Develop \| null }` | bytes: count, width, height (u32), then that many RGBA pictures in `looksList` order, each at full strength on top of `develop`. The wrapper gives an array of `{ width, height, data }` |
+| `lookStrip(path, edge, develop?, lane?)` | `look_strip` | `{ path, edge, develop?: Develop \| null, lane?: string }` | bytes: count, width, height (u32), then that many RGBA pictures in `looksList` order, each at full strength on top of `develop`. The wrapper gives an array of `{ width, height, data }`. Newest wins here too (`"stale"`) |
 | `lookLut(develop)` | `look_lut` | `{ develop }` | 143,748 bytes: a 33 x 33 x 33 RGBA table, red fastest, then green, then blue |
 | `lookCube(develop)` | `look_cube` | `{ develop }` | the same as the text of a `.cube` file, for ffmpeg's `lut3d` |
 
