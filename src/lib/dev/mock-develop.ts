@@ -37,9 +37,29 @@ const LOOKS: [string, string, string, string][] = [
 const saved = new Map<string, Develop>();
 const seed = (s: string) => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
 
-/** Sky, sun, hills and a grey card: something for each slider to act on. */
-function paint(out: Uint8ClampedArray, path: string, w: number, h: number, d: Develop) {
-  const n = seed(path);
+/** The mock's own picture of a photo, as pixels: what the "engine" works on. */
+type Pixels = { w: number; h: number; data: Uint8ClampedArray };
+const bases = new Map<string, Promise<Pixels>>();
+function base(path: string, w: number, h: number, art: (path: string, edge: number) => string): Promise<Pixels> {
+  const key = `${path}|${w}`;
+  let p = bases.get(key);
+  if (!p) {
+    p = (async () => {
+      const im = new Image();
+      im.src = art(path, Math.max(w, h));
+      await im.decode();
+      const c = new OffscreenCanvas(w, h);
+      const g = c.getContext("2d")!;
+      g.drawImage(im, 0, 0, w, h);
+      return { w, h, data: g.getImageData(0, 0, w, h).data };
+    })();
+    bases.set(key, p);
+    if (bases.size > 6) bases.delete(bases.keys().next().value!);
+  }
+  return p;
+}
+
+function paint(out: Uint8ClampedArray, from: Pixels, d: Develop) {
   const k = LOOKS.findIndex((l) => l[0] === d.look);
   const amount = k < 0 ? 0 : (d.amount ?? 1);
   const mono = k >= 0 && LOOKS[k][2] === "Black & white";
@@ -48,28 +68,18 @@ function paint(out: Uint8ClampedArray, path: string, w: number, h: number, d: De
   const contrast = 1 + (d.contrast ?? 0) / 160 + (k < 0 ? 0 : 0.12 * amount);
   const colour = (1 + ((d.saturation ?? 0) + (d.vibrance ?? 0) * 0.7) / 100) * (mono ? 1 - amount : 1);
   const warm = (d.temp ?? 0) / 500;
-  const sun = { x: 0.2 + (n % 60) / 100, y: 0.25 + (n % 13) / 100 };
-  for (let y = 0; y < h; y++) {
-    const v = y / h;
-    for (let x = 0; x < w; x++) {
-      const u = x / w;
-      const hill = v > 0.62 + 0.06 * Math.sin(u * 7 + (n % 7)) + 0.03 * Math.sin(u * 23);
-      const glow = Math.max(0, 1 - Math.hypot(u - sun.x, (v - sun.y) * (h / w)) * 4);
-      let c = hill ? [0.22 + 0.1 * u, 0.3 + 0.08 * v, 0.16] : [0.35 + 0.35 * v + glow * 0.6, 0.5 + 0.15 * v + glow * 0.4, 0.78 - 0.2 * v + glow * 0.1];
-      if (u > 0.8 && v > 0.8) c = [0.5, 0.5, 0.5];
-      const grey = c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1;
-      const i = (y * w + x) * 4;
-      for (let p = 0; p < 3; p++) {
-        let q = grey + (c[p] - grey) * colour;
-        q = q * gain * (1 + tint[p] + (p === 0 ? warm : p === 2 ? -warm : 0));
-        out[i + p] = 255 * (0.45 + (q - 0.45) * contrast);
-      }
-      out[i + 3] = 255;
+  const lift = (d.shadows ?? 0) / 900;
+  const c = from.data;
+  for (let i = 0; i < c.length; i += 4) {
+    const grey = c[i] * 0.3 + c[i + 1] * 0.6 + c[i + 2] * 0.1;
+    for (let p = 0; p < 3; p++) {
+      const q = ((grey + (c[i + p] - grey) * colour) / 255) * gain * (1 + tint[p] + (p === 0 ? warm : p === 2 ? -warm : 0)) + lift;
+      out[i + p] = 255 * (0.45 + (q - 0.45) * contrast);
     }
+    out[i + 3] = 255;
   }
 }
 
-const sizeOf = (edge: number) => [edge || 6000, Math.round(((edge || 6000) * 2) / 3)];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const newest = new Map<string, number>();
 
@@ -77,10 +87,18 @@ export function developHandlers(
   emit: (event: string, payload: unknown) => void,
   job: (id: string, total: number, ms: number, o: { label: string; detail?: (f: number) => string }) => Promise<boolean>,
   finish: (id: string, label: string, done: number, total: number, state: "done" | "cancelled") => Promise<void>,
+  /** The mock's picture of a photo, and its shape. */
+  art: (path: string, edge: number) => string,
+  shape: (path: string) => [number, number],
 ): Record<string, (a: Args) => unknown> {
   const set = (paths: string[], d: Develop | null) => {
     for (const p of paths) d ? saved.set(p, d) : saved.delete(p);
     emit("develop-changed", { paths, develop: d });
+  };
+  const sizeOf = (path: string, edge: number) => {
+    const [a, b] = shape(path);
+    const long = Math.min(edge || 6000, 6000);
+    return a >= b ? [long, Math.round((long * b) / a)] : [Math.round((long * a) / b), long];
   };
   return {
     develop_get: (a) => Object.fromEntries(a.paths.filter((p: string) => saved.has(p)).map((p: string) => [p, saved.get(p)])),
@@ -90,34 +108,38 @@ export function developHandlers(
       const label = `Auto for ${n} photo${n === 1 ? "" : "s"}`;
       const ok = await job(a.job, n, 300 + n * 200, { label });
       const done = ok ? n : Math.floor(n / 2);
-      for (const p of a.paths.slice(0, done)) set([p], { ...saved.get(p), exposure: ((seed(p) % 9) - 3) / 8, shadows: 18, highlights: -22, vibrance: 14 });
+      for (const p of a.paths.slice(0, done)) set([p], { ...saved.get(p), exposure: ((seed(p) % 9) - 3) / 8, shadows: 18, highlights: -22, vibrance: 14, auto: true });
       await finish(a.job, label, done, n, ok ? "done" : "cancelled");
       return { done, failed: [], cancelled: !ok };
     },
     develop_open: async (a) => {
       await wait(300);
-      const [width, height] = sizeOf(a.edge);
+      const [width, height] = sizeOf(a.path, a.edge);
       const raw = /\.nef$/i.test(a.path);
-      return { width, height, fullEdge: 6000, raw, note: null };
+      if (seed(a.path) % 23 === 1) throw "The file is damaged or not a photo";
+      const own = !raw || seed(a.path) % 9 !== 2;
+      return { width, height, fullEdge: 6000, raw: raw && own, note: own ? null : "FoxCull can't read this camera's RAW, so this is the camera's own JPEG from inside the file. Blown highlights can't come back." };
     },
     develop_preview: async (a) => {
       const mine = (newest.get(a.lane) ?? 0) + 1;
       newest.set(a.lane, mine);
       await wait(30);
       if (newest.get(a.lane) !== mine) throw "stale";
-      const [w, h] = sizeOf(Math.min(a.edge || 1600, 1600));
+      const [w, h] = sizeOf(a.path, a.edge);
+      const from = await base(a.path, w, h, art);
       const b = new ArrayBuffer(8 + w * h * 4);
       new DataView(b).setUint32(0, w, true);
       new DataView(b).setUint32(4, h, true);
-      paint(new Uint8ClampedArray(b, 8), a.path, w, h, a.develop ?? {});
+      paint(new Uint8ClampedArray(b, 8), from, a.develop ?? {});
       return b;
     },
     looks_list: () => LOOKS.map(([id, name, group, note]) => ({ id, name, group, note })),
-    look_strip: (a) => {
-      const [w, h] = sizeOf(a.edge);
+    look_strip: async (a) => {
+      const [w, h] = sizeOf(a.path, a.edge);
+      const from = await base(a.path, w, h, art);
       const b = new ArrayBuffer(12 + LOOKS.length * w * h * 4);
       [LOOKS.length, w, h].forEach((v, i) => new DataView(b).setUint32(i * 4, v, true));
-      LOOKS.forEach((l, i) => paint(new Uint8ClampedArray(b, 12 + i * w * h * 4, w * h * 4), a.path, w, h, { ...a.develop, look: l[0], amount: 1 }));
+      LOOKS.forEach((l, i) => paint(new Uint8ClampedArray(b, 12 + i * w * h * 4, w * h * 4), from, { ...a.develop, look: l[0], amount: 1 }));
       return b;
     },
     look_lut: () => {

@@ -5,7 +5,7 @@
 
 <script lang="ts">
   import { developVersion } from "$lib/develop.svelte";
-  import { untrack } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import { api } from "$lib/api";
   import { activity } from "$lib/activity.svelte";
   import {
@@ -46,8 +46,17 @@
     oncasttoggle = () => {},
     onranges = () => {},
     onstate,
+    covered = false,
+    onshown = () => {},
+    children,
   }: {
     item: MediaItem | null;
+    /** The Develop panel draws the photo itself, over this (`children`): no
+     *  previews are made or loaded meanwhile. */
+    covered?: boolean;
+    /** This photo is painted. */
+    onshown?: () => void;
+    children?: Snippet;
     showInfo?: boolean;
     onchanged?: (selectPath?: string | null) => void;
     /** Reports local player events. Cast mode ignores local play/pause and only
@@ -427,7 +436,7 @@
     return { w: stageH * aspect, h: stageH };
   });
 
-  let look = $derived(item ? developVersion(item.path) : 0);
+  let look = $derived(item && !covered ? developVersion(item.path) : 0);
   $effect(() => {
     const it = item;
     void look; // developed: show the new picture
@@ -580,6 +589,10 @@
     // the sharp load is slow (cold cache), fall back to the classic blur-up so
     // the user still gets instant feedback.
     vsrc = null;
+    if (covered) {
+      curSrc = null;
+      return;
+    }
     let sharpDone = false;
     const slow = setTimeout(() => {
       if (my !== epoch || sharpDone) return;
@@ -612,6 +625,7 @@
         curEdge = edge;
         showLow = false;
         lowSrc = null;
+        onshown();
       } catch {
         if (my === epoch) {
           curSrc = null;
@@ -1507,6 +1521,7 @@
       {/if}
     </div>
   {/if}
+  {@render children?.()}
   {#if infoVisible && item}
     <div class="infoOverlay">
       {#each infoRows as row}

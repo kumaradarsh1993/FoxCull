@@ -39,6 +39,9 @@
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
   import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
+  import { develop, isPhoto, type DevelopUndo } from "$lib/develop-session.svelte";
+  import DevelopPanel from "$lib/components/develop/DevelopPanel.svelte";
+  import DevelopStage from "$lib/components/develop/DevelopStage.svelte";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -1883,6 +1886,78 @@
     showUndoToast(vids ? `Copied ${vids} clip${vids === 1 ? "" : "s"}: paste them into the Edit window with ${isMac ? "⌘" : "Ctrl+"}V` : "Copied (the Edit timeline only takes videos)");
   }
 
+  // ── Develop: light, colour and looks for photos ───────────────────────────
+  // The settings live in $lib/develop-session.svelte.ts, the panel and the live
+  // picture in components/develop/. Here is only what ties them to the library.
+  develop.onundo = (e) => {
+    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "develop", ...e }];
+    redoStack = [];
+    api.logEvent(`DEVELOP ${e.label}`);
+  };
+  develop.say = (m) => showUndoToast(m);
+  let developTargets = $derived(actionTargets.filter((i) => isPhoto(i) && !i.missing));
+  let developStage = $state<ReturnType<typeof DevelopStage> | null>(null);
+  /** The live picture lies over the photo in Focus. */
+  let developing = $derived(develop.open && viewMode === "loupe" && !viewerOn && !!develop.item && !develop.item.missing && !develop.failed);
+  /** The panel was closed: the live picture stays until Focus has its own. */
+  let developLeaving = $state<{ item: MediaItem; develop: typeof develop.shown } | null>(null);
+  let developTurn = 0; // which way the last step went
+  let developAt = 0;
+  let developNear = $derived.by(() => {
+    if (!developing) return [];
+    const i = activeIndex;
+    const dir = untrack(() => developTurn) < 0 ? -1 : 1;
+    return [view[i + dir], view[i - dir]].filter((it) => isPhoto(it) && !it.missing).map((it) => ({ item: it, develop: develop.saved.get(it.path) ?? null }));
+  });
+  $effect.pre(() => {
+    const it = develop.open && !inTrashFolder ? active : null;
+    const i = activeIndex;
+    untrack(() => {
+      developTurn = i - developAt;
+      developAt = i;
+      develop.show(it);
+    });
+  });
+  // Which photos of this folder have settings (the marks on the tiles).
+  $effect(() => {
+    void [items, items.length, currentDir];
+    untrack(() => void develop.learn(items.filter(isPhoto).map((i) => i.path)));
+  });
+  function toggleDevelop() {
+    if (develop.open) {
+      if (developing && develop.item) {
+        const left = { item: develop.item, develop: develop.shown };
+        developLeaving = left;
+        setTimeout(() => developLeaving === left && (developLeaving = null), 6000);
+      }
+      develop.open = false;
+      return;
+    }
+    if (inTrashFolder || !currentDir) return;
+    developLeaving = null;
+    develop.start();
+    develop.open = true;
+    if (viewMode !== "loupe" && !viewerOn) setView("loupe");
+  }
+  /** Keys of Develop, before the library's own. True when it was one. */
+  function developKey(e: KeyboardEvent, k: string): boolean {
+    if (inTrashFolder) return false;
+    const mod = e.ctrlKey || e.metaKey;
+    const paths = () => developTargets.map((i) => i.path);
+    if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
+    else if (mod && e.shiftKey && k === "v" && developTargets.length) develop.paste(paths());
+    else if (mod && e.altKey && k === "v" && developTargets.length) develop.asPrevious(paths());
+    else if (mod || e.altKey) return false;
+    // E edits what is selected: videos on the Edit timeline, photos here.
+    else if (k === "e" && !actionTargets.some((i) => i.kind === "video") && (developTargets.length || develop.open)) { if (!e.repeat) toggleDevelop(); }
+    else if (k === "a" && developTargets.length) { if (!e.repeat) void (developTargets.length === 1 && develop.path === developTargets[0].path ? develop.autoHere() : develop.autoMany(paths())); }
+    else if (k === "z" && developing) developStage?.zoom();
+    else if ((e.code === "Backslash" || e.key === "\\") && develop.open) develop.before = develop.changed;
+    else return false;
+    e.preventDefault();
+    return true;
+  }
+
   function targets(): MediaItem[] {
     return actionTargets;
   }
@@ -2245,7 +2320,8 @@
     const near: string[] = [];
     const tryAt = (i: number) => {
       const it = view[i];
-      if (it && (it.kind === "image" || it.kind === "raw")) near.push(it.path);
+      // With the Develop panel open its stage gets the neighbours ready itself.
+      if (it && (it.kind === "image" || it.kind === "raw") && !(develop.open && develop.saved.has(it.path))) near.push(it.path);
     };
     for (let k = 1; k <= PREFETCH_AHEAD; k++) tryAt(activeIndex + dir * k);
     // 4K previews are four times the memory, so only the last one stays warm.
@@ -2365,7 +2441,8 @@
    *  NOT redoable: "redo" on a delete would silently re-trash files while the
    *  user is stepping back through history. */
   type DeleteEntry = { kind: "delete"; label: string; stored: string[] };
-  type UndoEntry = MarkEntry | DeleteEntry;
+  type DevelopEntry = { kind: "develop" } & DevelopUndo;
+  type UndoEntry = MarkEntry | DeleteEntry | DevelopEntry;
   const UNDO_CAP = 100;
   let undoStack = $state<UndoEntry[]>([]);
   let redoStack = $state<UndoEntry[]>([]);
@@ -2476,6 +2553,7 @@
     if (tagsTouched) refreshTags();
   }
   async function undoLast() {
+    develop.save(); // a slider moved a moment ago is the last thing done
     const e = undoStack.at(-1);
     if (!e) {
       showUndoToast("Nothing to undo");
@@ -2509,7 +2587,8 @@
     }
     undoStack = undoStack.slice(0, -1);
     redoStack = [...redoStack, e];
-    await applySnaps(e.before);
+    if (e.kind === "develop") await develop.write(e.before);
+    else await applySnaps(e.before);
     showUndoToast(`Undid: ${e.label}`);
     api.logEvent(`UNDO ${e.label}`);
   }
@@ -2522,7 +2601,8 @@
     redoStack = redoStack.slice(0, -1);
     if (e.kind === "delete") return; // never re-delete from history (see DeleteEntry)
     undoStack = [...undoStack, e];
-    await applySnaps(e.after);
+    if (e.kind === "develop") await develop.write(e.after);
+    else await applySnaps(e.after);
     showUndoToast(`Redid: ${e.label}`);
     api.logEvent(`REDO ${e.label}`);
   }
@@ -3846,6 +3926,7 @@
       // Moving files out of the Trash by cut/paste would skip Restore's bookkeeping.
       if ((e.ctrlKey || e.metaKey) && (k === "x" || k === "v")) return;
     }
+    if (developKey(e, k)) return;
     if ((e.ctrlKey || e.metaKey) && k === "z") {
       void (e.shiftKey ? redoLast() : undoLast());
       e.preventDefault();
@@ -4140,7 +4221,7 @@
   const pairOnly = (meta: RelatedMeta) => meta.group.badges.length === 1 && meta.group.badges[0] === "RAW+JPEG";
 </script>
 
-<svelte:window {onkeydown} {onmouseup} oncontextmenu={onGlobalContextMenu} onpointerdown={onGlobalPointerDown} />
+<svelte:window {onkeydown} {onmouseup} onkeyup={(e) => (e.code === "Backslash" || e.key === "\\") && (develop.before = false)} onblur={() => { develop.before = false; develop.save(); }} onbeforeunload={() => develop.save()} oncontextmenu={onGlobalContextMenu} onpointerdown={onGlobalPointerDown} />
 
 {#snippet viewModes()}
       <div class="tool-group viewGroup">
@@ -4243,6 +4324,7 @@
           {#if item.rating > 0}<span class="chp stars"><span class="all">{"★".repeat(item.rating)}</span><span class="few">★ {item.rating}</span></span>{/if}
         </span>
         <span class="br">
+          {#if develop.saved.has(item.path)}<span class="chp devdot" title="Developed: it has its own light, colour or look"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></span>{/if}
           {#if item.ranges?.length}<span class="chp cutdot" title={`${item.ranges.length} in/out range${item.ranges.length === 1 ? "" : "s"} marked: ${item.ranges.length === 1 ? "it goes" : "they go"} to Edit as ${item.ranges.length === 1 ? "a segment" : "separate segments"}`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
           {#if item.events.length}<span class="chp evtdot" title={`Event: ${item.events.join(", ")}`}>✦</span>{/if}
           {#if item.tags.length}
@@ -4297,6 +4379,7 @@
       {/if}
       {#if item.label}<span class="s-lbl" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
       {#if item.rating > 0}<span class="s-stars">{"★".repeat(item.rating)}</span>{/if}
+      {#if develop.saved.has(item.path)}<span class="s-dev" title="Developed"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></span>{/if}
       {#if item.flag === "reject"}<span class="s-x">✕</span>{/if}
       {#if item.flag === "pick"}<span class="s-pick">✓</span>{/if}
       {#if item.missing}<span class="gonemark sm" title="File not found — right-click to relink">?</span>{/if}
@@ -4741,6 +4824,10 @@
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="13" height="10" rx="1.6"/><path d="M8.5 14.5V18M5 18h7"/><rect x="17.5" y="9" width="4.5" height="9" rx="1"/></svg>
         </button>
+        <button class="btn sm developBtn" class:on={develop.open && (viewMode === "loupe" || viewerOn)} disabled={inTrashFolder || !currentDir} aria-pressed={develop.open} onclick={() => { if (develop.open && viewMode !== "loupe" && !viewerOn) setView("loupe"); else toggleDevelop(); }} title="Develop (E): Auto, looks, light and colour for photos">
+          <svg class="btn-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>
+          <span class="actionText">Develop</span>
+        </button>
         <!-- Edit is its own window now (2026-10-04): this opens it beside the
              library, bringing the selected videos if its timeline is empty. -->
         <button class="btn sm editWinBtn" onclick={() => void openEditWindow("seed")} title="Open the Edit window (videos you select here go on its timeline: E adds them, or drag them across)">
@@ -4813,6 +4900,13 @@
             <div class="kbRow"><span class="keys"><kbd>`</kbd></span><span>Clear stars</span></div>
             <div class="kbRow"><span class="keys"><kbd>6</kbd>–<kbd>9</kbd></span><span>Color label</span></div>
             <div class="kbRow"><span class="keys">{#if isMac}<kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd>+<kbd>Z</kbd>{:else}<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd>{/if}</span><span>Undo / redo marks</span></div>
+            <div class="kbGroup">Develop (photos)</div>
+            <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Open / close Develop (a video goes to Edit)</span></div>
+            <div class="kbRow"><span class="keys"><kbd>A</kbd></span><span>Auto, on everything selected</span></div>
+            <div class="kbRow"><span class="keys"><kbd>\</kbd></span><span>Hold to see the photo as it came</span></div>
+            <div class="kbRow"><span class="keys"><kbd>Z</kbd></span><span>100 % and back (or click the photo)</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>C</kbd> / <kbd>V</kbd></span><span>Copy / paste settings</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⌥" : "Alt"}</kbd>+<kbd>V</kbd></span><span>Same as the photo before</span></div>
             <div class="kbGroup">Video (Focus or second screen)</div>
             <div class="kbRow"><span class="keys"><kbd>Space</kbd></span><span>Play / pause</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Space</kbd></span><span>Glimpse — sweep the clip to see what's in it</span></div>
@@ -5034,6 +5128,8 @@
         {:else if viewMode === "loupe"}
           <Loupe
             item={active}
+            covered={developing}
+            onshown={() => (developLeaving = null)}
             showInfo={showInfoOverlay}
             onchanged={refreshAfterMediaOutput}
             ontransport={onLoupeTransport}
@@ -5045,7 +5141,20 @@
               if (it) it.ranges = r;
             }}
             bind:this={loupeComp}
-          />
+          >
+            {#if developing || developLeaving}
+              <DevelopStage
+                item={developing ? develop.item! : developLeaving!.item}
+                develop={developing ? develop.shown : developLeaving!.develop}
+                before={develop.before}
+                near={developNear}
+                tile={stripThumbTier}
+                onopened={(path, info) => path === develop.path && (develop.info = info)}
+                onfail={(path, reason) => path === develop.path && (develop.failed = reason)}
+                bind:this={developStage}
+              />
+            {/if}
+          </Loupe>
         {:else if viewMode === "details"}
           <DetailsView
             items={view}
@@ -5253,6 +5362,10 @@
       {/if}
     {/if}
   </main>
+
+  {#if develop.open && !inTrashFolder && fsMode !== 2 && (viewMode === "loupe" || viewerOn)}
+    <DevelopPanel item={active} targets={developTargets} onclose={toggleDevelop} onedit={() => void openEditWindow("append")} onexport={() => {}} />
+  {/if}
 
   <!-- dim / lights-out scrim: darkens all chrome, the photo viewport stays lit -->
   {#if dimLevel > 0}
@@ -5965,6 +6078,8 @@
   .chp.kind { letter-spacing: 0.03em; }
   .chp.stars { color: var(--photo-star); font-size: 12px; letter-spacing: 0.04em; }
   .chp.evtdot { color: #a9c6ff; }
+  .chp.devdot svg, .s-dev svg { display: block; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
+  .s-dev { position: absolute; right: 3px; bottom: 3px; padding: 1px 2px; border-radius: 4px; background: rgba(12, 13, 14, 0.62); color: #fff; }
   .chp.dur { font-variant-numeric: tabular-nums; }
   .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
   .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }
