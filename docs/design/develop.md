@@ -278,7 +278,79 @@ counterpart.
 
 ---
 
-## 7. Licences
+## 7. The looks on videos
+
+`look_cube` (for ffmpeg) and `look_lut` (for the preview) hold the same table. **It expects
+what a photo is: sRGB colours at full range, red, green and blue.** A video isn't that yet, so
+its colours have to be brought there first, and back afterwards.
+
+### Export: before and after `lut3d`
+
+```
+scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=gbrp10le,
+lut3d=file=look.cube:interp=tetrahedral,
+scale=out_color_matrix=bt709:out_range=tv,format=yuv420p
+```
+
+with `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709` on the output.
+
+| Footage | What changes |
+|---|---|
+| Ordinary video, 8 or 10 bit (the drone, the Osmo, the phone's normal mode) | Nothing: the chain above. Ten bits stay ten bits through the look |
+| Full-range video (Nikon's 10-bit files say `pc`) | `in_range=pc`. Said wrongly, blacks and whites are cut |
+| HDR (`smpte2084` from the phone, `arib-std-b67` from others) | `TONEMAP_CHAIN` (commands.rs) first, ending in `format=yuv420p10le`, then the chain above |
+| Untagged video (some older H.264) | Say `bt709` and `tv`: ffmpeg otherwise takes it for old standard-definition colour |
+| Flat footage (D-Log M, N-Log) | Its own correction table first, then the look. **Nothing in the file says that it is flat**: the tags are the same as for ordinary video. So this has to be a choice per clip ("Flat footage"), not a guess. Nikon publishes N-Log's curve; DJI doesn't publish D-Log M's, only a `.cube` of its own |
+
+Order in the Edit window's filter chain: HDR to ordinary, crop and scale, then the look, then
+sharpening. The path of the `.cube` needs ffmpeg's escaping on Windows (`C\:/...`); writing it
+into the export's own folder and running ffmpeg there avoids that.
+
+A clip's own sliders go into the same table (`look_cube` takes a whole `Develop`), as long as
+they are of the kind that depends on colour alone (section 2, "Looks").
+
+### Preview: WebGL
+
+A `<video>` as a texture, the table as a 3D texture, one triangle:
+
+- **`crossorigin="anonymous"` on the `<video>`, set before `src`.** Without it the browser
+  refuses to hand the picture over ("contains cross-origin data").
+- `UNPACK_COLORSPACE_CONVERSION_WEBGL` = `NONE`. The browser has already turned the video into
+  full-range red, green and blue.
+- The table: `texImage3D(TEXTURE_3D, 0, RGBA8, 33, 33, 33, 0, RGBA, UNSIGNED_BYTE, bytes)`,
+  `LINEAR`, `CLAMP_TO_EDGE`, looked up at `(colour * 32.0 + 0.5) / 33.0`.
+- One frame costs about 1 ms (4K included, GTX 1070), so it can follow playback.
+- The strength slider: ask for a new table (30 ms). `mix(colour, looked, amount)` in the shader
+  is only close to the engine's `amount`, and only while the table holds nothing but the look.
+
+### Tested (one frame each of five real clips, difference as mean ΔE2000)
+
+| | Teal and orange | Golden hour + 4 sliders | Classic |
+|---|---|---|---|
+| Drone, 8 bit | 2.2 | 2.0 | 0.6 |
+| Phone, 8 bit | 1.1 | 1.1 | 0.4 |
+| Osmo, 10 bit | 1.2 | 1.2 | 0.3 |
+| Nikon, 10 bit, full range | 1.4 | 1.2 | 0.3 |
+| Phone, HDR (PQ) | 1.2 | 1.2 | 0.4 |
+
+That is ffmpeg's finished H.264 file against the engine on the same frame. Nearly all of it is
+the video's own compression and half-size colour: the drone clip without any look differs by
+1.4, and the table against the engine on the same pixels by 0.3.
+
+The WebGL preview against the engine: ordinary clips 0.9-2.0 (areas of the picture, since the
+browser may show a neighbouring frame).
+
+**HDR clips look different while playing.** The browser has its own way of showing HDR on an
+ordinary screen: darker and greyer than the export (lightness 50 against 58, strength of
+colour 2 against 6, ΔE 8.7). That was so before the looks too. To make the preview honest,
+play such a clip from a proxy made with `TONEMAP_CHAIN`; `ensure_proxy` in video.rs doesn't use
+it yet.
+
+**Not tested:** HLG (no such clip was found), D-Log M and N-Log with their own tables.
+
+---
+
+## 8. Licences
 
 `rawler` is LGPL-2.1. It is used unchanged from crates.io, and this repository is public, so
 anyone can rebuild the app against another version of it, which is what the licence asks for.

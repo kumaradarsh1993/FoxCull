@@ -41,5 +41,17 @@ place written into it (the old one carried none of that) and any Develop setting
   Shift+C opens it, Enter closes it. Copying settings leaves the crop out unless "Copy with
   crop" is used, because a crop belongs to its photo.
 
-**Not done:** the panel; the Edit window still has its own older looks (mapping in the design
+- **Fixed: leafing with the panel open could hang the picture for minutes** (in nightlies 30
+  and 31). Holding an arrow key asked for every photo passed by, and each RAW is read with
+  every core, so dozens were read at once: one took up to 137 s, and memory went with them.
+  Now two are read at a time, photos passed by are never started, and one that is overtaken
+  while it waits is dropped. A second cause showed up while proving it: a core that waited
+  for its part of a photo picked up the next set of look thumbnails instead, and only came
+  back when the leafing stopped (8-10 s). Those sets are now made one at a time.
+- *Fixed:* a square crop could come out one pixel off square.
+- *The looks on videos are prepared, not built in*: how a video's colours have to be brought to
+  the table and back, for the export and for a WebGL preview, tested on five real clips
+  (design document, section 7).
+
+**Not done:** the Edit window still has its own older looks (mapping in the design
 document); Nikon's "high efficiency" RAWs can't be read and use the camera's JPEG.
