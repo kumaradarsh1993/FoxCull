@@ -622,8 +622,9 @@ class ActivityStore {
     this.tell();
   }
 
+  /** "Clear" beside the finished ones. What failed goes one by one. */
   clearFinished() {
-    for (const j of Object.values(this.jobs)) if (j.state !== "running") this.dismiss(j.id);
+    for (const j of this.finished) this.dismiss(j.id);
   }
 
   // ── the older API, kept for its many callers ─────────────────────────────
