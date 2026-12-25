@@ -1,0 +1,364 @@
+//! The Develop commands: settings in and out of the catalog, Auto for many photos,
+//! and the live preview. `docs/design/develop.md` is the contract for the UI.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::Mutex;
+use rayon::prelude::*;
+use serde::Serialize;
+use tauri::ipc::Response;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::catalog::Catalog;
+use crate::commands::{emit_job, job_finished, job_token, rel_of, Activity, AppState};
+use crate::develop::{self, Channels, Develop, Picture};
+use crate::raw_decode::{Opened, Size};
+use crate::{auto, looks, photo, thumbs};
+
+// ─────────────────────────────────── settings ───────────────────────────────
+
+/// The settings of those of `paths` that have any.
+#[tauri::command]
+pub fn develop_get(paths: Vec<String>) -> HashMap<String, Develop> {
+    paths.into_iter().filter_map(|p| crate::developed::of(Path::new(&p)).map(|d| (p, (*d).clone()))).collect()
+}
+
+#[derive(Serialize, Clone)]
+struct Changed {
+    paths: Vec<String>,
+    /// The new settings, or null when they were taken away.
+    develop: Option<Develop>,
+}
+
+/// Save (or take away) settings, drop the pictures made with the old ones and
+/// tell the windows, which then ask for new thumbnails.
+fn save(app: &AppHandle, rows: Vec<(String, Option<Develop>)>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let (root, cache) = (state.root.lock().clone(), state.cache_dir.lock().clone());
+    let old: Vec<_> = rows.iter().map(|(p, _)| crate::developed::of(Path::new(p))).collect();
+    let entries: Vec<_> = rows.iter().map(|(p, d)| (rel_of(&root, p), d.clone())).collect();
+    app.state::<Catalog>().set_develops(&entries).map_err(|e| e.to_string())?;
+    for ((path, new), old) in rows.iter().zip(old) {
+        if let Some(old) = old.filter(|o| new.as_ref().map(Develop::key) != Some(o.key())) {
+            thumbs::forget_developed(&cache, Path::new(path), &old);
+        }
+    }
+    let mut groups: Vec<Changed> = Vec::new();
+    for (path, develop) in rows {
+        match groups.iter_mut().find(|g| g.develop == develop) {
+            Some(g) => g.paths.push(path),
+            None => groups.push(Changed { paths: vec![path], develop }),
+        }
+    }
+    for g in groups {
+        let _ = app.emit("develop-changed", g);
+    }
+    Ok(())
+}
+
+/// Give every one of `paths` these settings, or none (`null`). Settings that do
+/// nothing count as none.
+#[tauri::command]
+pub async fn develop_set(app: AppHandle, paths: Vec<String>, develop: Option<Develop>) -> Result<(), String> {
+    let d = develop.map(Develop::clean).filter(|d| !d.is_neutral());
+    tauri::async_runtime::spawn_blocking(move || save(&app, paths.into_iter().map(|p| (p, d.clone())).collect()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+pub struct Failed {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoOutcome {
+    pub done: usize,
+    pub failed: Vec<Failed>,
+    pub cancelled: bool,
+}
+
+/// Photos worked on at the same time. Each one already uses every core for most of
+/// its work; more would only make each take longer and use more memory.
+pub const AT_ONCE: usize = 3;
+
+/// Auto for every one of `paths`, saved photo by photo. A look, its strength and
+/// the finishing touches (vignette, grain, sharpening, noise) stay as they were.
+/// Shows in the job list under `job`, and stops with `cancel_job(job)`.
+#[tauri::command]
+pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Result<AutoOutcome, String> {
+    let paths: Vec<String> = paths.into_iter().filter(|p| is_photo(p)).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let stop = job_token(&job);
+        let total = paths.len() as u64;
+        let label = if total == 1 { "Auto for 1 photo".to_string() } else { format!("Auto for {total} photos") };
+        let tell = |done: u64, state: &str, detail: Option<String>| {
+            emit_job(&app, Activity { id: job.clone(), label: label.clone(), done, total, state: state.into(), detail, cancellable: state == "running", ..Default::default() });
+        };
+        tell(0, "running", None);
+        let done = AtomicUsize::new(0);
+        let failed = Mutex::new(Vec::new());
+        side_by_side(&paths, |path| {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let result = photo::open(Path::new(path), Size::Quick(960)).and_then(|o| {
+                let mut d = auto::auto(&o.picture);
+                d.auto = true;
+                if let Some(old) = crate::developed::of(Path::new(path)) {
+                    (d.look, d.amount) = (old.look.clone(), old.amount);
+                    (d.vignette, d.grain, d.sharpen, d.noise) = (old.vignette, old.grain, old.sharpen, old.noise);
+                }
+                save(&app, vec![(path.clone(), Some(d).filter(|d| !d.is_neutral()))])
+            });
+            if let Err(reason) = result {
+                crate::log::line(&format!("AUTO-FAIL {path:?}: {reason}"));
+                failed.lock().push(Failed { path: path.clone(), reason });
+            }
+            let n = done.fetch_add(1, Ordering::SeqCst) + 1;
+            tell(n as u64, "running", Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()));
+        });
+        let cancelled = stop.load(Ordering::SeqCst);
+        job_finished(&job, &stop);
+        let failed = failed.into_inner();
+        let seen = done.into_inner();
+        let detail = (!failed.is_empty()).then(|| format!("{} could not be read", failed.len()));
+        tell(seen as u64, if cancelled { "cancelled" } else { "done" }, detail);
+        Ok(AutoOutcome { done: seen - failed.len(), failed, cancelled })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub fn is_photo(path: &str) -> bool {
+    use crate::media::Kind;
+    matches!(crate::media::classify(Path::new(path)), Kind::Raw | Kind::Image)
+}
+
+/// Run `work` on every item, [`AT_ONCE`] at a time and in order. Plain threads: on
+/// rayon's own, a photo waiting for its rows would start on the next photo.
+pub fn side_by_side<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..AT_ONCE.min(items.len()) {
+            s.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    work(item);
+                }
+            });
+        }
+    });
+}
+
+// ─────────────────────────────────── preview ────────────────────────────────
+
+/// An open photo, kept so that moving a slider doesn't read it again.
+struct Source {
+    path: PathBuf,
+    stamp: (i64, u64),
+    size: Size,
+    /// Filled by the first who needs it; the others wait for that one.
+    opened: Mutex<Option<Arc<Opened>>>,
+    /// The same with its noise taken out, and by how much.
+    quiet: Mutex<Option<(f32, Arc<Picture>)>>,
+}
+
+/// The photo on screen, the one before and after it, and one more.
+const KEEP: usize = 4;
+static SOURCES: LazyLock<Mutex<Vec<Arc<Source>>>> = LazyLock::new(Default::default);
+
+fn stamp(path: &Path) -> Result<(i64, u64), String> {
+    let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+    Ok((t, m.len()))
+}
+
+/// `edge` 0 is every pixel.
+fn source(path: &Path, edge: u32) -> Result<(Arc<Source>, Arc<Opened>), String> {
+    let size = if edge == 0 { Size::Full } else { Size::Quick(edge as usize) };
+    let stamp = stamp(path)?;
+    let s = {
+        let mut all = SOURCES.lock();
+        let at = all.iter().position(|s| s.path == path && s.stamp == stamp && s.size == size);
+        let s = match at {
+            Some(i) => all.remove(i),
+            None => Arc::new(Source { path: path.into(), stamp, size, opened: Mutex::default(), quiet: Mutex::default() }),
+        };
+        // One full-size photo is as heavy as eight previews: keep no other beside it.
+        if size == Size::Full {
+            all.retain(|s| s.size != Size::Full);
+        }
+        all.insert(0, s.clone());
+        all.truncate(KEEP);
+        s
+    };
+    let mut slot = s.opened.lock();
+    let opened = match &*slot {
+        Some(o) => o.clone(),
+        None => {
+            let t = std::time::Instant::now();
+            let o = Arc::new(photo::open(path, size).inspect_err(|e| crate::log::line(&format!("DEVELOP-FAIL {path:?}: {e}")))?);
+            crate::log::line(&format!(
+                "DEVELOP-OPEN {} {}x{} in {}ms {}match={:.2} {}",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                o.picture.w,
+                o.picture.h,
+                t.elapsed().as_millis(),
+                o.took,
+                o.match_error.unwrap_or(f32::NAN),
+                o.note.as_deref().unwrap_or_default()
+            ));
+            *slot = Some(o.clone());
+            o
+        }
+    };
+    drop(slot);
+    Ok((s, opened))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedInfo {
+    pub width: usize,
+    pub height: usize,
+    /// Long side of the photo itself.
+    pub full_edge: usize,
+    /// True when these are the sensor's own data: highlights can come back.
+    pub raw: bool,
+    /// Why a RAW shows the camera's JPEG instead of its own data.
+    pub note: Option<String>,
+}
+
+/// Get a photo ready, so that its first preview comes at once: for the photo being
+/// opened, and for the next one while this one is looked at.
+#[tauri::command]
+pub async fn develop_open(path: String, edge: u32) -> Result<OpenedInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, o) = source(Path::new(&path), edge)?;
+        let p = &o.picture;
+        Ok(OpenedInfo { width: p.w, height: p.h, full_edge: p.full_edge, raw: p.rendering.is_some(), note: o.note.clone() })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The newest request of each lane; older ones give up at the next step.
+static NEWEST: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = LazyLock::new(Default::default);
+/// What a dropped request answers.
+const STALE: &str = "stale";
+
+/// The photo with these settings: 8 bytes (width and height, 32 bits each, low
+/// byte first), then a JPEG. (Bare pixels took three times as long to arrive: the
+/// webview takes in about 50 MB a second.) It keeps colour at every pixel, so that
+/// reds and soft gradients look as they will in the export. Asking again before the answer came
+/// makes the older request fail with "stale", so a dragged slider never queues up.
+/// `lane` keeps two pictures on screen at once (before and after) apart.
+#[tauri::command]
+pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, lane: Option<String>) -> Result<Response, String> {
+    let newest = NEWEST.lock().entry(lane.unwrap_or_default()).or_default().clone();
+    let mine = newest.fetch_add(1, Ordering::SeqCst) + 1;
+    let current = move || if newest.load(Ordering::SeqCst) == mine { Ok(()) } else { Err(STALE.to_string()) };
+    tauri::async_runtime::spawn_blocking(move || {
+        current()?;
+        let d = develop.unwrap_or_default().clean();
+        let (s, o) = source(Path::new(&path), edge)?;
+        current()?;
+        let p = &o.picture;
+        let px = if d.noise > 0.0 {
+            let quiet = {
+                let mut slot = s.quiet.lock();
+                current()?;
+                match &*slot {
+                    Some((n, q)) if *n == d.noise => q.clone(),
+                    _ => {
+                        let q = Arc::new(develop::denoise(p, d.noise / 100.0));
+                        *slot = Some((d.noise, q.clone()));
+                        q
+                    }
+                }
+            };
+            current()?;
+            develop::render_quiet(&quiet, &d, Channels::Rgb, 0.0)
+        } else {
+            develop::render(p, &d, Channels::Rgb)
+        };
+        current()?;
+        let jpeg = crate::photo_export::encode(&px, p.w, p.h, (93, true), false)?;
+        current()?;
+        let mut out = Vec::with_capacity(8 + jpeg.len());
+        out.extend((p.w as u32).to_le_bytes());
+        out.extend((p.h as u32).to_le_bytes());
+        out.extend(jpeg);
+        Ok(Response::new(out))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ──────────────────────────────────── looks ─────────────────────────────────
+
+#[derive(Serialize)]
+pub struct LookInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub group: &'static str,
+    pub note: &'static str,
+}
+
+/// Every look, in the order to show them.
+#[tauri::command]
+pub fn looks_list() -> Vec<LookInfo> {
+    looks::LOOKS.iter().map(|l| LookInfo { id: l.id, name: l.name, group: l.group, note: l.note }).collect()
+}
+
+/// This photo, `edge` long, once with each look at full strength and otherwise with
+/// `develop`: 12 bytes (how many, width, height), then that many RGBA pictures in
+/// the order of `looks_list`.
+#[tauri::command]
+pub async fn look_strip(path: String, edge: u32, develop: Option<Develop>) -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // The preview's source is most likely open already; if not, a tile will do.
+        let path = Path::new(&path);
+        let ready = SOURCES.lock().iter().find(|s| s.path == path).and_then(|s| s.opened.try_lock().and_then(|o| o.clone()));
+        let p = match ready {
+            Some(o) => o.picture.shrunk(edge as usize),
+            None => photo::open_tile(path, crate::media::classify(path), edge as usize)?.picture,
+        };
+        let mut base = develop.unwrap_or_default().clean();
+        // Too small to see, and slow or misleading at this size.
+        (base.noise, base.sharpen, base.grain) = (0.0, 0.0, 0.0);
+        let tiles: Vec<Vec<u8>> = looks::LOOKS
+            .par_iter()
+            .map(|l| {
+                let d = Develop { look: Some(l.id.into()), amount: 1.0, ..base.clone() };
+                develop::render_quiet(&p, &d, Channels::Rgba, 0.0)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(12 + tiles.len() * p.w * p.h * 4);
+        for v in [tiles.len(), p.w, p.h] {
+            out.extend((v as u32).to_le_bytes());
+        }
+        tiles.iter().for_each(|t| out.extend(t));
+        Ok(Response::new(out))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The colour part of `develop` as a table for video: 33 x 33 x 33 RGBA, red
+/// fastest, then green, then blue (143,748 bytes).
+#[tauri::command]
+pub async fn look_lut(develop: Develop) -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || Response::new(develop::lut_rgba(&develop.clean()))).await.map_err(|e| e.to_string())
+}
+
+/// The same table as the text of a `.cube` file, for ffmpeg's `lut3d`.
+#[tauri::command]
+pub async fn look_cube(develop: Develop) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || develop::cube(&develop.clean())).await.map_err(|e| e.to_string())
+}

@@ -11,7 +11,7 @@
 
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { OriginInfo } from "$lib/origins.svelte";
-import type { MediaItem, VideoSegment } from "$lib/types";
+import type { Develop, MediaItem, VideoSegment } from "$lib/types";
 
 /** Where the viewer window is (Rust `ViewerInfo`). */
 export interface ViewerInfo {
@@ -36,6 +36,12 @@ export interface ViewerShow {
   castState: string | null;
   /** Two to four items side by side, or null for one at a time. */
   compare: MediaItem[] | null;
+}
+
+export interface ViewerLive {
+  path: string;
+  develop: Develop | null;
+  before: boolean;
 }
 
 /** Library → viewer: drive its player. */
@@ -76,6 +82,9 @@ interface Events {
   "viewer-hello": null;
   "viewer-show": ViewerShow;
   "viewer-cmd": ViewerCmd;
+  /** The Develop panel is open in the library: what to show of this photo, as the
+   *  sliders move. null when it's closed. */
+  "viewer-live": ViewerLive | null;
   "viewer-player": PlayerState | null;
   "viewer-key": ViewerKey;
   "viewer-pick": string;

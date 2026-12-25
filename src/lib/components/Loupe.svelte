@@ -4,7 +4,8 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { developVersion } from "$lib/develop.svelte";
+  import { untrack, type Snippet } from "svelte";
   import { api } from "$lib/api";
   import { activity } from "$lib/activity.svelte";
   import {
@@ -48,8 +49,17 @@
     oncasttoggle = () => {},
     onranges = () => {},
     onstate,
+    covered = false,
+    onshown = () => {},
+    children,
   }: {
     item: MediaItem | null;
+    /** The Develop panel draws the photo itself, over this (`children`): no
+     *  previews are made or loaded meanwhile. */
+    covered?: boolean;
+    /** This photo is painted. */
+    onshown?: () => void;
+    children?: Snippet;
     showInfo?: boolean;
     /** Its camera and what is known about a Google Photos copy's original. */
     origin?: OriginInfo | null;
@@ -433,8 +443,11 @@
     return { w: stageH * aspect, h: stageH };
   });
 
+  let shownFor: string | null = null; // the photo `curSrc` is of
+  let look = $derived(item && !covered ? developVersion(item.path) : 0);
   $effect(() => {
     const it = item;
+    void look; // developed: show the new picture
     const my = ++epoch;
     failed = false;
     videoErr = false;
@@ -584,9 +597,15 @@
     // the sharp load is slow (cold cache), fall back to the classic blur-up so
     // the user still gets instant feedback.
     vsrc = null;
+    if (covered) {
+      curSrc = null;
+      shownFor = null;
+      return;
+    }
     let sharpDone = false;
     const slow = setTimeout(() => {
       if (my !== epoch || sharpDone) return;
+      if (shownFor === it.path) return; // developed anew: what's there stays until it's made
       loadThumb(it.path, 320).then((s) => {
         if (my === epoch && !sharpDone && s) {
           lowSrc = s;
@@ -616,6 +635,8 @@
         curEdge = edge;
         showLow = false;
         lowSrc = null;
+        shownFor = it.path;
+        onshown();
       } catch {
         if (my === epoch) {
           curSrc = null;
@@ -1511,6 +1532,7 @@
       {/if}
     </div>
   {/if}
+  {@render children?.()}
   {#if infoVisible && item}
     <div class="infoOverlay">
       {#each infoRows as row}

@@ -11,6 +11,7 @@
 // ratios, marks, tags, events — so every surface can be checked at real window
 // sizes and themes. Settings persist in localStorage so a theme or UI scale
 // survives a reload. Nothing here is a spec of backend behaviour.
+import { developHandlers } from "./mock-develop";
 
 type Args = Record<string, any>;
 
@@ -250,6 +251,10 @@ function trashFor(root: string) {
 const created = new Map<string, string[]>();
 
 const HANDLERS: Record<string, (a: Args) => unknown> = {
+  ...developHandlers(mockEmit, fakeJob, async (id, label, done, total, state) => {
+    const { activity } = await import("$lib/activity.svelte");
+    activity.ingest({ id, label, done, total, state });
+  }, (path, edge) => artFor(path, edge), (path) => byPath.get(path)?.aspect ?? [3, 2]),
   list_drives: () => DRIVES,
   create_folder: (a) => {
     const list = created.get(a.parent) ?? [];

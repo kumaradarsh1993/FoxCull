@@ -140,6 +140,8 @@ function summary(j: Job): string | undefined {
 function classify(id: string): { kind: JobKind; quiet: boolean } {
   // The launch-time catalog check is housekeeping; what it reconnects isn't.
   if (id === "catalog-scan") return { kind: "scan", quiet: true };
+  // Auto on the photo you are looking at: the photo itself shows the result.
+  if (id.startsWith("auto-one:")) return { kind: "info", quiet: true };
   const pre = id.split(/[:-]/)[0];
   switch (pre) {
     case "warm":
