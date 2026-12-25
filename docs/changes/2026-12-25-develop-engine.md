@@ -31,5 +31,15 @@ place written into it (the old one carried none of that) and any Develop setting
 - *The release build unwinds instead of aborting on a panic*: the RAW library panics on some
   damaged files, and one of those must not end an export of five hundred.
 
+**Added later the same day**
+
+- *A slider on the move gets half-size pictures* (`draft`), and the sharp one 0.14 s after it
+  stops. On a 4K screen the full picture took too long to keep up with the hand.
+- *Turn, straighten and crop*, in the panel's "Crop" group: a box on the photo with corners
+  and sides to drag, six shapes, quarter turns, and a tilt of up to 15 degrees. It is part of
+  the photo's settings, so tiles, the second screen and the export show the same frame.
+  Shift+C opens it, Enter closes it. Copying settings leaves the crop out unless "Copy with
+  crop" is used, because a crop belongs to its photo.
+
 **Not done:** the panel; the Edit window still has its own older looks (mapping in the design
 document); Nikon's "high efficiency" RAWs can't be read and use the camera's JPEG.

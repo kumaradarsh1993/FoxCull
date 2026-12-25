@@ -27,6 +27,7 @@ did on the camera, with more detail and with the highlights the JPEG had cut off
 | `auto.rs` | picks the sliders for a photo | the engine |
 | `raw_decode.rs` | sensor data to a `Picture`, colours matched to the camera's JPEG | files |
 | `icc.rs` | reads phone and camera colour profiles (Display P3, Adobe RGB) | nothing |
+| `frame.rs` (and `src/lib/frame.ts`) | quarter turns, straightening, crop | pixels only |
 | `photo.rs` | opens any photo as a `Picture` | all of the above |
 | `developed.rs` | which photos have settings, in memory, for the thumbnails | the catalog fills it |
 | `develop_cmds.rs` | the commands in section 2 | the app |
@@ -37,6 +38,16 @@ per channel in linear light (exposure, white balance, the highlight shoulder) â†
 33 x 33 x 33 table (contrast, whites, blacks, saturation, vibrance, the look) â†’
 sharpening, vignette, grain, dithering. Every radius is a fraction of the picture, so a
 1600 px preview and the 6000 px export show the same thing.
+
+**The frame comes before all of it.** Turning, straightening and cropping make a new
+`Picture`, and `render` gets that. So a vignette sits in the corners of the crop, Auto
+measures only what is kept, and the preview, tiles, second screen and export can't differ.
+The order is: quarter turns, then the photo is tilted around its middle inside a window as
+large as itself, then the crop box, which lies straight in that window. A box that would
+show an empty corner is made smaller around its own middle; the box that was drawn is what
+is saved, so tilting back gives it back. A photo that is half cut away is read twice as
+large, so a crop is as sharp as the whole. Tilting uses a cubic curve between pixels; turns
+and plain crops are the very same pixels.
 
 **A photo with no settings costs nothing extra**: `developed::of` looks in an empty map.
 
@@ -63,17 +74,26 @@ interface Develop {            // every field optional; a missing one does nothi
   auto?: boolean;              // set by developAuto. For the screen only: it changes no pixel,
                                // doesn't count as a setting, and isn't part of the cache name.
                                // Send it back without it once a light or colour slider moves
+  frame?: {                    // turned, straightened, cropped; left out for the whole photo
+    turn?: number;             // quarter turns to the right, 0..3
+    angle?: number;            // degrees to the right, -45..45
+    crop?: [x, y, w, h];       // fractions of the turned photo
+    ratio?: string;            // the shape the box is held to in the panel; changes no pixel
+  };
 }
 ```
 
 Plus is brighter, warmer (`temp`), more magenta (`tint`), lighter corners (`vignette`).
 Out-of-range values are brought back in. All zero and no look counts as no settings.
+`developSet` writes exactly what it is given: copying settings to another photo should leave
+that photo's own `frame` in place (`develop-session.svelte.ts` does, unless "Copy with crop"
+was used).
 
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
 | `developGet(paths)` | `develop_get` | `{ paths: string[] }` | `Record<path, Develop>`, only those that have settings. From memory: call it for a whole folder |
 | `developSet(paths, develop)` | `develop_set` | `{ paths, develop: Develop \| null }` | nothing. Same settings for all of `paths` (that is "paste to selected"); `null` resets. Emits `develop-changed` |
-| `developAuto(paths, job)` | `develop_auto` | `{ paths, job: string }` | `{ done, failed: {path, reason}[], cancelled }`. Three photos at a time, each saved when ready. Replaces the light and colour sliders; keeps `look`, `amount`, `vignette`, `grain`, `sharpen`, `noise`. Videos are ignored |
+| `developAuto(paths, job)` | `develop_auto` | `{ paths, job: string }` | `{ done, failed: {path, reason}[], cancelled }`. Three photos at a time, each saved when ready. Replaces the light and colour sliders; keeps `look`, `amount`, `vignette`, `grain`, `sharpen`, `noise`, `frame`. Videos are ignored |
 
 Event **`develop-changed`** `{ paths: string[], develop: Develop | null }` goes to every
 window after each save (once per photo during Auto). `developVersion(path)` in
@@ -88,10 +108,10 @@ usual `activity` events (`done`/`total` photos, `detail` = file name), and
 
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
-| `developOpen(path, edge)` | `develop_open` | `{ path, edge: number }` | `{ width, height, fullEdge, raw, note }`. Reads the photo so that the first preview is instant. Call it for the photo being opened, then for the next one |
+| `developOpen(path, edge, develop?)` | `develop_open` | `{ path, edge: number, develop?: Develop \| null }` | `{ width, height, fullEdge, raw, note }`, the sizes being the whole photo's. Reads the photo so that the first preview is instant; give the settings it will be shown with, because a cropped photo is read larger. Call it for the photo being opened, then for the next one |
 | `developPreview(path, develop, edge, lane?, draft?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string, draft?: boolean }` | bytes: width and height (u32, low byte first), then a JPEG. The wrapper gives `{ width, height, image: ImageBitmap }`: `ctx.drawImage(p.image, 0, 0)`, then `p.image.close()`. Or `null` when a newer request overtook this one |
 
-- `edge` is the long side in pixels, `0` for every pixel (the 100 % view). The picture can
+- `edge` is the long side of what comes back (after the crop) in pixels, `0` for every pixel (the 100 % view). The picture can
   come back smaller: never larger than the photo, and from a RAW at most half the sensor's
   width unless `edge` is 0. Use one `edge` per photo while it is open: each is read separately.
 - **Newest wins.** Send a request on every slider move without waiting; the older ones answer
