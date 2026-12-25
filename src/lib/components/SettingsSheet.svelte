@@ -4,6 +4,7 @@
     | "playback"
     | "speed"
     | "files"
+    | "people"
     | "controls"
     | "about"
     | "excludes"
@@ -31,6 +32,8 @@
   import type { LibraryInfo } from "$lib/types";
   import ControllerPanel from "./ControllerPanel.svelte";
   import ExcludePanel from "./ExcludePanel.svelte";
+  import FacesSettings from "./people/FacesSettings.svelte";
+  import RemovedList from "./RemovedList.svelte";
   import UpdatePanel from "./UpdatePanel.svelte";
 
   let {
@@ -50,6 +53,7 @@
     scanning = false,
     oncheckcatalog,
     onshortcuts,
+    onpeople,
   }: {
     page?: SettingsPage;
     onclose: () => void;
@@ -69,6 +73,8 @@
     scanning?: boolean;
     oncheckcatalog: () => void;
     onshortcuts: () => void;
+    /** Opens the People page. */
+    onpeople: () => void;
   } = $props();
 
   type Section = Exclude<SettingsPage, "excludes" | "controller">;
@@ -77,6 +83,7 @@
     { id: "playback", title: "Playback", blurb: "How videos play in the grid, in Focus and in Glimpse." },
     { id: "speed", title: "Speed & storage", blurb: "Building previews ahead of time, and what they take on disk." },
     { id: "files", title: "Files & catalog", blurb: "Deleting, the Trash, and the catalog that remembers your marks." },
+    { id: "people", title: "People", blurb: "Who is in your photos. Found on this computer, and kept on it." },
     { id: "controls", title: "Controls", blurb: "Keyboard, mouse buttons and a game controller." },
     { id: "about", title: "About & updates", blurb: "The version you're running and what's newer." },
   ];
@@ -98,7 +105,7 @@
     { id: "tileLength", section: "appearance", card: "Layout", label: "Video length on tiles", desc: "A small badge with each video's length.", keys: "duration badge tile" },
     { id: "tileName", section: "appearance", card: "Layout", label: "File names on tiles", desc: "The file name under every tile.", keys: "caption filename tile" },
     { id: "tileBadges", section: "appearance", card: "Layout", label: "Marks on tiles", desc: "Minimal shows the flag, stars and colour. Standard adds length and stacks, and shows segments, events and tags when you point at a tile. Everything shows all of it, always.", keys: "badges icons overlay tile marks clutter" },
-    { id: "stacks", section: "appearance", card: "Layout", label: "Stacks", desc: "RAW+JPEG pairs, and a shot with its edits and exports. Folded shows one tile per stack.", keys: "related raw jpeg fold collapse expand group" },
+    { id: "stacks", section: "appearance", card: "Layout", label: "Stacks", desc: "RAW with its JPEG, bursts, and a shot with its edits and exports. Folded, a stack is one tile and a mark goes to all its files.", keys: "related raw jpeg fold collapse expand group" },
 
     { id: "autoplay", section: "playback", card: "Videos", label: "Play videos when opened", desc: "A clip starts playing as soon as it opens in Focus.", keys: "autoplay auto play" },
     { id: "minimalBar", section: "playback", card: "Videos", label: "Minimal video bar", desc: "The controls shrink to a thin line until you hover, so the picture stays edge to edge.", keys: "transport controls hover player" },
@@ -111,10 +118,13 @@
 
     { id: "deleteMode", section: "files", card: "Deleting", label: "When you delete", desc: "The in-app Trash keeps files on the same drive, to preview and restore. The system Trash is Finder's or Windows' bin.", keys: "delete recycle bin trash remove" },
     { id: "trash", section: "files", card: "Deleting", label: "Trash", desc: "Preview, play and restore anything before it's gone for good.", keys: "recycle restore deleted" },
+    { id: "removedList", section: "files", card: "Deleting", label: "List of deleted files", desc: "FoxCull remembers what you delete, so the same photos can be taken out of Google Photos later. Photos you still have another copy of are left out of the list.", keys: "google photos export json deleted rejected removed takeout", wide: true },
     { id: "scanOnLaunch", section: "files", card: "Catalog", label: "Check the catalog at launch", desc: "Finds rated and tagged files that moved or were renamed outside FoxCull, and reconnects them.", keys: "scan integrity missing moved relink startup" },
     { id: "checkNow", section: "files", card: "Catalog", label: "Check for moved files now", desc: "The same check, on this drive, right away.", keys: "scan integrity missing moved relink" },
     { id: "excludes", section: "files", card: "Catalog", label: "Excluded folders", desc: "Folders FoxCull never scans, counts or shows.", keys: "ignore skip hide system folders", link: true },
     { id: "library", section: "files", card: "Where it's kept", label: "Library on this drive", desc: "Each drive keeps its own catalog, preview cache and Trash in a _FoxCull folder, so they travel with it.", keys: "catalog location path folder _foxcull", wide: true },
+
+    { id: "people", section: "people", card: "", label: "People in your photos", desc: "Turn it on, learn names from Google Photos, pause it, or delete all face data.", keys: "faces face recognition names person who takeout google", link: true },
 
     { id: "shortcuts", section: "controls", card: "Keyboard", label: "Keyboard shortcuts", desc: "Every key, grouped. Press ? anywhere to see them.", keys: "keys hotkeys keyboard help" },
     { id: "mouseBack", section: "controls", card: "Mouse", label: "Back button", desc: "The thumb button on an MX Master, MX Anywhere or G-series mouse.", keys: "mouse thumb side button" },
@@ -310,6 +320,8 @@
         <ExcludePanel />
       {:else if page === "controller"}
         <ControllerPanel />
+      {:else if page === "people"}
+        <FacesSettings onreview={onpeople} />
       {:else}
         {#each cardsOf(ROWS.filter((r) => r.section === page)) as c (c.card)}
           {#if c.card}<div class="cardHead">{c.card}</div>{/if}
@@ -482,6 +494,8 @@
       {#if trashCount}<span class="val">{trashCount.toLocaleString()} item{trashCount === 1 ? "" : "s"}</span>{/if}
       <button class="btn sm" disabled={!libInfo} onclick={onopentrash}>Open Trash</button>
     </span>
+  {:else if id === "removedList"}
+    <RemovedList {driveLabel} ready={!!libInfo} />
   {:else if id === "scanOnLaunch"}
     {@render toggle(settings.s.scanOnLaunch, (v) => settings.set({ scanOnLaunch: v }), "Check the catalog at launch")}
   {:else if id === "checkNow"}
@@ -516,6 +530,8 @@
       <path d="M13 3.5 5.5 13.5H12l-1 7 7.5-10H12z" />
     {:else if id === "files"}
       <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+    {:else if id === "people"}
+      <circle cx="12" cy="8.6" r="3.6" /><path d="M5 19.5c.8-3.6 3.6-5.6 7-5.6s6.2 2 7 5.6" />
     {:else if id === "controls"}
       <rect x="2.5" y="6.5" width="19" height="11" rx="3" /><path d="M6.5 10h1M10 10h1M13.5 10h1M17 10h.5M8 14h8" />
     {:else}
@@ -618,6 +634,7 @@
   .navIco[data-s="playback"] { background: linear-gradient(160deg, #f0717f, #d94a5d); }
   .navIco[data-s="speed"] { background: linear-gradient(160deg, #f5b84a, #e49422); }
   .navIco[data-s="files"] { background: linear-gradient(160deg, #5cb4f4, #2f8fd8); }
+  .navIco[data-s="people"] { background: linear-gradient(160deg, #f29a6b, #dc7140); }
   .navIco[data-s="controls"] { background: linear-gradient(160deg, #6fcf97, #3fa86e); }
   .navIco[data-s="about"] { background: linear-gradient(160deg, #98a2ae, #6c7784); }
   .navIco svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }

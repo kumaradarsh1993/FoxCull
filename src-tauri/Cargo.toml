@@ -43,6 +43,10 @@ jpeg-encoder = { version = "0.6", features = ["simd"] }
 # centerpiece: a 50MP phone JPEG decoded at 1/8 does ~64x less IDCT work, so
 # grid thumbnails on the user's Samsung library go from ~120ms to a few ms.
 jpeg-decoder = "0.3"
+# The sensor data of RAW photos (src/raw_decode.rs), from the makers of dnglab.
+# Pure Rust. LGPL-2.1: used unchanged, and this app's source is public, so anyone
+# can build it against another version of the library.
+rawler = { version = "0.8", default-features = false }
 # EXIF orientation (works on JPEG and TIFF-based RAW like NEF).
 kamadak-exif = "0.5"
 # Move rejected files to the OS Recycle Bin / Trash instead of hard-deleting.
@@ -53,6 +57,12 @@ filetime = "0.2"
 rayon = "1"
 
 parking_lot = "0.12"
+# Fingerprints of deleted files, the way Google Photos names a photo's bytes
+# (src/removed.rs). Both were in the build already, or are built from what was.
+sha1 = "0.10"
+base64 = "0.22"
+# This computer's time zone, for the capture times of clips in that list.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Free space on the merge destination (statvfs / GetDiskFreeSpaceExW). Pure
 # Rust (rustix + windows-sys), so it keeps the C-toolchain-free rule above.
 fs4 = "0.13"
@@ -81,10 +91,25 @@ native-tls = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2", "stream"] }
 tokio = { version = "1", features = ["time"] }
 
+# ── Faces (src/faces/) ──────────────────────────────────────────────────────
+# ONNX Runtime, loaded at run time from the folder the Faces page downloads it
+# into: nothing here is linked or shipped, and an app that never turns Faces on
+# never opens it. Pinned: rc versions change their API between releases.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+# Both already in the tree (png, tauri): unpacking and checking those downloads.
+flate2 = "1"
+sha2 = "0.10"
+
 # Pause/Resume a running merge's ffmpeg (SIGSTOP/SIGCONT) and stop it on
 # quit (SIGKILL). Bindings only, no C toolchain. Windows uses ntdll directly.
 [target."cfg(unix)".dependencies]
 libc = "0.2"
+
+[target."cfg(windows)".dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }
+
+[target."cfg(target_os = \"macos\")".dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
 
 [target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies]
 tauri-plugin-single-instance = "2"
@@ -92,7 +117,9 @@ tauri-plugin-single-instance = "2"
 [profile.release]
 # thin LTO + codegen-units=16: full LTO OOMs rustc on the dev host (see the
 # workspace CLAUDE.md). Don't tighten without confirming 16+ GB RAM.
-panic = "abort"
+# Not "abort": the RAW library panics on some damaged files, and one bad photo must
+# not close the app or end an export (`raw_decode::read_sensor` catches it).
+panic = "unwind"
 codegen-units = 16
 lto = "thin"
 # Built for speed, not size. This was "s" with the image crates overridden to 3,
@@ -119,4 +146,6 @@ opt-level = 3
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 [profile.dev.package.jpeg-encoder]
+opt-level = 3
+[profile.dev.package.rawler]
 opt-level = 3

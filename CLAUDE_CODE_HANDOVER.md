@@ -1,5 +1,87 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (evening) — People
+
+Nightly .36. Design `docs/design/faces.md`, ledger `docs/changes/2026-12-25-people.md`, code `src-tauri/src/faces/`,
+`people.svelte.ts`, `components/people/`. The model's licence is non-commercial: **never bundle, commit or mirror it.**
+Checked with 46,689 files: the library opens in 3 s, a click on a person answers in 0.5 to 1 s. On a hidden Windows desktop
+the job always sees "full screen" and waits: test it with `examples/faces_index.rs` (needs `WebView2Loader.dll` and
+`scripts/faces-index-manifest.py`). Not tried: macOS, a real game.
+**Next:** Edit as a light multi-track editor (his brief of 25-Dec), then reels inside it, then one place for all running jobs.
+
+## 2026-12-25 (afternoon, 6) — what is on screen is what is saved
+
+Nightly .35. Ledger `docs/changes/2026-12-25-marks-that-stay.md`, audit of every long job `docs/design/activity.md`.
+**Every mark is saved through `save(...)`** (`saves.svelte.ts`), never with a bare `.catch(() => {})`. ffmpeg ends with FoxCull,
+films have a hidden name until they are whole. Not tried: a card with its lock on, a full or pulled drive, macOS.
+**Next:** People (merged on a branch, .36), video moments, then one place for all running jobs.
+
+## 2026-12-25 (afternoon, 5) — quick leafing, crop and turn
+
+Nightly .34. Ledger `docs/changes/2026-12-25-develop-engine.md`, contract `docs/design/develop.md`. Two RAWs are read at a
+time, photos passed by are never started, and look thumbnails are made one set at a time. The crop is part of a photo's
+settings (`frame.rs`, `frame.ts`, `CropBox.svelte`). The looks for videos are worked out (design document, section 7), not built.
+**Next:** marks that can't be saved, People, video moments, then the job centre.
+
+## 2026-12-25 (afternoon, 4) — moves on Windows keep their marks
+
+Nightly .33, one fix. `drive_root` didn't know the `\\?\P:\` form that `canonicalize` returns, answered `C:\`, and a move or
+copy wrote the marks to `<app data>\libraries\C\catalog.sqlite`. In .3 to .32, Windows only. Unit test
+`a_drive_is_the_same_in_the_long_form`; checked in the app within a drive and across two.
+**Lesson:** a test of a move must read the catalog afterwards, not only the folder.
+**Next:** quick leafing with Develop open (.34), marks that can't be saved, People, video moments.
+
+## 2026-12-25 (afternoon, 3) — a folded stack is one thing
+
+Nightly .32. Ledger `docs/changes/2026-12-25-stacks.md`; rules in `src/lib/stacks.ts`, checked by
+`scripts/check-stacks.mjs`. **Every action takes its files from `targets()`**, never from `active` or `selected`. An export
+saves a RAW and its JPEG once (`twins`). Checked in the merged app: marks, undo, cut and paste, export.
+**Next:** the Develop fix for quick leafing, crop and turn, status messages, then video moments and the reel mode.
+
+## 2026-12-25 (afternoon, 2) — fast deletes, complete undo, the list for Google Photos
+
+Nightly .31. Ledgers `docs/changes/2026-12-25-google-reject-list.md` and `-keep-your-place.md`; tables and file format in
+`STORAGE.md`. Checked in the merged app: reject, delete, undo with stars back, and a list that leaves out every photo
+still on the drive. **Next:** stacks as one thing (in work), then the tool that takes the list to Google Photos.
+
+## 2026-12-25 (afternoon) — Develop: RAW conversion, Auto, 24 looks, photo export
+
+Nightly .30. Engine contract in `docs/design/develop.md`, ledgers `docs/changes/2026-12-25-develop-engine.md` and
+`-panel.md`. Checked in the merged app on eight files: Auto on all, export with "mark the RAWs", sizes, dates, colour
+profile, and one unreadable high efficiency RAW kept back. **Next:** faster sliders at 4K, crop and rotate, the same looks
+for video, a notice when a drive can't be written to.
+
+## 2026-12-25 (midday) — nothing personal in a public repo
+
+The docs were cleaned of an email address, names and home paths, and commits now use GitHub's
+private address. `scripts/check-private.mjs` checks for the usual slips. **Older commits still
+hold them**; whether to rewrite history is the owner's decision, so don't do it unasked.
+
+## 2026-12-25 (morning) — films, copy and paste, an export queue (nightly.29)
+
+Ledger: `docs/changes/2026-12-25-films-and-export-queue.md`.
+
+- A film is a JSON file in the app's data folder, saved after every change. `edit_export` returns
+  an id at once; the result comes as the event `export-ended`.
+- **Never open another drive's catalog in place, not even read-only**: SQLite leaves `-wal` and
+  `-shm` files there. Copy it to a temporary folder and open the copy.
+- Next on `wip/edit`: photos as clips, films of 60 clips, both screen sizes.
+
+## 2026-12-25 (morning) — several folders at once (nightly.28)
+
+Ledger: `docs/changes/2026-12-25-several-folders.md`. `openDirs` beside `currentDir` in
+`+page.svelte`: anything new that asks "is this file in view" must use `shownIn(openDirs, …)`,
+never compare with `currentDir`.
+
+## 2026-12-25 (morning) — cameras and Google copies (nightly.27)
+
+Ledger: `docs/changes/2026-12-25-cameras-and-google-copies.md`. Filter, sort and group by camera;
+Google Photos copies marked and matched to their originals.
+
+- Checked on real files from the owner's drive with a scratch build of `cameras.rs`: Osmo Pocket 3
+  (24 of 24), Mavic Mini, Galaxy S23, S23 Ultra, D5200. Note 10+ videos carry no camera name.
+- Next from `wip/library`: several folders at once, then the list of deleted files for Google Photos.
+
 ## 2026-12-25 (night) — delete only what's counted (nightly.26); four branches in progress
 
 Ledger: `docs/changes/2026-12-25-delete-only-here.md`. "Delete rejected" deleted the rejects
@@ -240,7 +322,7 @@ list first.
 
 ### How the owner works (mirrors this Mac's local memory)
 
-- **The owner is Kumar Adarsh**, a product manager who builds their own tools. Explain
+- **The owner** builds their own tools and isn't a programmer. Explain
   in plain language and give runnable commands. Requests come as long
   voice-note transcripts: read for intent ("theta memory" = "the memory": the
   handover docs and Claude's memory).
@@ -248,11 +330,8 @@ list first.
   to GitHub. Work on `main`.
 - **Never replace the installed app while the owner may be testing.** Install
   a nightly only when asked (steps under "Second dev machine" in CLAUDE.md).
-- **Commits:** author `Kumar Adarsh <kumar.adarsh.cse12@itbhu.ac.in>`. On
-  the Mac, pass it per commit; push through `gh`. Commits pushed between
-  09-30 and 10-04 carry the Mac's default identity (shivangikumar029, the
-  owner's sister's laptop). The owner said leave them: never rewrite pushed
-  history for it.
+- **Commits:** author and email as in CLAUDE.md, set in the repo's git config on
+  every machine. On the Mac, push through `gh`.
 - **Keep the owner's files:** Merge never deletes its sources ("if you end up merging these
   files successfully - dont delete - i need them").
 - **Corner cases and no silent failures:** the owner asks for every

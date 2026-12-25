@@ -26,6 +26,8 @@
 
 import { api } from "./api";
 import { activity } from "./activity.svelte";
+import { untrack } from "svelte";
+import { developVersion } from "./develop.svelte";
 import type { FilmstripInfo } from "./types";
 
 const MAX_INFLIGHT = 6; // parallel decodes — enough to fill a viewport, gentle on the USB SSD
@@ -370,6 +372,12 @@ const loupeDecoded = new Map<string, HTMLImageElement>(); // edge:path -> decode
 const loupeInflight = new Set<string>(); // edge:path currently being prefetched
 let loupeWanted = new Set<string>(); // edge:path around the photo on screen now
 
+/** Name of a photo as it looks now: a newly developed one is another picture. */
+const asNow = (path: string) => {
+  const v = untrack(() => developVersion(path));
+  return v ? `${path}#${v}` : path;
+};
+
 /** Pre-generate + pre-decode the large Focus previews around the photo on
  *  screen, `paths` in the order they'll be needed, at `edge` (the window's
  *  `display.loupeEdge`), and keep them warm. Images/RAW only.
@@ -379,13 +387,13 @@ let loupeWanted = new Set<string>(); // edge:path around the photo on screen now
  *  for every photo you passed, and the computer worked them off for ten seconds
  *  and more after you had stopped. */
 export function prefetchLoupe(paths: string[], edge: number): void {
-  loupeWanted = new Set(paths.map((p) => `${edge}:${p}`));
+  loupeWanted = new Set(paths.map((p) => `${edge}:${asNow(p)}`));
   for (const id of loupeInflight) if (!loupeWanted.has(id)) cancel(`loupe:${id}`);
   for (const p of paths) prefetchOne(p, edge);
 }
 
 function prefetchOne(path: string, edge: number): void {
-  const id = `${edge}:${path}`;
+  const id = `${edge}:${asNow(path)}`;
   const have = loupeDecoded.get(id);
   if (have) {
     loupeDecoded.delete(id);
@@ -553,10 +561,10 @@ function enqueueStrip(key: string, fetchInfo: () => Promise<FilmstripInfo>): Pro
 }
 
 export function loadThumb(path: string, size: number): Promise<string | null> {
-  return enqueue(`${path}@${size}`, () => api.thumbnail(path, size));
+  return enqueue(`${asNow(path)}@${size}`, () => api.thumbnail(path, size));
 }
 export function cancelThumb(path: string, size: number): void {
-  cancel(`${path}@${size}`);
+  cancel(`${asNow(path)}@${size}`);
 }
 
 /** Cached video poster frame (bundled ffmpeg), through the same capped queue. */

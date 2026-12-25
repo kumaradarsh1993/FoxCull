@@ -20,7 +20,7 @@ in their words:
 
 ## What the real clips are (probed, not assumed)
 
-`~/Downloads/Adarsh seattle temp osmo pocket 3`: 57 MP4 (+56 `.LRF` proxies,
+One folder of a day's Osmo Pocket 3 clips: 57 MP4 (+56 `.LRF` proxies,
 5 JPG), 97 GB.
 
 | Clips | Stream signature |

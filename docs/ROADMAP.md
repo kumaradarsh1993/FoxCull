@@ -69,12 +69,6 @@ show a spinner-style "Saving…" state, not a live percentage. The activity
 system already carries `done`/`total` for other long jobs (proxies, thumb
 warming) — wiring exports through the same path is plausible but not done.
 
-**Smooth expand/collapse animation for stacks.** Toggling a stack open/closed
-reflows the virtualized grid instantly (cells jump to new positions). An
-animated reflow would feel nicer but the grid's virtualization (position via
-transform, cells mounted/unmounted on scroll) makes a naive CSS transition
-unreliable — needs real thought, not a quick style tweak.
-
 **Per-clip source-audio mute on the edit timeline.** No per-clip audio
 control in the timeline today — audio comes along with whatever video is
 placed. Useful once multi-clip sequences with mismatched audio become common.

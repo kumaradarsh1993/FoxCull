@@ -25,9 +25,16 @@ On writable drives, FoxCull creates one library folder at the drive root:
   - `missing` — rel-paths whose file was absent at the last scan. A *flag*, never
     a delete: the marks stay put so the entry can be relinked. Only the explicit
     "Forget" action removes them.
+  - `cameras`: which camera took each file and when, read once from its header.
+    A cache: it can be dropped and is read again.
+  - `removed`: every file deleted through FoxCull, for the list described below.
+  - `apart`: files taken out of their stack for good. A moved file stays out.
+  - `trash_marks`: the stars, labels, tags, events and cuts of files that are in
+    the Trash, so that a restored file comes back as it was.
 - `thumbs/` stores generated thumbnails, Focus previews, video posters, and
   Live Scrub assets.
-- `recycle/` stores files moved to the in-app Trash.
+- `recycle/` held the in-app Trash in old builds. It is now the visible folder
+  `FoxCull Trash` at the drive's root.
 
 The app hides `_FoxCull` from its folder tree and media grids. Current builds do
 not adopt old pre-stable library folders; after one-time migration, `_FoxCull`
@@ -92,8 +99,42 @@ ratings, flags, tags, trims, and related-file state.
 With **In-app Trash**, rejected files are moved into:
 
 ```text
-<drive>/_FoxCull/recycle/
+<drive>/FoxCull Trash/
 ```
 
-Restore from the in-app Trash panel. Emptying/purging Trash permanently deletes
-those files.
+Restore from the in-app Trash panel: a file goes back to its folder with its
+stars, labels, tags, events and cuts. A restored file is no longer rejected,
+unless Ctrl+Z undid the delete, which puts everything back as it was.
+Emptying/purging Trash permanently deletes those files.
+
+## The list of deleted files, for Google Photos
+
+FoxCull notes every file it deletes in the table `removed` of that drive's
+catalog. Settings → Files & catalog → "Save the list for Google Photos…" writes
+it out, so that the same photos can be taken out of Google Photos later without
+wiping it. FoxCull itself never talks to Google.
+
+- **When.** A file is noted as it goes to the Trash; its bytes are read from
+  there right after, in the background, and the rest at the next start if the
+  app is closed. Nothing is purged before it has been read. Files sent to the
+  Windows Recycle Bin are read before they go.
+- **What is left out.** Files restored from the Trash, and files whose photo is
+  still on the drive: the same bytes under any name, or the same shot (capture
+  time to the second and camera, with the same name or the same millisecond).
+  Someone who deletes Google's copy because the original is there keeps the
+  photo, so it must not go from Google Photos either. A RAW and its JPEG count
+  as one photo here: as long as one of them is kept, neither is listed. The whole
+  drive is looked through for
+  this at the moment of saving, folders excluded from scans too.
+- **Format.** `{version: 1, made, drive, items: [...]}`, one item per file:
+
+| Field | Meaning |
+|---|---|
+| `name`, `path` | file name, and where it was, from the drive's root |
+| `sha1`, `sha1_hex` | SHA-1 of the bytes in standard base64 (Google's way) and in hex |
+| `size` | bytes |
+| `taken`, `taken_ms` | the clock on the wall when it was taken, readable and in milliseconds as if it were UTC. A photo carries that clock itself. A clip carries UTC, shown here in this computer's time zone, and some phones write the moment a recording ended |
+| `width`, `height` | as shown, turned upright. For a RAW file, its built-in preview |
+| `camera` | maker and model as recorded |
+
+What a file doesn't say is `null`.

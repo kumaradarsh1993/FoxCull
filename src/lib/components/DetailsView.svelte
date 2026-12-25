@@ -1,13 +1,16 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api } from "$lib/api";
+  import { origins } from "$lib/origins.svelte";
+  import { glyphSvg } from "$lib/icons";
   import Thumb from "./Thumb.svelte";
   import { LABELS, LABEL_VAR, type MediaItem, type MediaProbe } from "$lib/types";
 
   let {
     items,
     activeIndex = 0,
-    selected,
+    isChosen,
+    stackOf,
     onrowclick,
     onrowdblclick,
     onrowcontext,
@@ -16,7 +19,9 @@
   }: {
     items: MediaItem[];
     activeIndex?: number;
-    selected: Set<string>;
+    isChosen: (item: MediaItem) => boolean;
+    /** For a folded stack, how many files it holds and what they are. */
+    stackOf: (item: MediaItem) => { n: number; title: string } | null;
     onrowclick: (e: MouseEvent, i: number) => void;
     onrowdblclick: (i: number) => void;
     /** Right-click a row → the same media context menu as grid/filmstrip. */
@@ -264,7 +269,7 @@
     if (id === "fps") return p?.fps ? `${Math.round(p.fps)}` : "-";
     if (id === "duration") return item.kind === "video" ? fmtTime(p?.duration ?? 0) : "-";
     if (id === "codec") return p?.codec?.toUpperCase() ?? "-";
-    if (id === "camera") return p?.camera ?? "-";
+    if (id === "camera") return origins.camera(item.path) || "-";
     if (id === "size") return fmtSize(item.size);
     if (id === "date") return fmtDate(item.mtime);
     if (id === "folder") return parentName(item.path);
@@ -316,7 +321,7 @@
           <button
             class="row"
             class:active={r.index === activeIndex}
-            class:selected={selected.has(r.item.path)}
+            class:selected={isChosen(r.item)}
             class:reject={r.item.flag === "reject"}
             style="top:{r.y}px; grid-template-columns:{gridTemplate}"
             onclick={(e) => onrowclick(e, r.index)}
@@ -338,7 +343,8 @@
                   {#if r.item.flag === "reject"}<span class="fl rej">Reject</span>{/if}
                 </span>
               {:else}
-                <span class="txt" class:ar={col.align === "right"}>{value(r.item, col.id)}</span>
+                {@const pile = col.id === "name" ? stackOf(r.item) : null}
+                <span class="txt" class:ar={col.align === "right"}>{value(r.item, col.id)}{#if pile}<span class="pile" title={pile.title}>{@html glyphSvg("⧈", 12)}{pile.n}</span>{/if}</span>
               {/if}
             {/each}
           </button>
@@ -365,6 +371,7 @@
   .canvas { position: relative; width: 100%; }
   .row { position: absolute; top: 0; left: 0; min-width: 100%; height: 52px; text-align: left; border-bottom: 1px solid var(--border-soft); color: var(--text); background: transparent; transition: background 90ms ease; }
   .row:hover { background: color-mix(in srgb, var(--bg-hover) 72%, transparent); }
+  .pile { display: inline-flex; align-items: center; gap: 3px; margin-left: 8px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text-dim); font-size: var(--fs-xs); line-height: 16px; vertical-align: middle; }
   .row.selected { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .row.active { background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
   .row.reject { opacity: 0.5; }

@@ -117,7 +117,7 @@ pub const TRASH_DIRNAME: &str = "FoxCull Trash";
 /// Sidecar that survives the catalog: `stored filename -> original rel-path`.
 const TRASH_INDEX: &str = "_trash-index.json";
 
-fn is_trash_dirname(name: &str) -> bool {
+pub(crate) fn is_trash_dirname(name: &str) -> bool {
     name.eq_ignore_ascii_case(TRASH_DIRNAME)
 }
 
@@ -173,6 +173,9 @@ struct Library {
     cache: PathBuf,
     recycle: PathBuf,
     on_drive: bool,
+    /// The drive's own catalog, when the drive can't be written to: a copy of it
+    /// is opened to look at.
+    look: Option<PathBuf>,
 }
 
 /// Can we create files directly in `dir`? Decides on-drive vs app-data fallback.
@@ -183,7 +186,8 @@ fn is_writable(dir: &Path) -> bool {
             let _ = std::fs::remove_file(&probe);
             true
         }
-        Err(_) => false,
+        // Full is another trouble: the catalog there opens, and says so itself.
+        Err(e) => e.kind() == std::io::ErrorKind::StorageFull,
     }
 }
 
@@ -204,23 +208,30 @@ fn drive_id(root: &Path) -> String {
 
 /// Resolve the library for a drive: on the drive itself (`<drive>/_FoxCull`) when
 /// writable, else a per-drive folder under app-data (read-only mounts — e.g. NTFS
-/// on a Mac without Paragon — so rating/culling still works there).
+/// on a Mac without Paragon — so rating/culling still works there). A read-only
+/// drive that has a catalog shows that one, and takes no marks (`away.rs`).
 fn resolve_library(data_root: &Path, root: &Path) -> Library {
-    let (dir, on_drive) = if is_writable(root) {
+    // The catalog decides, not only the top of the drive: on a drive where that
+    // takes an administrator, the folders below can be written to all the same.
+    let own = root.join(LIB_DIRNAME).join("catalog.sqlite");
+    let own_works = || is_writable(&root.join(LIB_DIRNAME)) && std::fs::OpenOptions::new().append(true).open(&own).is_ok();
+    let (dir, on_drive) = if is_writable(root) || own_works() {
         (root.join(LIB_DIRNAME), true)
     } else {
         (data_root.join("libraries").join(drive_id(root)), false)
     };
+    let look = (!on_drive && own.is_file()).then_some(own);
     // The Trash sits beside the user's folders, not inside our hidden library —
     // that is the whole point of the move. A read-only mount can't host it, so
     // that case keeps the old app-data location.
-    let recycle = if on_drive {
+    let recycle = if on_drive || look.is_some() {
         root.join(TRASH_DIRNAME)
     } else {
         dir.join("recycle")
     };
     Library {
-        catalog: dir.join("catalog.sqlite"),
+        catalog: dir.join(if look.is_some() { crate::away::LOOKING } else { "catalog.sqlite" }),
+        look,
         cache: dir.join("thumbs"),
         recycle,
         dir,
@@ -264,11 +275,13 @@ fn migrate_recycle(old: &Path, new: &Path, catalog: &Catalog) {
         .collect();
     let mut rows: Vec<(String, String, String, i64)> = Vec::new();
     let mut drop_old: Vec<String> = Vec::new();
+    let mut left = false;
     for (path, mtime, _) in found {
         let rel = rel_under(old, &path);
         let name = rel_name(&rel).to_string();
         let target = uniquify(new.join(&name));
         if std::fs::rename(&path, &target).is_err() {
+            left = true;
             continue;
         }
         let stored = rel_under(new, &target);
@@ -292,7 +305,10 @@ fn migrate_recycle(old: &Path, new: &Path, catalog: &Catalog) {
         ));
     }
     write_trash_index(new, catalog);
-    let _ = std::fs::remove_dir_all(old);
+    // One that couldn't be moved (in use) stays where it is, for the next time.
+    if !left {
+        let _ = std::fs::remove_dir_all(old);
+    }
 }
 
 // ── background-activity reporting (the job centre, bottom of the sidebar) ────
@@ -342,7 +358,7 @@ fn emit_activity(app: &AppHandle, id: &str, label: &str, done: u64, total: u64, 
     );
 }
 
-fn emit_job(app: &AppHandle, a: Activity) {
+pub(crate) fn emit_job(app: &AppHandle, a: Activity) {
     let _ = app.emit("activity", a);
 }
 
@@ -354,13 +370,13 @@ static JOB_CANCELS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>>
 
 /// Register a cancellable job and return its flag. Re-registering an id that
 /// is still running hands back a fresh flag (the old run is finished by then).
-fn job_token(id: &str) -> Arc<AtomicBool> {
+pub(crate) fn job_token(id: &str) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     JOB_CANCELS.lock().insert(id.to_string(), flag.clone());
     flag
 }
 
-fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
+pub(crate) fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
     let mut map = JOB_CANCELS.lock();
     if map.get(id).is_some_and(|f| Arc::ptr_eq(f, flag)) {
         map.remove(id);
@@ -384,13 +400,13 @@ pub fn cancel_job(id: String) -> bool {
     // A paused merge's ffmpeg writes nothing, so its watcher would never get
     // to see the stop flag: let it run again to be stopped.
     if id == "merge" {
-        crate::procs::set_merge_paused(false);
+        crate::procs::set_paused("merge", false);
     }
     found
 }
 
 /// Seconds since the Unix epoch.
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -399,7 +415,7 @@ fn now() -> i64 {
 
 /// If `path` is taken, append " (2)", " (3)", … before the extension — used so a
 /// recycle move or a restore never clobbers an existing file.
-fn uniquify(path: PathBuf) -> PathBuf {
+pub(crate) fn uniquify(path: PathBuf) -> PathBuf {
     if !path.exists() {
         return path;
     }
@@ -454,6 +470,9 @@ pub struct MediaItem {
     /// whole clip. Carried to the Edit window when the clip is dragged there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<VideoSegment>,
+    /// Taken out of its stack for good (`library::set_apart`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
 }
 
 #[derive(Serialize)]
@@ -482,11 +501,13 @@ pub struct TrashOutcome {
     /// this batch. Empty in OS-recycle-bin mode, where we hold no handle on
     /// what the shell took.
     pub trashed: Vec<String>,
+    /// Stopped half way (Ctrl+Z): the files not named here weren't touched.
+    pub cancelled: bool,
 }
 
 /// Path relative to the active library root, using `/` separators so the same
 /// catalog key is produced on Windows and macOS.
-fn rel_of(root: &Option<PathBuf>, abs: &str) -> String {
+pub(crate) fn rel_of(root: &Option<PathBuf>, abs: &str) -> String {
     if let Some(r) = root {
         if let Ok(rel) = Path::new(abs).strip_prefix(r) {
             return rel.to_string_lossy().replace('\\', "/");
@@ -531,16 +552,16 @@ fn within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
-fn canonical_active_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn canonical_active_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
     let root = root.as_ref().ok_or("open a folder first")?;
     canonical_dir(root)
 }
 
-fn canonical_lib_dir(lib_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_lib_dir(lib_dir: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(lib_dir).ok()
 }
 
-fn validate_active_media_file(
+pub(crate) fn validate_active_media_file(
     active_root: &Path,
     lib_dir: Option<&PathBuf>,
     path: &str,
@@ -602,7 +623,7 @@ pub(crate) fn is_audio_file(path: &Path) -> bool {
     )
 }
 
-fn rel_under(root: &Path, path: &Path) -> String {
+pub(crate) fn rel_under(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
@@ -656,6 +677,18 @@ pub struct LibraryInfo {
     pub on_drive: bool,
     /// Whether the opened drive root is writable (proxy for "can delete here").
     pub writable: bool,
+    /// Where marks go: "drive"; "here" = the drive can't be written to and has no
+    /// catalog, so they are kept on this computer; "none" = it can't be written
+    /// to, and its own catalog is only looked at.
+    pub marks: &'static str,
+}
+
+fn marks_go(on_drive: bool, catalog: &Path) -> &'static str {
+    match on_drive {
+        true => "drive",
+        false if catalog.ends_with(crate::away::LOOKING) => "none",
+        false => "here",
+    }
 }
 
 /// Activate the library for the drive that `root` lives on, switching the catalog,
@@ -677,7 +710,7 @@ pub fn set_library_root(
 ) -> Result<LibraryInfo, String> {
     let p = PathBuf::from(&root);
     if !p.is_dir() {
-        return Err(format!("not a directory: {root}"));
+        return Err("it isn't connected".into());
     }
     let drive = drive_root(&root);
     let lib = resolve_library(&state.data_root, &drive);
@@ -685,7 +718,20 @@ pub fn set_library_root(
     let current = state.catalog_path.lock().clone();
     if current != lib.catalog {
         std::fs::create_dir_all(&lib.dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&lib.recycle).ok();
+        if let Some(own) = &lib.look {
+            crate::away::copy_to_look(own, &lib.catalog).map_err(|e| format!("its catalog can't be read: {e}"))?;
+            crate::log::line(&format!("CATALOG {} can't be written to: looking at a copy of its catalog", drive.display()));
+        } else {
+            std::fs::create_dir_all(&lib.recycle).ok();
+        }
+        // Marks an earlier FoxCull took on this computer for a drive that has a
+        // catalog of its own. Nothing is done with them, but it is worth knowing.
+        let here = state.data_root.join("libraries").join(drive_id(&drive)).join("catalog.sqlite");
+        if here != lib.catalog && here.is_file() {
+            if let Some(n) = crate::away::marks_in(&here).filter(|n| *n > 0) {
+                crate::log::line(&format!("CATALOG marks for {n} file(s) of {} are also on this computer: {}", drive.display(), here.display()));
+            }
+        }
 
         // Seed/adopt a fresh per-drive catalog without ever destroying the source.
         let mut legacy_to_remove: Option<PathBuf> = None;
@@ -723,15 +769,17 @@ pub fn set_library_root(
         std::fs::create_dir_all(&lib.cache).ok();
 
         catalog
-            .reopen(&lib.catalog)
-            .map_err(|e| format!("failed to open catalog: {e}"))?;
+            .reopen_as(&lib.catalog, lib.look.is_some())
+            .map_err(|e| format!("its catalog can't be opened: {e}"))?;
         *state.catalog_path.lock() = lib.catalog.clone();
         *state.cache_dir.lock() = lib.cache.clone();
         *state.lib_dir.lock() = lib.dir.clone();
         *state.recycle_dir.lock() = lib.recycle.clone();
         // Relocate a pre-existing hidden recycle folder into the visible Trash.
         // Same volume, so even an 18 GB clip is an instant rename.
-        migrate_recycle(&lib.dir.join("recycle"), &lib.recycle, &catalog);
+        if lib.look.is_none() {
+            migrate_recycle(&lib.dir.join("recycle"), &lib.recycle, &catalog);
+        }
         let _ = app.asset_protocol_scope().allow_directory(&lib.cache, true);
         let _ = app.asset_protocol_scope().allow_directory(&lib.recycle, true);
 
@@ -751,7 +799,12 @@ pub fn set_library_root(
     }
 
     *state.root.lock() = Some(drive.clone());
+    crate::developed::set_root(&drive);
     let _ = app.asset_protocol_scope().allow_directory(&drive, true);
+    crate::faces::cmds::drive_opened(&drive, &lib.dir);
+    // Files deleted earlier whose bytes weren't read before the app closed. Not
+    // now: the folder being opened comes first.
+    crate::library::read_removed_soon(&app, 20);
 
     Ok(LibraryInfo {
         root: drive.to_string_lossy().to_string(),
@@ -760,6 +813,7 @@ pub fn set_library_root(
         recycle: lib.recycle.to_string_lossy().to_string(),
         on_drive: lib.on_drive,
         writable: is_writable(&drive),
+        marks: marks_go(lib.on_drive, &lib.catalog),
     })
 }
 
@@ -899,6 +953,12 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// count what the scan skips promise photos that never appear.
 fn skip_dir(parent: &Path, name: &str) -> bool {
     skip_dir_with(parent, name, &scan_excludes().read())
+}
+
+/// `skip_dir` without the owner's own excluded folders and names: for work that
+/// must see every photo there is.
+pub(crate) fn skip_built_in(parent: &Path, name: &str) -> bool {
+    skip_dir_with(parent, name, &ScanExcludes { developer: false, games: false, ..ScanExcludes::default() })
 }
 
 /// Why this is not one flat name list: the names that matter are only
@@ -1278,7 +1338,7 @@ mod scan_filter_tests {
 /// `true` to abandon the walk. It carries both jobs deliberately: a folder
 /// switch must abandon an in-flight walk instead of racing it, and a drive-root
 /// walk that runs for minutes must report progress or it looks like a hang.
-fn collect_cancellable(
+pub(crate) fn collect_cancellable(
     dir: &Path,
     recursive: bool,
     out: &mut Vec<(PathBuf, i64, u64)>,
@@ -1521,9 +1581,13 @@ pub async fn list_folder_media(
     catalog: State<'_, Catalog>,
     dir: String,
     recursive: bool,
+    // More folders of the same drive, shown together with `dir` as one list.
+    also: Option<Vec<String>>,
 ) -> Result<Vec<MediaItem>, String> {
-    let p = Path::new(&dir);
-    if !p.is_dir() {
+    let mut dirs = vec![dir.clone()];
+    dirs.extend(also.unwrap_or_default());
+    dirs.retain(|d| Path::new(d).is_dir());
+    if dirs.is_empty() {
         return Err(format!("not a directory: {dir}"));
     }
     // Cancel any in-flight warming for the folder we're leaving, so a rapid
@@ -1535,14 +1599,16 @@ pub async fn list_folder_media(
     let root = state.root.lock().clone();
 
     let t0 = Instant::now();
-    let walk_dir = p.to_path_buf();
+    let walk_dirs = crate::folders::to_walk(&dirs.iter().map(PathBuf::from).collect::<Vec<_>>(), recursive);
     let gen_handle = state.scan_gen.clone();
-    let scan_label = format!(
-        "Scanning {}",
-        p.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| dir.clone())
-    );
+    let scan_label = if dirs.len() > 1 {
+        format!("Scanning {} folders", dirs.len())
+    } else {
+        format!(
+            "Scanning {}",
+            Path::new(&dir).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.clone())
+        )
+    };
     let app_for_walk = app.clone();
     let label_for_walk = scan_label.clone();
     let paths: Vec<(PathBuf, i64, u64)> = tauri::async_runtime::spawn_blocking(move || {
@@ -1553,24 +1619,26 @@ pub async fn list_folder_media(
         // `Cell` because the walker takes a `Fn`, not a `FnMut`.
         let last_tick = std::cell::Cell::new(Instant::now());
         let announced = std::cell::Cell::new(false);
-        collect_cancellable(&walk_dir, recursive, &mut out, &|found| {
-            if gen_handle.load(Ordering::SeqCst) != my_gen {
-                return true;
-            }
-            if last_tick.get().elapsed().as_millis() >= 400 {
-                last_tick.set(Instant::now());
-                announced.set(true);
-                emit_activity(
-                    &app_for_walk,
-                    "scan-folder",
-                    &format!("{label_for_walk} — {found} files"),
-                    0,
-                    0, // indeterminate: the total is unknowable until we finish
-                    "running",
-                );
-            }
-            false
-        });
+        for walk_dir in &walk_dirs {
+            collect_cancellable(walk_dir, recursive, &mut out, &|found| {
+                if gen_handle.load(Ordering::SeqCst) != my_gen {
+                    return true;
+                }
+                if last_tick.get().elapsed().as_millis() >= 400 {
+                    last_tick.set(Instant::now());
+                    announced.set(true);
+                    emit_activity(
+                        &app_for_walk,
+                        "scan-folder",
+                        &format!("{label_for_walk} — {found} files"),
+                        0,
+                        0, // indeterminate: the total is unknowable until we finish
+                        "running",
+                    );
+                }
+                false
+            });
+        }
         if announced.get() {
             emit_activity(&app_for_walk, "scan-folder", &label_for_walk, 1, 1, "done");
         }
@@ -1612,6 +1680,7 @@ pub async fn list_folder_media(
                 events: Vec::new(),
                 missing: false,
                 ranges: Vec::new(),
+                apart: false,
             }
         })
         .collect();
@@ -1620,10 +1689,14 @@ pub async fn list_folder_media(
     items.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
 
     // One query for the whole subtree, then attach.
-    let prefix = rel_of(&root, &dir);
+    let rels: Vec<String> = dirs.iter().map(|d| rel_of(&root, d)).collect();
+    let prefix = crate::folders::common(&rels);
+    crate::faces::cmds::listed(&prefix, recursive && dirs.len() == 1, &items);
     let decisions = catalog.get_under(&prefix);
     let map: HashMap<&str, _> = decisions.iter().map(|d| (d.rel.as_str(), d)).collect();
+    let apart = catalog.apart_all();
     for item in &mut items {
+        item.apart = apart.contains(&item.rel);
         if let Some(d) = map.get(item.rel.as_str()) {
             item.rating = d.rating;
             item.label = d.label.clone();
@@ -1664,8 +1737,7 @@ pub async fn list_folder_media(
         let mut tagmap_missing = catalog.tags_under(&prefix);
         let mut evmap_missing = catalog.events_under(&prefix);
         for rel in missing_rels {
-            let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            if !recursive && !parent.eq_ignore_ascii_case(&prefix) {
+            if !crate::folders::shows(&rels, &rel, recursive) {
                 continue;
             }
             let abs = match &root_path {
@@ -1689,12 +1761,14 @@ pub async fn list_folder_media(
                 events: evmap_missing.remove(&rel).unwrap_or_default(),
                 missing: true,
                 ranges: Vec::new(),
+                apart: false,
             });
         }
     }
     crate::log::line(&format!(
-        "SCAN dir={:?} recursive={} files={} walk={}ms total={}ms",
+        "SCAN dir={:?} folders={} recursive={} files={} walk={}ms total={}ms",
         Path::new(&dir).file_name().unwrap_or_default(),
+        dirs.len(),
         recursive,
         file_count,
         walk_ms,
@@ -1831,13 +1905,7 @@ fn clip_probe(ffmpeg: &Path, src: &Path) -> (u32, u32, bool, bool, Option<String
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
+    match crate::procs::output(&mut cmd) {
         Ok(out) => {
             let banner = String::from_utf8_lossy(&out.stderr);
             let (w, h, _, codec, hdr) = parse_video_stream(&banner);
@@ -1891,13 +1959,7 @@ pub async fn probe_media_info(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let out = cmd.output().map_err(|e| e.to_string())?;
+        let out = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?;
         let err = String::from_utf8_lossy(&out.stderr);
         let (width, height, fps, codec, hdr) = parse_video_stream(&err);
         let (width, height) = if stored_sideways(&err) { (height, width) } else { (width, height) };
@@ -2578,13 +2640,7 @@ fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
+    let out = crate::procs::output(&mut cmd).ok()?;
     Some(String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -3154,7 +3210,7 @@ pub fn merge_status() -> MergeStatus {
     if m.state.is_empty() {
         m.state = "idle".into();
     }
-    m.paused = m.state == "running" && crate::procs::merge_paused();
+    m.paused = m.state == "running" && crate::procs::paused("merge");
     m
 }
 
@@ -3164,7 +3220,7 @@ pub fn merge_pause(app: AppHandle, paused: bool) -> Result<MergeStatus, String> 
     if MERGE.lock().state != "running" {
         return Err("no merge is running".into());
     }
-    crate::procs::set_merge_paused(paused);
+    crate::procs::set_paused("merge", paused);
     let m = merge_status();
     emit_job(
         &app,
@@ -3346,7 +3402,7 @@ pub async fn merge_videos(
         return Err("A merge is already running. Wait for it to finish, or stop it from the progress panel.".into());
     }
     let flag = job_token("merge");
-    crate::procs::set_merge_paused(false);
+    crate::procs::set_paused("merge", false);
     let in_bytes: u64 = out_estimate;
     let segments = items.iter().filter(|it| it.cut.is_some()).count();
     let label = {
@@ -3398,12 +3454,21 @@ pub async fn merge_videos(
             files[0].parent()
         ));
 
+        // Written under another name until it is whole, like Edit's exports, so a
+        // crash can't leave half a merge that looks like the real one.
+        let part = crate::exports::part_path(&dest);
+        crate::procs::scratch_add(&part);
         let res = match &req.convert {
-            Some(conv) => merge_convert(&ffmpeg, &items, conv, &dest, Some(&watch)),
-            None => merge_items_copy(&ffmpeg, &items, &dest, Some(&watch)),
-        };
+            Some(conv) => merge_convert(&ffmpeg, &items, conv, &part, Some(&watch)),
+            None => merge_items_copy(&ffmpeg, &items, &part, Some(&watch)),
+        }
+        .and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| format!("the merged file is ready but couldn't be given its name: {e}")));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        crate::procs::scratch_remove(&part);
         job_finished("merge", &flag);
-        crate::procs::set_merge_paused(false);
+        crate::procs::set_paused("merge", false);
         let res = res.map_err(|e| if e == EXPORT_CANCELLED { e } else { friendly_merge_error(&e, &files, &dest) });
         {
             let mut m = MERGE.lock();
@@ -3468,8 +3533,6 @@ pub async fn merge_videos(
                 Err(e)
             }
             Err(e) => {
-                // Never leave a half-written file behind to be uploaded by mistake.
-                let _ = std::fs::remove_file(&dest);
                 emit_job(
                     &app,
                     Activity {
@@ -3865,6 +3928,14 @@ mod transfer_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("Trip")).unwrap();
         d
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_is_the_same_in_the_long_form() {
+        for p in [r"\\?\P:\Trip\a.jpg", r"P:\Trip", "P:/Trip"] {
+            assert_eq!(super::drive_root(p), std::path::PathBuf::from(r"P:\"), "{p}");
+        }
     }
 
     fn files(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
@@ -4499,6 +4570,9 @@ pub fn video_ranges(
                 let cat = others.entry(droot.clone()).or_insert_with(|| {
                     // Never create a catalog just to read from it.
                     let lib = resolve_library(&state.data_root, &droot);
+                    if let Some(own) = &lib.look {
+                        let _ = crate::away::copy_to_look(own, &lib.catalog);
+                    }
                     if lib.catalog.exists() { Catalog::open(&lib.catalog).ok() } else { None }
                 });
                 cat.as_ref().map(|c| c.ranges_under(&rel).remove(&rel).unwrap_or_default()).unwrap_or_default()
@@ -4563,7 +4637,14 @@ pub async fn export_video_segments(
         };
         for (i, segment) in segments.iter().enumerate() {
             let dest = subclip_output_path(&src, i + 1);
-            match video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &dest) {
+            let part = crate::exports::part_path(&dest);
+            crate::procs::scratch_add(&part);
+            let made = video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &part).and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| e.to_string()));
+            if made.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            crate::procs::scratch_remove(&part);
+            match made {
                 Ok(()) => out.exported.push(dest.to_string_lossy().to_string()),
                 Err(e) => {
                     out.failed.push(src.to_string_lossy().to_string());
@@ -4572,7 +4653,21 @@ pub async fn export_video_segments(
             }
             emit_activity(&app, "subclips", &label, i as u64 + 1, total, "running");
         }
-        emit_activity(&app, "subclips", &label, total, total, "done");
+        match out.errors.first() {
+            None => emit_activity(&app, "subclips", &label, total, total, "done"),
+            Some(why) => emit_job(
+                &app,
+                Activity {
+                    id: "subclips".into(),
+                    label: format!("{} of {total} subclips couldn't be saved", out.failed.len()),
+                    done: total,
+                    total,
+                    state: "error".into(),
+                    detail: Some(why.clone()),
+                    ..Default::default()
+                },
+            ),
+        }
         Ok(out)
     })
     .await
@@ -4876,13 +4971,7 @@ fn concat_list_escape(p: &Path) -> String {
 }
 
 fn run_ffmpeg(mut cmd: Command) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -4927,7 +5016,7 @@ impl ExportWatch {
     }
     /// `written`: bytes ffmpeg has written so far (its `total_size`), 0 if unknown.
     fn emit_with(&self, pct: u64, state: &str, written: u64) {
-        let paused = self.job == "merge" && state == "running" && crate::procs::merge_paused();
+        let paused = self.job == "merge" && state == "running" && crate::procs::paused("merge");
         let detail = if paused {
             Some("Paused".to_string())
         } else if self.expect_bytes > 0 && written > 0 && state == "running" {
@@ -5006,7 +5095,7 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Reachable by Pause (a merge) and by Quit (kill it, delete `dest`).
-    let token = crate::procs::register(&child, Some(dest), w.job == "merge");
+    let token = crate::procs::register(&child, Some(dest), w.job);
     // Stop works at once, also while ffmpeg says nothing: a drive that went
     // away can hold it for a minute.
     let over = Arc::new(AtomicBool::new(false));
@@ -6264,21 +6353,6 @@ pub async fn video_proxy(
     .map_err(|e| e.to_string())?
 }
 
-// ── JPEG export (the RAW backlog path: keep a small JPEG, cull the 25 MB NEF) ─
-
-#[derive(Serialize)]
-pub struct ExportOutcome {
-    /// RAW files exported via their embedded camera-rendered JPEG.
-    pub exported: usize,
-    /// Ordinary images copied through unchanged.
-    pub copied: usize,
-    /// Videos / unsupported files left out.
-    pub skipped: usize,
-    pub failed: Vec<String>,
-    pub errors: Vec<String>,
-    pub dest: String,
-}
-
 #[derive(Serialize)]
 pub struct MoveRecord {
     pub from: String,
@@ -6595,11 +6669,18 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
     }
     if !plan.cross_drive {
         let res = if plan.copy_mode { catalog.copy_media_entries(pairs) } else { catalog.move_media_entries(pairs) };
+        if !plan.copy_mode {
+            crate::faces::cmds::moved(pairs);
+        }
         return res.map_err(|e| e.to_string());
     }
     let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
+    crate::faces::cmds::carried(&resolve_library(data_root, &plan.dest_root).dir, &plan.dest_root, pairs);
     let metas = catalog.export_entries(&froms);
     let dest_lib = resolve_library(data_root, &plan.dest_root);
+    if dest_lib.look.is_some() {
+        return Err(format!("the catalog of {} can't be written to", crate::away::drive_name(&plan.dest_root)));
+    }
     let _ = std::fs::create_dir_all(&dest_lib.dir);
     let rows: Vec<(String, crate::catalog::MediaMeta)> = pairs.iter().map(|(_, to)| to.clone()).zip(metas).collect();
     Catalog::open(&dest_lib.catalog)
@@ -6607,6 +6688,7 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
         .map_err(|e| e.to_string())?;
     if !plan.copy_mode {
         catalog.forget(&froms);
+        crate::faces::cmds::forgotten(&froms);
         catalog.clear_counts();
     }
     Ok(())
@@ -6668,7 +6750,11 @@ pub async fn move_media_files(
     // Which catalog the destination belongs to. On a Mac the boot volume's
     // catalog covers everything under `/` except `/Volumes/*`, so this — not
     // `within(dest, root)` — is the test: `/Volumes/SSD` IS under `/`.
-    let dest_root = canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone());
+    let dest_root = if cfg!(windows) && within(&dest_dir, &root) {
+        root.clone()
+    } else {
+        canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone())
+    };
     let cross_drive = dest_root != root;
     let cache_dir = state.cache_dir.lock().clone();
     let cancel = job_token(&job);
@@ -6697,7 +6783,8 @@ pub async fn move_media_files(
     job_finished(&job, &cancel);
 
     if let Err(e) = transfer_catalog(&catalog, &state.data_root, &plan, &pairs) {
-        out.errors.push(format!("catalog update failed: {e}"));
+        crate::log::line(&format!("MOVE marks not taken along: {e}"));
+        out.errors.push(format!("their stars, picks and tags couldn't go along: {e}"));
     }
     crate::log::line(&format!(
         "MOVE {} n={} failed={} cross_drive={cross_drive} cancelled={} dest={:?}",
@@ -6914,6 +7001,7 @@ pub async fn catalog_scan(
             catalog
                 .move_media_entries(&relinked)
                 .map_err(|e| format!("relink failed: {e}"))?;
+            crate::faces::cmds::moved(&relinked);
             crate::films::moved(&app, abs_pairs(&root, &relinked));
             let resolved: HashSet<String> = relinked.iter().map(|(f, _)| f.clone()).collect();
             missing.retain(|m| !resolved.contains(m));
@@ -6977,6 +7065,7 @@ pub fn relink_missing(
     catalog
         .move_media_entries(&[(rel.clone(), to.clone())])
         .map_err(|e| format!("relink failed: {e}"))?;
+    crate::faces::cmds::moved(&[(rel.clone(), to.clone())]);
     crate::films::moved(&app, abs_pairs(&root, &[(rel, to.clone())]));
     Ok(to)
 }
@@ -7032,6 +7121,7 @@ pub fn relink_folder(
         catalog
             .move_media_entries(&pairs)
             .map_err(|e| format!("relink failed: {e}"))?;
+        crate::faces::cmds::moved(&pairs);
         crate::films::moved(&app, abs_pairs(&root, &pairs));
     }
     crate::log::line(&format!(
@@ -7050,6 +7140,7 @@ pub fn relink_folder(
 #[tauri::command]
 pub fn forget_missing(catalog: State<'_, Catalog>, rels: Vec<String>) -> usize {
     catalog.forget(&rels);
+    crate::faces::cmds::forgotten(&rels);
     rels.len()
 }
 
@@ -7130,150 +7221,6 @@ pub fn set_event_cover(
         .map_err(|e| e.to_string())
 }
 
-/// Export `paths` into `dest` as viewable files. RAW (NEF etc.) becomes a JPEG
-/// built from the **camera's own embedded full-resolution rendering** — the
-/// same white balance / Picture Control the camera baked, NOT a washed-out
-/// linear raw decode — extracted byte-for-byte (no re-encode) when the shot is
-/// upright, or rotated once at quality 92 when it isn't. Ordinary images are
-/// copied verbatim (keeping their EXIF/ICC). Each output's file time is set to
-/// the capture date so exports sort correctly anywhere. Sequential on purpose:
-/// one reader is the fastest way through a spinning disk.
-#[tauri::command]
-pub async fn export_jpegs(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    dest: String,
-) -> Result<ExportOutcome, String> {
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let mut safe_paths = Vec::with_capacity(paths.len());
-    for p in paths {
-        let src = validate_active_media_file(&root, lib.as_ref(), &p)?;
-        safe_paths.push(src.to_string_lossy().to_string());
-    }
-    let dest_dir = PathBuf::from(&dest);
-    std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let total = safe_paths.len() as u64;
-        let label = format!("Exporting {total} file{}", if total == 1 { "" } else { "s" });
-        emit_activity(&app, "export", &label, 0, total, "running");
-        let mut out = ExportOutcome {
-            exported: 0,
-            copied: 0,
-            skipped: 0,
-            failed: Vec::new(),
-            errors: Vec::new(),
-            dest: dest_dir.to_string_lossy().to_string(),
-        };
-        for (i, p) in safe_paths.iter().enumerate() {
-            let src = Path::new(p);
-            let r = match media::classify(src) {
-                Kind::Raw => export_raw_as_jpeg(src, &dest_dir).map(|_| out.exported += 1),
-                Kind::Image => copy_preserving(src, &dest_dir).map(|_| out.copied += 1),
-                _ => {
-                    out.skipped += 1;
-                    Ok(())
-                }
-            };
-            if let Err(e) = r {
-                out.failed.push(p.clone());
-                out.errors.push(e);
-            }
-            emit_activity(&app, "export", &label, i as u64 + 1, total, "running");
-        }
-        emit_activity(&app, "export", &label, total, total, "done");
-        crate::log::line(&format!(
-            "EXPORT dest={:?} exported={} copied={} skipped={} failed={}",
-            dest_dir.file_name().unwrap_or_default(),
-            out.exported,
-            out.copied,
-            out.skipped,
-            out.failed.len()
-        ));
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Non-colliding `<dest>/<stem>.<ext>` for an export.
-fn export_target(dest: &Path, src: &Path, force_ext: Option<&str>) -> PathBuf {
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "image".into());
-    let ext = force_ext
-        .map(|e| e.to_string())
-        .or_else(|| src.extension().map(|e| e.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "jpg".into());
-    uniquify(dest.join(format!("{stem}.{ext}")))
-}
-
-/// Stamp `out`'s modified time with the shot's capture date (EXIF), falling
-/// back to the source file's own mtime — so exports sort chronologically in
-/// any file manager instead of clumping at "just now".
-fn stamp_capture_time(src: &Path, out: &Path) {
-    let ts = media::capture_date(src).or_else(|| {
-        std::fs::metadata(src)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-    });
-    if let Some(ts) = ts {
-        let _ = filetime::set_file_mtime(out, filetime::FileTime::from_unix_time(ts, 0));
-    }
-}
-
-/// RAW → JPEG: extract the largest embedded JPEG (the camera's processed
-/// full-res preview). Upright shots are written byte-for-byte (zero quality
-/// loss vs. what the camera rendered); rotated shots are decoded, oriented and
-/// re-encoded once at quality 92 so they don't come out sideways (the embedded
-/// preview carries no orientation tag of its own).
-fn export_raw_as_jpeg(src: &Path, dest: &Path) -> Result<(), String> {
-    let jpg = crate::raw::read_preview(src, u32::MAX)?;
-    // Sanity: a real preview, not a postage-stamp thumbnail.
-    let (w, h) =
-        image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
-            .into_dimensions()
-            .map_err(|e| format!("embedded preview unreadable: {e}"))?;
-    if w.max(h) < 1024 {
-        return Err(format!(
-            "embedded preview too small ({w}x{h}) — this RAW needs a real converter"
-        ));
-    }
-    let o = media::orientation(src);
-    let out = export_target(dest, src, Some("jpg"));
-    if o == 1 {
-        std::fs::write(&out, &jpg).map_err(|e| e.to_string())?;
-    } else {
-        let img = image::load_from_memory(&jpg).map_err(|e| e.to_string())?;
-        let img = thumbs::apply_orientation(img, o);
-        let icc = media::icc_from_jpeg(&jpg);
-        let f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-            std::io::BufWriter::new(f),
-            92,
-        );
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img.to_rgb8()))
-            .map_err(|e| e.to_string())?;
-        if let Some(icc) = icc {
-            let _ = thumbs::embed_icc(&out, &icc);
-        }
-    }
-    stamp_capture_time(src, &out);
-    Ok(())
-}
-
-/// Plain image export: byte-for-byte copy (keeps EXIF/ICC), capture-dated.
-fn copy_preserving(src: &Path, dest: &Path) -> Result<(), String> {
-    let out = export_target(dest, src, None);
-    std::fs::copy(src, &out).map_err(|e| e.to_string())?;
-    stamp_capture_time(src, &out);
-    Ok(())
-}
-
 /// Absolute paths of every file currently flagged `reject`, across the whole
 /// catalog — the input to the delete sweep.
 #[tauri::command]
@@ -7300,6 +7247,9 @@ fn cache_files_for(cache_dir: &Path, src: &str) -> Vec<PathBuf> {
         if let Some(cp) = thumbs::cache_path(cache_dir, p, max) {
             out.push(cp);
         }
+    }
+    if let Some(d) = crate::developed::of(p) {
+        out.extend(thumbs::TIERS.iter().filter_map(|max| thumbs::developed_path(cache_dir, p, *max, &d)));
     }
     out.extend(thumbs::retired_paths(cache_dir, p));
     out.push(video::poster_path(cache_dir, p));
@@ -7337,7 +7287,8 @@ fn remove_cache_path(p: &Path) {
 fn drive_root(path: &str) -> PathBuf {
     #[cfg(windows)]
     {
-        let b = path.as_bytes();
+        // `canonicalize` writes `\\?\P:\…`: the same drive.
+        let b = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
         if b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
             return PathBuf::from(format!("{}:\\", b[0] as char));
         }
@@ -7474,40 +7425,46 @@ fn describe_move_failure(src: &Path, e: &std::io::Error) -> String {
 /// copy-fallback grind for minutes, the whole window went "not responding".
 /// Async keeps the UI alive no matter how slow a dispose turns out to be.
 #[tauri::command]
-pub async fn dispose_rejected(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    paths: Vec<String>,
-    mode: String,
-) -> Result<TrashOutcome, String> {
-    let root = state.root.lock().clone();
-    let root_canon = match canonical_active_root(&root) {
-        Ok(r) => r,
-        Err(e) => {
-            return Ok(TrashOutcome {
-                deleted: 0,
-                failed: paths,
-                errors: vec![e],
-                trashed: Vec::new(),
-            })
-        }
+pub async fn dispose_rejected(app: AppHandle, paths: Vec<String>, mode: String) -> Result<TrashOutcome, String> {
+    let handle = app.clone();
+    let out = tauri::async_runtime::spawn_blocking(move || dispose(&handle, paths, &mode)).await.map_err(|e| e.to_string());
+    crate::library::read_removed_soon(&app, 1);
+    out
+}
+
+fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
+    let state = app.state::<AppState>();
+    let drive = crate::library::drive(app);
+    let (drive, root_canon) = match drive.and_then(|d| Ok((canonical_active_root(&Some(d.root.clone()))?, d))) {
+        Ok((canon, d)) => (d, canon),
+        Err(e) => return TrashOutcome { deleted: 0, failed: paths, errors: vec![e], trashed: Vec::new(), cancelled: false },
     };
     let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
     let cache_dir = state.cache_dir.lock().clone();
-    let recycle = state.recycle_dir.lock().clone();
     let folder = mode == "folder";
     let at = now();
-    let mut deleted = 0usize;
-    let mut failed = Vec::new();
-    let mut errors = Vec::new();
-    let mut forget = Vec::new();
-    let mut trash_rows: Vec<(String, String, String, i64)> = Vec::new();
+    let many = format!("{} file{}", paths.len(), if paths.len() == 1 { "" } else { "s" });
+    // Into the Recycle Bin nothing can be followed, so those are read first.
+    let total: u64 = if folder {
+        paths.len() as u64
+    } else {
+        paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    };
+    let progress = crate::library::Progress::new(app, "trash-delete", format!("Deleting {many}"), if folder { None } else { Some("bytes") }, 500);
+    let mut done = 0u64;
+    let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new(), cancelled: false };
+    let stop = job_token("trash-delete");
+    let mut batch: Vec<(String, String, String, i64)> = Vec::new();
     for p in &paths {
+        if stop.load(Ordering::SeqCst) {
+            out.cancelled = true;
+            break;
+        }
         let src = match validate_active_media_file(&root_canon, lib.as_ref(), p) {
             Ok(src) => src,
             Err(e) => {
-                failed.push(p.clone());
-                errors.push(e);
+                out.failed.push(p.clone());
+                out.errors.push(e);
                 continue;
             }
         };
@@ -7515,43 +7472,52 @@ pub async fn dispose_rejected(
         // Compute the cache files NOW, while the original still exists (the keys
         // hash its metadata) — we remove them only after a successful dispose.
         let caches = cache_files_for(&cache_dir, &src_s);
-        let result: Result<Option<(String, String)>, String> = if folder {
-            move_into_recycle(&root_canon, &recycle, &src).map(Some)
+        let result = if folder {
+            done += 1;
+            progress.at(done, total);
+            move_into_recycle(&root_canon, &drive.recycle, &src).map(|(stored, orig)| {
+                let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                out.trashed.push(stored.clone());
+                batch.push((stored, orig, name, at));
+            })
         } else {
-            trash::delete(&src).map(|_| None).map_err(|e| e.to_string())
+            let rel = rel_under(&root_canon, &src);
+            let row = crate::removed::note(&src, rel.clone(), at, &mut |n| {
+                done += n;
+                progress.at(done, total);
+            });
+            trash::delete(&src).map_err(|e| e.to_string()).map(|_| {
+                let _ = drive.db.add_removed(&[row]);
+                drive.db.forget(&[rel.clone()]);
+                crate::faces::cmds::forgotten(&[rel]);
+            })
         };
         match result {
-            Ok(stored) => {
-                deleted += 1;
-                forget.push(rel_under(&root_canon, &src));
+            Ok(()) => {
+                out.deleted += 1;
                 for c in caches {
                     remove_cache_path(&c);
                 }
-                if let Some((stored, orig)) = stored {
-                    let name = src
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    trash_rows.push((stored, orig, name, at));
-                }
             }
             Err(e) => {
-                failed.push(p.clone());
-                errors.push(e);
+                out.failed.push(p.clone());
+                out.errors.push(e);
             }
         }
+        // Little by little, so that whatever happens to the app or the drive, at
+        // most a few files are in the Trash without a note of where they were.
+        if batch.len() == 25 {
+            crate::library::note_trashed(&drive.db, &std::mem::take(&mut batch));
+        }
     }
-    catalog.forget(&forget);
-    if !trash_rows.is_empty() {
-        let _ = catalog.add_trash_many(&trash_rows);
-        write_trash_index(&recycle, &catalog);
+    crate::library::note_trashed(&drive.db, &batch);
+    if !out.trashed.is_empty() {
+        write_trash_index(&drive.recycle, &drive.db);
     }
-    Ok(TrashOutcome {
-        deleted,
-        failed,
-        errors,
-        trashed: trash_rows.iter().map(|r| r.0.clone()).collect(),
-    })
+    crate::library::reread_catalog(app);
+    job_finished("trash-delete", &stop);
+    progress.end();
+    out
 }
 
 // ── in-app Trash (per-drive recycle folder) ─────────────────────────────────
@@ -7660,6 +7626,7 @@ pub async fn list_trash(
         .collect();
     if !stale.is_empty() {
         catalog.remove_trash(&stale);
+        crate::library::trash_lost(&catalog, &stale);
     }
     Ok(items)
 }
@@ -7672,31 +7639,30 @@ pub struct RestoreOutcome {
 
 /// Move trashed files back to their original location on the drive. Uniquifies
 /// if something now occupies the original path. Removes restored trash rows.
+///
+/// Their stars, tags, events and cuts come back with them; the reject only with
+/// `undo` (Ctrl+Z after a delete), which puts everything back as it was.
 #[tauri::command]
-pub fn restore_trash(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    stored: Vec<String>,
-) -> RestoreOutcome {
-    let recycle = state.recycle_dir.lock().clone();
-    let drive = match state.root.lock().clone() {
-        Some(r) => r,
-        None => {
-            return RestoreOutcome {
-                restored: 0,
-                failed: stored,
-            }
-        }
+pub async fn restore_trash(app: AppHandle, stored: Vec<String>, undo: Option<bool>) -> Result<RestoreOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || restore(&app, stored, undo.unwrap_or(false))).await.map_err(|e| e.to_string())
+}
+
+fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
+    let Ok(crate::library::Drive { db: catalog, root: drive, recycle }) = crate::library::drive(app) else {
+        return RestoreOutcome { restored: 0, failed: stored };
     };
     let orig_of: HashMap<String, String> = catalog
         .list_trash()
         .into_iter()
         .map(|r| (r.stored, r.orig))
         .collect();
+    let progress = crate::library::Progress::new(app, "trash-restore", format!("Restoring {} files", stored.len()), None, 500);
     let mut restored = 0usize;
     let mut failed = Vec::new();
     let mut done = Vec::new();
-    for s in &stored {
+    let mut back = Vec::new();
+    for (i, s) in stored.iter().enumerate() {
+        progress.at(i as u64, stored.len() as u64);
         let Some(orig) = orig_of.get(s) else {
             failed.push(s.clone());
             continue;
@@ -7739,25 +7705,38 @@ pub fn restore_trash(
         if ok {
             restored += 1;
             done.push(s.clone());
+            back.push((s.clone(), canonical_dir(&drive).map(|root| rel_under(&root, &to)).unwrap_or_else(|_| orig.clone())));
         } else {
             failed.push(s.clone());
         }
     }
     catalog.remove_trash(&done);
+    catalog.removed_restored(&done);
+    let _ = catalog.return_trash_marks(&back, undo);
+    crate::library::reread_catalog(app);
     write_trash_index(&recycle, &catalog);
+    progress.end();
     RestoreOutcome { restored, failed }
 }
 
 /// Permanently delete trashed files (and their cached thumbs/posters). Returns
 /// the number removed.
 #[tauri::command]
-pub fn purge_trash(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    stored: Vec<String>,
-) -> usize {
-    let recycle = state.recycle_dir.lock().clone();
-    let cache_dir = state.cache_dir.lock().clone();
+pub async fn purge_trash(app: AppHandle, stored: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || purge(&app, stored)).await.map_err(|e| e.to_string())
+}
+
+fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
+    let Ok(crate::library::Drive { db: catalog, recycle, .. }) = crate::library::drive(app) else {
+        return 0;
+    };
+    let cache_dir = app.state::<AppState>().cache_dir.lock().clone();
+    // Last chance to note what they were for the Google Photos list.
+    let progress = crate::library::Progress::new(app, "trash-purge", format!("Emptying {} files from the Trash", stored.len()), Some("bytes"), 500);
+    crate::removed::finish(&catalog, &recycle, Some(&stored.iter().cloned().collect()), &|done, total| {
+        progress.at(done, total);
+        false
+    });
     let known: HashSet<String> = catalog
         .list_trash()
         .into_iter()
@@ -7783,7 +7762,9 @@ pub fn purge_trash(
         }
     }
     catalog.remove_trash(&done);
+    crate::library::trash_lost(&catalog, &done);
     write_trash_index(&recycle, &catalog);
+    progress.end();
     n
 }
 
@@ -7806,6 +7787,7 @@ pub fn library_info(state: State<'_, AppState>) -> LibraryInfo {
         recycle: recycle.to_string_lossy().to_string(),
         on_drive,
         writable,
+        marks: marks_go(on_drive, &catalog),
     }
 }
 

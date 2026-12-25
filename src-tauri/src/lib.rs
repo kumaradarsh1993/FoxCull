@@ -1,17 +1,36 @@
+mod auto;
+mod away;
 mod beats;
+mod cameras;
 mod cast;
 mod catalog;
 mod clipboard;
+mod color;
 mod commands;
 mod config;
+mod develop;
+mod develop_cmds;
+mod developed;
 mod edit_screens;
+mod exif_write;
+mod frame;
 mod exports;
+pub mod faces;
 mod film_photos;
 mod films;
+mod folders;
+mod icc;
+mod library;
+mod library_db;
+mod removed;
 mod log;
+mod looks;
 mod media;
+mod photo;
+mod photo_export;
 mod procs;
 mod raw;
+mod raw_decode;
 mod second_screen;
 mod shapes;
 mod thumbs;
@@ -96,6 +115,7 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
 
             log::init(data_dir.join("foxcull.log"));
+            procs::sweep_leftovers(data_dir.clone());
 
             // Startup catalog: honor a legacy relocated catalog if it still
             // EXISTS (used as the migration seed), else the app-data default.
@@ -122,12 +142,14 @@ pub fn run() {
 
             let catalog = Catalog::open(&catalog_path)
                 .map_err(|e| format!("failed to open catalog: {e}"))?;
+            catalog.lead();
             app.manage(catalog);
 
             // Serve cached thumbnails/previews to the webview via the asset
             // protocol. The library root is added later in set_library_root.
             let _ = app.asset_protocol_scope().allow_directory(&cache_dir, true);
 
+            faces::cmds::init(app.handle(), &data_dir, video::ffmpeg_path());
             app.manage(AppState {
                 root: Mutex::new(None),
                 cache_dir: Mutex::new(cache_dir),
@@ -154,9 +176,30 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            faces::cmds::faces_status,
+            faces::cmds::faces_turn_on,
+            faces::cmds::faces_set,
+            faces::cmds::faces_learn,
+            faces::cmds::faces_import,
+            faces::cmds::faces_delete_all,
+            faces::cmds::faces_people,
+            faces::cmds::faces_view,
+            faces::cmds::faces_in_file,
+            faces::cmds::faces_questions,
+            faces::cmds::faces_say,
+            faces::cmds::faces_deny,
+            faces::cmds::faces_unsay,
+            faces::cmds::faces_not_person,
+            faces::cmds::faces_name,
+            faces::cmds::faces_join,
+            faces::cmds::faces_cover,
+            faces::cmds::faces_of,
+            faces::cmds::faces_where,
+            faces::cmds::faces_pictures,
             updates::update_status,
             updates::download_and_install,
             commands::set_library_root,
+            away::catalog_trouble,
             commands::list_drives,
             commands::list_tree,
             commands::set_scan_excludes,
@@ -184,6 +227,11 @@ pub fn run() {
             commands::cancel_sprite,
             commands::cancel_all_sprites,
             commands::capture_dates,
+            library::media_cameras,
+            library::google_sidecars,
+            library::set_apart,
+            library::removed_count,
+            library::save_removed_list,
             commands::set_rating,
             commands::set_label,
             commands::set_flag,
@@ -209,11 +257,21 @@ pub fn run() {
             commands::add_to_event,
             commands::remove_from_event,
             commands::set_event_cover,
-            commands::export_jpegs,
             commands::get_trim,
             commands::set_trim,
             commands::clear_trim,
             commands::trim_video,
+            develop_cmds::develop_get,
+            develop_cmds::develop_set,
+            develop_cmds::develop_auto,
+            develop_cmds::develop_open,
+            develop_cmds::develop_preview,
+            develop_cmds::looks_list,
+            develop_cmds::look_strip,
+            develop_cmds::look_lut,
+            develop_cmds::look_cube,
+            photo_export::export_photos,
+            photo_export::export_photos_estimate,
             commands::get_video_segments,
             commands::set_video_segments,
             commands::video_ranges,
@@ -279,7 +337,6 @@ pub fn run() {
             cast::cast_toggle,
             cast::cast_seek_by,
             raw::raw_embedded_probe,
-            raw::export_raw_jpegs,
         ])
         .build(tauri::generate_context!());
 
@@ -342,6 +399,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             // However the app ends, no ffmpeg is left writing behind it.
             procs::kill_all_and_clean();
+            faces::cmds::quit();
             window_state::save(app);
             // Tauri ends the process without dropping the connection, so
             // SQLite never got its closing checkpoint: the last ~1 MB of marks

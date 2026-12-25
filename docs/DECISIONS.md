@@ -152,7 +152,7 @@ fifteen-second launch cost is acceptable.
 
 ## 2026-08-04 · Events are metadata, not folders — and ordering is a rank, not a comparator
 
-**Question (owner):** events ("Monar trip", "Rashi's birthday") sitting at the
+**Question (owner):** events ("Monar trip", "Mum's birthday") sitting at the
 same level as tags, working across folder hierarchies, rendered as a visually
 distinct block with a feature photo.
 

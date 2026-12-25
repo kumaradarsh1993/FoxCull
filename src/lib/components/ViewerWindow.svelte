@@ -7,10 +7,11 @@
   import { api } from "$lib/api";
   import { display } from "$lib/display.svelte";
   import { prefetchLoupe } from "$lib/thumbnail-loader";
-  import { hear, tell, type PlayerState, type ViewerCmd, type ViewerShow } from "$lib/second-screen";
+  import { hear, tell, type PlayerState, type ViewerCmd, type ViewerLive, type ViewerShow } from "$lib/second-screen";
   import { LABEL_VAR, type MediaItem } from "$lib/types";
   import Loupe from "./Loupe.svelte";
   import CompareGrid from "./CompareGrid.svelte";
+  import DevelopStage from "./develop/DevelopStage.svelte";
 
   let item = $state.raw<MediaItem | null>(null);
   /** Same item with its latest marks. Kept apart from `item`: handing the
@@ -18,7 +19,12 @@
   let marked = $state.raw<MediaItem | null>(null);
   let compare = $state.raw<MediaItem[] | null>(null);
   let position = $state("");
+  /** The library's Develop panel is open: its picture, live. */
+  let live = $state.raw<ViewerLive | null>(null);
+  let liveFailed = $state<string | null>(null);
+  let liveOn = $derived(!!live && live.path === item?.path && liveFailed !== live.path && !item.missing && !compare);
   let showInfo = $state(false);
+  let origin = $state.raw<ViewerShow["origin"]>(null);
   let casting = $state(false);
   let castState = $state<string | null>(null);
   let player = $state<ReturnType<typeof Loupe> | null>(null);
@@ -54,6 +60,7 @@
     compare = s.compare;
     position = s.position;
     showInfo = s.showInfo;
+    origin = s.origin;
     casting = s.casting;
     castState = s.castState;
     if (moved || marksChanged) flashBar();
@@ -141,7 +148,7 @@
 
   const offs: Promise<() => void>[] = [];
   onMount(() => {
-    offs.push(hear("viewer-show", onShow), hear("viewer-cmd", onCmd));
+    offs.push(hear("viewer-live", (l) => (live = l)), hear("viewer-show", onShow), hear("viewer-cmd", onCmd));
     void Promise.all(offs).then(() => tell("main", "viewer-hello", null));
     void api.viewerCheck().then((i) => {
       if (!i) return;
@@ -185,14 +192,21 @@
     <Loupe
       {item}
       {showInfo}
+      {origin}
+      onshow={(p) => tell("main", "viewer-show-other", p)}
       {casting}
       castPlayerState={castState}
       oncasttoggle={() => tell("main", "viewer-key", { key: " ", code: "Space", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false })}
       onstate={onState}
       onranges={(path, ranges) => tell("main", "viewer-ranges", { path, ranges })}
       onchanged={(p) => tell("main", "viewer-output", p ?? null)}
+      covered={liveOn}
       bind:this={player}
-    />
+    >
+      {#if liveOn && live}
+        <DevelopStage {item} develop={live.develop} before={live.before} lane="viewer" zoomable={false} onfail={(p) => (liveFailed = p)} />
+      {/if}
+    </Loupe>
   {:else}
     <div class="empty">
       {ready ? "Pick a photo or video in the library and it shows here." : ""}

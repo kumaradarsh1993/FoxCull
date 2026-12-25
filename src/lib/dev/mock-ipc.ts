@@ -11,6 +11,9 @@
 // ratios, marks, tags, events — so every surface can be checked at real window
 // sizes and themes. Settings persist in localStorage so a theme or UI scale
 // survives a reload. Nothing here is a spec of backend behaviour.
+import { developHandlers } from "./mock-develop";
+
+import { mockFaces } from "./mock-faces";
 
 type Args = Record<string, any>;
 
@@ -84,6 +87,9 @@ interface Item {
   ranges?: { in_s: number; out_s: number }[];
   seed: number;
   aspect: [number, number];
+  /** Milliseconds of the shot's second, for bursts. */
+  ms?: number;
+  apart?: boolean;
 }
 
 const byPath = new Map<string, Item>();
@@ -130,6 +136,31 @@ function folderItems(dir: string): Item[] {
     byPath.set(path, it);
     out.push(it);
   }
+  // Stacks: some RAWs with their JPEG, one also with an edited copy, a burst.
+  const extra = (o: Item, name: string, change: Partial<Item>) => {
+    const path = o.path.replace(o.name, name);
+    if (byPath.has(path) && out.some((x) => x.path === path)) return;
+    const it: Item = { ...o, name, path, rel: o.rel.replace(o.name, name), kind: "image", ext: "jpg", rating: 0, label: null, flag: null, tags: [], events: o.events, ...change };
+    byPath.set(path, it);
+    out.push(it);
+  };
+  out
+    .filter((x) => x.kind === "raw" && !x.missing)
+    .slice(0, 9)
+    .forEach((o, k) => {
+      const stem = o.name.replace(/\.[^.]*$/, "");
+      extra(o, `${stem}.JPG`, { size: Math.round(o.size / 4) });
+      if (k % 3 === 2) extra(o, `${stem}_crop.jpg`, { size: 2_100_000, rating: 4, aspect: [1, 1], seed: o.seed + 1 });
+    });
+  if (out.length) for (let k = 0; k < 8; k++) extra(out[0], `20260914_1659${String(40 + (k >> 2))}${k % 4 ? `(${k % 4})` : ""}.jpg`, { mtime: base - 20 + (k >> 2), ms: (k % 4) * 240, seed: 900 + k, size: 4_200_000 + k * 9000, aspect: [4, 3] });
+  for (const o of out) o.apart = apart.has(o.path) || undefined;
+  // Google's smaller copies of a few of them, for "Show the original".
+  for (const o of out.filter((x) => x.kind === "image" && !x.missing).slice(0, 3)) {
+    const path = o.path.replace(o.name, `Takeout/${o.name}`);
+    const it: Item = { ...o, path, rel: o.rel.replace(o.name, `Takeout/${o.name}`), size: Math.round(o.size / 3), rating: 0, label: null, flag: null, tags: [], events: [] };
+    byPath.set(path, it);
+    out.push(it);
+  }
   return out;
 }
 
@@ -159,7 +190,10 @@ function storeWrite(v: Record<string, unknown>) {
 
 let callbackId = 1;
 
+/** Files taken out of their stack. */
+const apart = new Set<string>();
 /** Missing entries the user removed from the (fake) catalog. */
+const deleted = new Set<string>();
 const forgotten = new Set<string>();
 /** Jobs stopped through cancel_job. */
 const stopped = new Set<string>();
@@ -243,6 +277,10 @@ function trashFor(root: string) {
 const created = new Map<string, string[]>();
 
 const HANDLERS: Record<string, (a: Args) => unknown> = {
+  ...developHandlers(mockEmit, fakeJob, async (id, label, done, total, state) => {
+    const { activity } = await import("$lib/activity.svelte");
+    activity.ingest({ id, label, done, total, state });
+  }, (path, edge) => artFor(path, edge), (path) => byPath.get(path)?.aspect ?? [3, 2]),
   list_drives: () => DRIVES,
   create_folder: (a) => {
     const list = created.get(a.parent) ?? [];
@@ -263,7 +301,13 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     recycle: `${a.root}/FoxCull Trash`,
     on_drive: true,
     writable: true,
+    marks: "drive",
   }),
+  set_apart: (a) => {
+    for (const p of a.paths as string[]) a.apart ? apart.add(p) : apart.delete(p);
+  },
+  removed_count: () => 1240,
+  save_removed_list: (a) => ({ path: a.path, items: 1201, kept: 37, unread: 2 }),
   library_info: () => HANDLERS.set_library_root({ root: SD }),
   // Slow enough that Settings' Prepare progress and Stop can be seen.
   warm_thumbnails: async (a) => {
@@ -278,8 +322,9 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
         return { ...rest, rating: 0, label: null, flag: null, tags: [], events: [] };
       });
     }
-    return folderItems(a.dir)
-      .filter((i) => !(i.missing && forgotten.has(i.path)))
+    return [a.dir, ...((a.also as string[] | undefined) ?? [])]
+      .flatMap(folderItems)
+      .filter((i) => !(i.missing && forgotten.has(i.path)) && !deleted.has(i.path))
       .map(({ seed: _s, aspect: _a, ...rest }) => rest);
   },
   folder_writable: () => true,
@@ -292,6 +337,15 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
       const it = byPath.get(path);
       return it ? [{ path, w: it.aspect[0] * 400, h: it.aspect[1] * 400 }] : [];
     }),
+  media_cameras: (a) =>
+    (a.files as { path: string }[]).map(({ path }) => {
+      const it = byPath.get(path);
+      const seed = it?.seed ?? 0;
+      const [make, model] =
+        it?.kind === "video" ? ["DJI", "PP-101"] : it?.kind === "raw" ? ["NIKON CORPORATION", "NIKON D5200"] : seed % 7 === 0 && seed < 900 ? ["", ""] : ["samsung", seed % 3 || seed >= 900 ? "SM-S918B" : "SM-S911B"];
+      return { path, make, model, taken: it?.mtime ?? null, taken_ms: it?.ms ?? 0 };
+    }),
+  google_sidecars: (a) => (a.paths as string[]).filter((p) => (byPath.get(p)?.seed ?? 1) % 9 === 0),
   capture_dates: (a) => (a.paths as string[]).map((path) => ({ path, captured: byPath.get(path)?.mtime ?? 0 })),
   probe_media_info: (a) => ({
     // static/dev-sample.mp4 is 40.000 s. A container a few ms longer than what
@@ -473,10 +527,16 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   ],
   list_rejected: () => [],
   list_trash: () => trashFor(SD),
+  // Just deleted: gone from the folder, and back with Ctrl+Z (not in the Trash's list).
+  dispose_rejected: (a) => {
+    for (const p of a.paths as string[]) deleted.add(p);
+    return { deleted: a.paths.length, failed: [], errors: [], trashed: a.paths, cancelled: false };
+  },
   restore_trash: (a) => {
     const n = trashFor(SD).length;
     trashRows = trashFor(SD).filter((r) => !(a.stored as string[]).includes(r.stored));
-    return { restored: n - trashRows.length, failed: [] };
+    const back = (a.stored as string[]).filter((p) => deleted.delete(p)).length;
+    return { restored: n - trashRows.length + back, failed: [] };
   },
   purge_trash: (a) => {
     const n = trashFor(SD).length;
@@ -587,12 +647,15 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   },
   "plugin:event|emit": (a) => mockEmit(a.event, a.payload),
   "plugin:event|emit_to": (a) => mockEmit(a.event, a.payload, a.target?.label ?? null),
+  "plugin:dialog|save": (a) => `/Users/demo/Desktop/${a.options?.defaultPath ?? "list.json"}`,
   "plugin:dialog|open": () => `${SD}/DCIM`,
   "plugin:window|set_fullscreen": () => null,
   // Native page zoom can't be reproduced from page JS; audit a zoomed size by
   // resizing the viewport to (width / zoom, height / zoom) instead.
   "plugin:webview|set_webview_zoom": () => null,
 };
+
+Object.assign(HANDLERS, mockFaces((dirs) => dirs.flatMap(folderItems), mockEmit));
 
 export function installMockIpc() {
   const w = window as unknown as Record<string, unknown>;

@@ -45,7 +45,7 @@ Two consequences worth internalising:
 
 ### What an event is
 
-A named virtual collection — "Munnar trip", "Rashi's birthday" — stored as
+A named virtual collection — "Munnar trip", "Mum's birthday" — stored as
 metadata, **not** as a folder. The photos stay exactly where they are filed. An
 event spans any number of directories, which is the whole point: shots from your
 S23 Ultra, your sister's S22+, your dad's S23 and the Mavic Mini can live in four
@@ -53,8 +53,9 @@ different device folders and still come out as one block.
 
 ### Happy path
 
-1. Select photos in the grid (they can be from different folders — turn on
-   *Include subfolders* and select across them).
+1. Select photos in the grid (they can be from different folders: turn on
+   *Include subfolders*, or Ctrl+click several folders in the sidebar, and
+   select across them).
 2. Right-click → **New event…** → name it.
 3. The grid switches to `Arrange ▸ Group ▸ Event` automatically, and you see the
    block.
@@ -126,6 +127,9 @@ disappears from every menu and filter, exactly as an unused tag does. There is n
 ## 2. Moving files
 
 ### Inside FoxCull — the safe path
+
+A folded stack moves, and joins an event, with all its files (2026-12-25); open,
+each file goes on its own.
 
 Drag a selection from the grid onto any folder in the left pane. FoxCull moves
 the files **and rewrites every catalog key in the same transaction**: ratings,
@@ -291,7 +295,7 @@ foxcull.exe catalog --drive P: move --batch moves.jsonl
 # events and tags
 foxcull.exe catalog --drive P: event add    --name "Munnar trip" --paths paths.txt
 foxcull.exe catalog --drive P: event cover  --name "Munnar trip" --path  "…/DSC_0042.JPG"
-foxcull.exe catalog --drive P: tag   add    --tag  "people:rashi" --paths paths.txt
+foxcull.exe catalog --drive P: tag   add    --tag  "people:mum" --paths paths.txt
 
 # housekeeping
 foxcull.exe catalog --drive P: scan --relink     # same pass the app runs

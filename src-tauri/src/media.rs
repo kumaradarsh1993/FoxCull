@@ -58,7 +58,7 @@ pub const RAW_HEAD: u64 = 512 * 1024;
 /// A file's EXIF block. The library reads a TIFF-based RAW to its very end to
 /// parse the first few hundred bytes, which is 25 MB for a date; so those get
 /// only the head, and the rest of the file only if that didn't parse.
-fn read_exif(path: &Path) -> Option<exif::Exif> {
+pub(crate) fn read_exif(path: &Path) -> Option<exif::Exif> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     if classify(path) == Kind::Raw {
@@ -111,7 +111,7 @@ pub fn capture_date(path: &Path) -> Option<i64> {
 }
 
 /// Parse an EXIF datetime string ("YYYY:MM:DD HH:MM:SS") to a Unix timestamp.
-fn parse_exif_datetime(b: &[u8]) -> Option<i64> {
+pub(crate) fn parse_exif_datetime(b: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(b).ok()?.trim();
     if s.len() < 19 {
         return None;
@@ -172,7 +172,9 @@ pub fn largest_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
     best.map(|(s, e)| &data[s..e])
 }
 
-/// Width and height from a JPEG's header. `None` when the bytes aren't one.
+/// Width and height from a JPEG's header. `None` when the bytes aren't a picture
+/// that can be shown: DNGs keep their sensor data as "lossless" JPEGs, and taking
+/// one of those for the camera's picture gives noise, or nothing.
 pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
     if data.get(..2)? != [0xFF, 0xD8] {
         return None;
@@ -187,6 +189,9 @@ pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
             0xFF => i += 1, // padding between segments
             // The frame header, in any of its forms (C4, C8 and CC are not one).
             0xC0..=0xCF if !matches!(head[1], 0xC4 | 0xC8 | 0xCC) => {
+                if head[1] > 0xC2 || *data.get(i + 4)? != 8 {
+                    return None;
+                }
                 let s = data.get(i + 5..i + 9)?;
                 let (h, w) = (u16::from_be_bytes([s[0], s[1]]), u16::from_be_bytes([s[2], s[3]]));
                 return (w > 0 && h > 0).then_some((w as u32, h as u32));
@@ -396,6 +401,15 @@ mod tests {
         f.extend(bx(b"mdat", &[7u8; 300]));
         f.extend(bx(b"meta", &meta));
         f
+    }
+
+    #[test]
+    fn sensor_data_is_not_a_picture() {
+        let jpeg = |kind: u8, bits: u8| [0xFF, 0xD8, 0xFF, kind, 0, 11, bits, 0x0B, 0xB8, 0x0F, 0xA0, 1, 1, 0x11, 0];
+        assert_eq!(jpeg_size(&jpeg(0xC0, 8)), Some((4000, 3000)));
+        assert_eq!(jpeg_size(&jpeg(0xC2, 8)), Some((4000, 3000)));
+        assert_eq!(jpeg_size(&jpeg(0xC3, 12)), None);
+        assert_eq!(jpeg_size(&jpeg(0xC1, 12)), None);
     }
 
     #[test]

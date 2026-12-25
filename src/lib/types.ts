@@ -47,6 +47,8 @@ export interface MediaItem {
   /** A video's marked in/out ranges (Focus → Mark range, else its trim).
    *  Absent = the whole clip. Each becomes a segment on the Edit timeline. */
   ranges?: VideoSegment[];
+  /** Taken out of its stack for good. */
+  apart?: boolean;
 }
 
 /** A clip handed from the library to the Edit window (drag, paste, E). */
@@ -174,6 +176,8 @@ export interface TrashOutcome {
   /** Trash keys of what this dispose put in the in-app Trash — the handle an
    *  Undo needs to restore exactly this batch. Empty in OS-recycle-bin mode. */
   trashed: string[];
+  /** Stopped half way: the files not named here weren't touched. */
+  cancelled: boolean;
 }
 
 export interface LibraryInfo {
@@ -187,6 +191,10 @@ export interface LibraryInfo {
   on_drive: boolean;
   /** Whether the drive root is writable (proxy for "can delete here"). */
   writable: boolean;
+  /** Where marks go: the drive's own catalog; "here" = the drive can't be written
+   *  to and has none, so this computer keeps them; "none" = it can't be written
+   *  to, its own catalog is only looked at. */
+  marks: "drive" | "here" | "none";
 }
 
 export interface TrashItem {
@@ -211,14 +219,119 @@ export interface FilmstripInfo {
   duration: number;
 }
 
-/** Result of a JPEG export run (RAW → camera-rendered JPEG; images copied). */
-export interface ExportOutcome {
-  exported: number;
+/** How a photo is developed (`develop.rs`; `docs/design/develop.md`). Every field
+ *  may be left out: it then does nothing. */
+export interface Develop {
+  /** Version of the engine; the backend fills it in. */
+  v?: number;
+  /** A look's id from `looksList`, or null. */
+  look?: string | null;
+  /** How much of the look, 0..1 (1 when left out). */
+  amount?: number;
+  /** Stops, -5..5. */
+  exposure?: number;
+  // -100..100
+  contrast?: number;
+  highlights?: number;
+  shadows?: number;
+  whites?: number;
+  blacks?: number;
+  temp?: number;
+  tint?: number;
+  vibrance?: number;
+  saturation?: number;
+  clarity?: number;
+  dehaze?: number;
+  vignette?: number;
+  // 0..100
+  sharpen?: number;
+  noise?: number;
+  grain?: number;
+  /** Auto chose the light and colour. Send it back without this once a light or
+   *  colour slider moves; it changes nothing about the picture. */
+  auto?: boolean;
+  /** Turned, straightened and cropped; left out for the whole photo. */
+  frame?: Frame;
+}
+
+/** Which part of a photo is kept (the sums are in `frame.ts`). */
+export interface Frame {
+  /** Quarter turns to the right. */
+  turn?: number;
+  /** Degrees to the right, -45..45. */
+  angle?: number;
+  /** Left, top, width and height as fractions of the turned photo. */
+  crop?: [number, number, number, number] | null;
+  /** The shape the box is held to while it is dragged; the picture doesn't need it. */
+  ratio?: string | null;
+}
+
+/** A photo that could not be done, and why (a sentence to show). */
+export interface FailedPhoto {
+  path: string;
+  reason: string;
+}
+
+export interface DevelopOpened {
+  width: number;
+  height: number;
+  /** Long side of the photo itself, in pixels. */
+  fullEdge: number;
+  /** The sensor's own data: highlights and shadows can come back. */
+  raw: boolean;
+  /** Why a RAW shows the camera's JPEG instead of its own data. */
+  note: string | null;
+}
+
+/** A finished preview. Draw it, then call `image.close()`. */
+export interface DevelopPreview {
+  width: number;
+  height: number;
+  image: ImageBitmap;
+}
+
+/** RGBA pixels as they come back from the engine. */
+export interface DevelopPicture {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+export interface LookInfo {
+  id: string;
+  name: string;
+  group: string;
+  note: string;
+}
+
+export interface PhotoExportOptions {
+  place?: "beside" | "subfolder" | "folder";
+  /** The subfolder's name, or the folder's full path. */
+  folder?: string | null;
+  /** Long side at most, in pixels; null for full size. */
+  maxEdge?: number | null;
+  quality?: "high" | "standard" | "small";
+  /** Sharpen a little when the photo gets smaller. */
+  sharpen?: boolean;
+  keepLocation?: boolean;
+  /** Rating, colour, flag, tags and events go to the new file too. */
+  copyMarks?: boolean;
+  /** Mark each original as rejected once its JPEG is there and checked. */
+  rejectOriginals?: boolean;
+}
+
+export interface PhotosExported {
+  made: { from: string; to: string }[];
+  /** How many of those are the untouched original, copied. */
   copied: number;
+  /** RAWs whose own data couldn't be read: made from the camera's JPEG inside. */
+  fromPreview: FailedPhoto[];
+  failed: FailedPhoto[];
+  /** Files that aren't photos. */
   skipped: number;
-  failed: string[];
-  errors: string[];
-  dest: string;
+  cancelled: boolean;
+  bytes: number;
+  originalBytes: number;
 }
 
 export interface MoveRecord {
