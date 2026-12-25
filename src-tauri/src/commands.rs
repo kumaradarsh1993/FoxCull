@@ -454,6 +454,9 @@ pub struct MediaItem {
     /// whole clip. Carried to the Edit window when the clip is dragged there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<VideoSegment>,
+    /// Taken out of its stack for good (`library::set_apart`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
 }
 
 #[derive(Serialize)]
@@ -1630,6 +1633,7 @@ pub async fn list_folder_media(
                 events: Vec::new(),
                 missing: false,
                 ranges: Vec::new(),
+                apart: false,
             }
         })
         .collect();
@@ -1642,7 +1646,9 @@ pub async fn list_folder_media(
     let prefix = crate::folders::common(&rels);
     let decisions = catalog.get_under(&prefix);
     let map: HashMap<&str, _> = decisions.iter().map(|d| (d.rel.as_str(), d)).collect();
+    let apart = catalog.apart_all();
     for item in &mut items {
+        item.apart = apart.contains(&item.rel);
         if let Some(d) = map.get(item.rel.as_str()) {
             item.rating = d.rating;
             item.label = d.label.clone();
@@ -1707,6 +1713,7 @@ pub async fn list_folder_media(
                 events: evmap_missing.remove(&rel).unwrap_or_default(),
                 missing: true,
                 ranges: Vec::new(),
+                apart: false,
             });
         }
     }

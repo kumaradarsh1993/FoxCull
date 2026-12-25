@@ -44,7 +44,8 @@ const mb = (n: number) =>
 class Origins {
   /** The open files, as they were listed (not the page's reactive copies). */
   private files = $state.raw<MediaItem[]>([]);
-  private shots = $state.raw<ReadonlyMap<string, ShotInfo>>(new Map());
+  /** Camera and time of every file read so far. */
+  shots = $state.raw<ReadonlyMap<string, ShotInfo>>(new Map());
   /** Files with a note from Google's Takeout beside them. */
   private noted = $state.raw<ReadonlySet<string>>(new Set());
   /** While cameras are still being read. */

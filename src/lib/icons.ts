@@ -9,6 +9,7 @@ const PLUS = '<path d="M12 5v14M5 12h14"/>';
 
 export const GLYPH_ICONS: Record<string, string> = {
   "⧉": '<rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5"/>',
+  "⧈": '<path d="m12 4 8.5 4.4L12 12.8 3.5 8.4z"/><path d="m3.5 12.4 8.5 4.4 8.5-4.4"/><path d="m3.5 16.2 8.5 4.3 8.5-4.3" opacity="0.55"/>',
   "⌫": '<path d="M20 6H9.2a1 1 0 0 0-.76.35L4 12l4.44 5.65a1 1 0 0 0 .76.35H20a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1z"/><path d="m12 9.5 5 5M17 9.5l-5 5"/>',
   "⤴": FOLDER + '<path d="M12 16v-5M9.5 13.5 12 11l2.5 2.5"/>',
   "↗": '<path d="M7 17 17 7M9 7h8v8"/>',
