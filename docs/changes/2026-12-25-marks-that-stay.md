@@ -7,7 +7,7 @@ without a word. The job centre comes after this.
 
 | Before | Now |
 |---|---|
-| A star that couldn't be saved stayed on screen, unsaved, and nothing said so | It is tried again for a few seconds. Then the mark goes back to what is saved, and a line over the photos says how many files and why ("another program is using the catalog of drive E:"), with **Try again** and **Leave them**. The line stays until then |
+| A star that couldn't be saved stayed on screen, unsaved, and nothing said so | It is tried again for a few seconds. Then the mark goes back to what is saved, and a line over the photos says how many files and why ("the catalog on drive E: is in use by another program"), with **Try again** and **Leave them**. The line stays until then |
 | A drive that can't be written to opened an empty catalog: every star and edit looked gone | Its own marks show. A line says "can't be written to: you can look, but marks won't be saved", and marking is off |
 | A move whose marks couldn't be taken along said "Moved" and nothing else | It says so, with the reason |
 | A folder that couldn't be opened was an empty folder | The line says why, with **Try again** |

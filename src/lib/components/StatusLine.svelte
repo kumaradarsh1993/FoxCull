@@ -49,7 +49,7 @@
         <button class="btn sm" onclick={onreopen}>Try again</button>
       {:else if lost}
         <button class="btn sm" disabled={lost.trying} onclick={() => void saves.tryAgain()}>Try again</button>
-        <button class="btn sm" disabled={lost.trying} onclick={() => saves.forget()}>Leave them</button>
+        <button class="btn sm" disabled={lost.trying} onclick={() => saves.forget()}>{lost.files === 1 ? "Leave it" : "Leave them"}</button>
       {/if}
     </div>
   {/key}
