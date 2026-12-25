@@ -1,5 +1,12 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (night) — the job centre
+
+Nightly .37. How it works: `docs/design/activity.md`. What changed and what was tested: `docs/changes/2026-12-25-job-centre.md`.
+**New long jobs must report often,** or they are said to stand still, and ask `progress.stopped()` between two files.
+**New saves go through `saves.put(kind, …)`.** Not tried: a real card pulled out or filled up, macOS.
+**Next:** Edit on free tracks (`docs/design/edit-tracks.md`, branch `wip/edit`), then skim, grab and export clips in the library.
+
 ## 2026-12-25 (evening) — People
 
 Nightly .36. Design `docs/design/faces.md`, ledger `docs/changes/2026-12-25-people.md`, code `src-tauri/src/faces/`,
