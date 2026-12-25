@@ -1,5 +1,14 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (morning) — cameras and Google copies (nightly.27)
+
+Ledger: `docs/changes/2026-12-25-cameras-and-google-copies.md`. Filter, sort and group by camera;
+Google Photos copies marked and matched to their originals.
+
+- Checked on real files from the owner's drive with a scratch build of `cameras.rs`: Osmo Pocket 3
+  (24 of 24), Mavic Mini, Galaxy S23, S23 Ultra, D5200. Note 10+ videos carry no camera name.
+- Next from `wip/library`: several folders at once, then the list of deleted files for Google Photos.
+
 ## 2026-12-25 (night) — delete only what's counted (nightly.26); four branches in progress
 
 Ledger: `docs/changes/2026-12-25-delete-only-here.md`. "Delete rejected" deleted the rejects
