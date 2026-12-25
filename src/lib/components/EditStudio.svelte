@@ -7,6 +7,8 @@
     photos: number;
     missing: number;
     other: number;
+    /** Names of videos that couldn't be read, so they were left out. */
+    unread: string[];
     /** What they cut away where they landed: seconds, and of what. */
     covered: string;
     /** Where the last of them ends. */
@@ -14,7 +16,9 @@
     paths: string[];
     /** Where they went, in words. */
     where: string;
-    /** Take exactly these out again, whatever was done since. */
+    /** The film was put away while they were being read: they aren't in it. */
+    late?: true;
+    /** Take exactly these out again. */
     undo: () => void;
   };
   export type Note = (text: string, o?: { warn?: boolean; action?: { label: string; run: () => void }; about?: string }) => void;
@@ -56,7 +60,7 @@
     duplicate,
     emptyEdit,
     endOf,
-    endOfTrack,
+    atTheEnd,
     everything,
     extent,
     filmLength,
@@ -171,7 +175,26 @@
   function change(next: Edit, key = "") {
     history.push(next, key);
     edit = next;
+    held = false;
     settled();
+    queueMicrotask(free);
+  }
+  // While something is dragged the film must stay what it was when it was picked
+  // up: letting go writes what came of *that* one, and whatever changed meanwhile
+  // would be gone. So the keys wait for the mouse, and so does what arrives by
+  // itself: clips still being read, a file found to be silent or to have moved.
+  let held = false;
+  const busy = () => held || !!line?.busy();
+  const later: (() => void)[] = [];
+  function free() {
+    while (later.length && !busy()) later.shift()!();
+  }
+  const letGo = () => new Promise<void>((r) => (busy() || later.length ? later.push(r) : r()));
+  /** Change every step alike, undo's too: a fact about a file, not a change. */
+  async function rewrite(fn: (e: Edit) => Edit) {
+    await letGo();
+    history.rewrite(fn);
+    edit = history.now;
   }
   function settled() {
     canUndo = history.canUndo;
@@ -184,11 +207,13 @@
     if (t > extent(edit)) seek(extent(edit));
   }
   /** Mid-drag: shown, but not a step until `commit`. */
-  const preview = (next: Edit) => (edit = next);
+  const preview = (next: Edit) => ((edit = next), (held = true));
   const commit = () => change(edit);
   const key = (id: KeyId) => keyOf(id, isMac);
   const revert = () => {
     edit = history.now;
+    held = false;
+    queueMicrotask(free);
   };
   export function undo() {
     const e = history.undo();
@@ -204,10 +229,15 @@
       settled();
     }
   }
-  /** Takes the last change back, or, when more was done since, just `ids` out. */
-  function undoer(ids: string[]) {
+  /** Takes the last change back, or, when more was done since, just `ids` out.
+   *  Not when they covered something: that would stay gone without a word. */
+  function undoer(ids: string[], covers = false) {
     const after = history.now;
-    return () => (history.now === after ? undo() : change(remove(edit, new Set(ids))));
+    return () => {
+      if (history.now === after) undo();
+      else if (covers) note(`More was changed since. ${key("undo")} goes back step by step, and brings back what they covered.`, { about: "clips" });
+      else change(remove(edit, new Set(ids)));
+    };
   }
 
   let film = $derived(filmLength(edit));
@@ -291,12 +321,16 @@
       busyProbes++;
       try {
         const info = photos.has(path) ? await photo(path) : await api.probeMediaInfo(path);
-        if (info) probes[path] = info;
-        // Filmed without sound, and only known now: it has none on the timeline.
-        if (info?.audio === false && !photos.has(path) && soundsOf(edit).some((s) => s.path === path)) {
-          history.rewrite((e) => dropSilent(e, path));
-          edit = history.now;
+        // Nothing in it: ffmpeg couldn't open the file (its drive went away, another
+        // program holds it). That isn't "no sound", or its sound would be taken out
+        // of the film for good. Asked again the next time.
+        if (!info?.width && !info?.duration) {
+          asked.delete(path);
+          return null;
         }
+        probes[path] = info;
+        // Filmed without sound, and only known now: it has none on the timeline.
+        if (info.audio === false && info.width && !photos.has(path) && soundsOf(edit).some((s) => s.path === path)) void rewrite((e) => dropSilent(e, path));
         return info;
       } catch {
         asked.delete(path);
@@ -332,12 +366,23 @@
     if (!alive) return [];
     const there: string[] = [];
     const lost: string[] = [];
+    const other: string[] = [];
     paths.forEach((p, i) => {
       const f = got[i];
-      if (!f) return void lost.push(p);
-      there.push(p);
       const had = facts[p];
+      if (!f) {
+        // What the film remembers of it still gives the film its shape.
+        if (had?.probe && !probes[p]) probes[p] = had.probe;
+        return void lost.push(p);
+      }
+      there.push(p);
       const same = had?.size === f.size && had.mtime === f.mtime;
+      if (had && !same) {
+        // What was known about it is about another file.
+        delete probes[p];
+        asked.delete(p);
+        if (had.size && had.size !== f.size) other.push(p);
+      }
       if (same && had.probe && !probes[p]) {
         probes[p] = had.probe;
         asked.set(p, Promise.resolve(had.probe));
@@ -355,6 +400,8 @@
       gone = new Set([...gone].filter((p) => !there.includes(p)));
       ready = new Set([...ready, ...there]);
     }
+    // Cameras start over with the same names: the card may hold another clip now.
+    if (other.length) note(`${other.map(baseName).join(", ")} ${other.length === 1 ? "isn't the file it was" : "aren't the files they were"} when this film was made. Have a look at ${other.length === 1 ? "that clip" : "those clips"} before you export.`, { warn: true, about: "other" });
     const news = lost.filter((p) => !gone.has(p));
     if (news.length) {
       gone = new Set([...gone, ...news]);
@@ -371,24 +418,25 @@
     if (!alive) return;
     const pairs = lost.flatMap((p, i): [string, string][] => (found[i] ? [[p, found[i]]] : []));
     if (pairs.length) {
-      follow(pairs);
+      await follow(pairs);
       note(`${pairs.length === 1 ? `${baseName(pairs[0][0])} had moved` : `${pairs.length} files had moved`}: found ${pairs.length === 1 ? "it" : "them"} again.`);
     }
-    // All that are missing by now, not only the last found out.
-    const left = lost.some((p) => gone.has(p)) ? [...gone] : [];
-    if (left.length)
-      note(`${left.length === 1 ? `${baseName(left[0])} isn't` : `${left.length} files aren't`} where ${left.length === 1 ? "it was" : "they were"}. If ${left.length === 1 ? "its" : "their"} drive is unplugged, plug it in and ${left.length === 1 ? "it comes" : "they come"} back by ${left.length === 1 ? "itself" : "themselves"}.`, {
+    if (lost.some((p) => gone.has(p))) sayAway();
+  }
+  /** All that are missing by now, not only the last found out. */
+  function sayAway() {
+    const left = [...gone];
+    note(`${left.length === 1 ? `${baseName(left[0])} isn't` : `${left.length} files aren't`} where ${left.length === 1 ? "it was" : "they were"}. If ${left.length === 1 ? "its" : "their"} drive is unplugged, plug it in and ${left.length === 1 ? "it comes" : "they come"} back by ${left.length === 1 ? "itself" : "themselves"}.`, {
         warn: true,
         about: "away",
         action: { label: "Find it…", run: () => void findFile(left[0]) },
       });
   }
   /** Files moved: every step of the undo list follows. */
-  export function follow(pairs: [string, string][]) {
-    const before = edit;
-    history.rewrite((e) => repath(e, pairs, samePath));
-    edit = history.now;
-    if (edit === before) return;
+  export async function follow(pairs: [string, string][]) {
+    const before = history.now;
+    await rewrite((e) => repath(e, pairs, samePath));
+    if (!alive || edit === before) return;
     for (const [from, to] of pairs)
       for (const p of Object.keys(facts))
         if (samePath(p, from)) {
@@ -406,8 +454,9 @@
     const maybe = others.map((p) => dir + baseName(p));
     const got = await films.files(maybe);
     const pairs: [string, string][] = [[path, to], ...others.flatMap((p, i): [string, string][] => (got[i] && (!facts[p]?.size || got[i]!.size === facts[p].size) ? [[p, maybe[i]]] : []))];
-    follow(pairs);
-    note(pairs.length === 1 ? `${baseName(to)} is back in the film.` : `${pairs.length} files are back: the others were in the same folder.`);
+    await follow(pairs);
+    if (pairs.length > 1) note(`The others were in the same folder: ${pairs.length} files are back.`, { about: "away" });
+    else stillAway();
   }
   /** A drive was plugged in, or unplugged: looks for what is missing and at one
    *  file of each drive (`all`: at every file). */
@@ -423,15 +472,15 @@
       const left = here.filter((p) => !gone.has(p));
       // One is gone: are the others on its drive?
       if (!all && here.some((p) => gone.has(p))) await look(left.filter((p) => gone.has(drives.get(driveOf(p))!)));
-      back(there.filter((p) => missed.has(p)));
+      if (there.some((p) => missed.has(p))) stillAway();
     } finally {
       checking = false;
     }
   }
   const driveOf = (p: string) => /^([a-z]:|\\\\[^\\]+\\[^\\]+|\/Volumes\/[^/]+)/i.exec(p)?.[0].toLowerCase() ?? "";
-  function back(back: string[]) {
-    if (back.length) note(`${back.length === 1 ? `${baseName(back[0])} is` : `${back.length} files are`} back.`, { about: "away" });
-  }
+  /** Some came back, which the clips show: the notice about them goes, or says
+   *  what is still missing. */
+  const stillAway = () => (gone.size ? sayAway() : note("", { about: "away" }));
   onMount(() => {
     const every = setInterval(() => void recheck(), 5000);
     return () => {
@@ -541,7 +590,7 @@
    *  piece of its own, a photo shows for a few seconds. In the order they were
    *  filmed. Missing files are counted, not lost quietly. */
   async function toTakes(refs: ClipRef[]): Promise<{ takes: Take[]; res: AddResult }> {
-    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, covered: "", end: 0, paths: [], where: "", undo: () => {} };
+    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, unread: [], covered: "", end: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
     const look = clips.length && clips.every((c) => sameLook(c.look, clips[0].look)) ? clips[0].look : PLAIN;
     const usable = refs.filter((r) => {
@@ -557,6 +606,11 @@
     const takes: Take[] = [];
     for (const i of usable.map((_, i) => i).sort((a, b) => when[a] - when[b] || a - b)) {
       const r = usable[i];
+      // How long it is isn't known: a clip of a made-up length is no clip.
+      if (!isPhoto(r) && !infos[i]) {
+        res.unread.push(r.name);
+        continue;
+      }
       res.paths.push(r.path);
       const about = { path: r.path, name: r.name, start: 0 };
       const framed = { cropX: 0.5, cropY: 0.5, zoom: 1, look };
@@ -586,21 +640,25 @@
   /** Add at a place, or (E in the library) at the end of the first track. */
   export async function addClips(refs: ClipRef[], at: DropPlace | null = null): Promise<AddResult> {
     const { takes, res } = await toTakes(refs);
+    const songs = await Promise.all(refs.filter((r) => r.kind === "audio").map((r) => songFrom(r.path)));
+    // From here to `change` nothing waits: what he did meanwhile is in `edit`.
+    await letGo();
+    if (!alive) return { ...res, late: true };
     const was = edit;
     let next = edit;
     const ids: string[] = [];
     if (takes.length) {
-      const place = at?.kind === "video" ? at : { t: at?.t ?? endOfTrack(edit), track: 0, aside: !!at?.aside };
+      const end = atTheEnd(edit);
+      const place = at?.kind === "video" ? at : { t: at?.t ?? end.t, track: at ? 0 : end.track, aside: !!at?.aside };
       const puts = inARow(takes, place.t, place.track);
       res.covered = place.aside ? "" : coversSaid(covered(edit, puts));
       res.where = !at ? (clips.length ? "at the end" : "") : place.track ? `on V${place.track + 1}` : "";
       next = putDown(next, puts, place.aside);
       ids.push(...puts.map((p) => p.item.id));
     }
-    const heard = refs.filter((r) => r.kind === "audio");
     let from = at?.t ?? songPlace(next);
-    for (const r of heard) {
-      const s = { ...(await songFrom(r.path)), start: from };
+    for (const x of songs) {
+      const s = { ...x, start: from };
       next = putDown(next, [{ kind: "audio", track: at?.kind === "audio" ? at.track : 1, item: s }]);
       from = endOf(s);
       ids.push(s.id);
@@ -608,10 +666,10 @@
     }
     if (ids.length) {
       change(next);
-      res.undo = undoer(ids);
+      res.undo = undoer(ids, !!res.covered);
       // Several don't stay selected: the next thing is to drag one of them, and
       // that would take all along.
-      sel = takes.length + heard.length > 1 ? new Set() : new Set(ids);
+      sel = takes.length + songs.length > 1 ? new Set() : new Set(ids);
       if (nothingIn(was)) seek(0);
       await line?.grew();
       const mine = new Set(ids);
@@ -692,11 +750,11 @@
     const seen = p.items.some((x) => x.kind === "video");
     const cut = at.aside ? 0 : Math.max(0, extent(edit) ? overlap(edit, at.t, at.t + piecesLength(p), seen ? at.track : -1) : 0);
     change(got.edit);
-    const back = undoer(got.ids);
+    const back = undoer(got.ids, cut > 0.05);
     sel = new Set(got.ids);
     // The next paste goes after it.
     seek(Math.min(extent(edit), at.t + piecesLength(p)));
-    note(`Pasted ${called(sel)}.${cut > 0.05 ? ` It covers ${cut.toFixed(1)} s of what was there. ${key("pasteAside")} moves the rest aside instead.` : ""}`, { about: "clips", action: { label: "Undo", run: back } });
+    note(cut > 0.05 ? `What you pasted covers ${cut.toFixed(1)} s of what was there. ${key("pasteAside")} moves the rest aside instead.` : "", { about: "clips", action: { label: "Undo", run: back } });
   }
   const overlap = (e: Edit, a: number, b: number, track: number) => (e.video[track]?.items ?? []).reduce((s, c) => s + Math.max(0, Math.min(b, endOf(c)) - Math.max(a, c.start)), 0);
   export const isEmpty = () => nothingIn(edit);
@@ -823,10 +881,10 @@
   }
   function mark(edge: "in" | "out") {
     change(setMark(edit, edge, t));
-    note(edge === "in" ? "The export starts here." : "The export ends here.", { about: "marks", action: { label: "Take the marks away", run: () => change(setMark(edit, "in", null)) } });
   }
   /** What a key of the table does. False: the window has to. */
   export function act(id: KeyId): boolean {
+    if (busy() && id !== "snap") return true;
     const does: Partial<Record<KeyId, () => unknown>> = {
       play: togglePlay,
       back: () => frame?.shuttle(-1),
@@ -876,6 +934,7 @@
    *  nothing to do. */
   export function escape(): boolean {
     if (line?.abort()) return true;
+    if (frame?.abort()) return (revert(), true);
     if (tool !== "select") return ((tool = "select"), true);
     if (full) return ((full = false), true);
     if (sel.size || gap) return ((sel = new Set()), (gap = null), true);
@@ -886,6 +945,7 @@
     change(emptyEdit(edit.shape));
     note("Cleared.", { action: { label: "Undo", run: undo } });
   }
+  export const isBusy = () => busy();
   export const isFull = () => full;
   export const setFull = (on: boolean) => (full = on && !empty);
 
@@ -901,6 +961,7 @@
     const path = await api.pickAudio();
     if (!path) return;
     const s = await songFrom(path);
+    await letGo();
     change(putDown(edit, [{ kind: "audio", track: 1, item: { ...s, start: songPlace(edit) } }]));
     sel = new Set([s.id]);
     tab = "sound";
@@ -914,6 +975,7 @@
   function openMenu(e: MouseEvent, on: MenuOn, at: number) {
     e.preventDefault();
     e.stopPropagation();
+    if (busy()) return;
     const paste = (kind: Kind, track: number): MenuEntry => ({ label: at < 0 ? "Paste at the playhead" : "Paste here", icon: "⇥", keys: key("paste"), action: () => onpaste({ t: at < 0 ? t : at, track, kind, aside: false }) });
     if (!on || !("id" in on)) {
       const kind = on?.kind ?? "video";
@@ -936,6 +998,7 @@
         { label: kind === "video" ? "Add a picture track" : "Add a sound track", icon: "+", action: () => change(addTrack(edit, kind)) },
         { label: `Remove ${name}${its?.items.length ? " and what's on it" : ""}`, icon: "×", disabled: !its || edit[kind].length < 2, danger: !!its?.items.length, action: () => its && change(dropTrack(edit, its.id)) },
         { label: "Remove empty tracks", icon: "×", action: () => change(dropEmptyTracks(edit)) },
+        ...(edit.markIn != null || edit.markOut != null ? [{ separator: true } as MenuEntry, { label: "Take the export's marks away", icon: "×", keys: key("unmark"), action: () => change(setMark(edit, "in", null)) } as MenuEntry] : []),
       );
       menu = { x: e.clientX, y: e.clientY, entries };
       return;
@@ -1139,11 +1202,10 @@
       onlength={(path, s) => {
         // What plays is the length; the header can claim a few ms more. Not a
         // step of its own: undo must not bring back frames that don't exist.
-        const next = setDuration(edit, path, s);
-        if (next !== edit) {
-          history.now = next;
-          edit = next;
-        }
+        // Much shorter than ffmpeg said is a player that gave up, not a length.
+        const said = probes[path]?.duration ?? 0;
+        if (said && s < said - 1) return;
+        if (setDuration(edit, path, s) !== edit) void rewrite((e) => setDuration(e, path, s));
       }}
       onunplayable={makePlayable}
     />
@@ -1277,6 +1339,7 @@
         onincoming={(e) => void incoming(e)}
         ondropped={dropped}
         isclipdrag={isClipDrag}
+        onfree={free}
       />
     </div>
   {/if}

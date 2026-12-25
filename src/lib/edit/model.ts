@@ -659,6 +659,16 @@ export const endOfTrack = (e: Edit, track = 0) => {
   const last = e.video[track]?.items.at(-1);
   return last ? endOf(last) : 0;
 };
+/** Where clips go that come without a place: behind the last picture, on its
+ *  track. On V1 they could land under what lies above, unseen but heard. */
+export function atTheEnd(e: Edit): { t: number; track: number } {
+  let best = { t: 0, track: 0 };
+  e.video.forEach((v, track) => {
+    const t = endOfTrack(e, track);
+    if (!v.off && t > best.t + EPS) best = { t, track };
+  });
+  return best;
+}
 
 export type Move = {
   /** Seconds, and tracks up (video) or down (audio), for the kind held. */
@@ -1138,6 +1148,18 @@ export function voices(e: Edit, until = filmLength(e)): Voice[] {
     }
   }
   return out.sort((a, b) => a.at - b.at);
+}
+
+/** What sounds on after the last picture. It isn't in the film: only the window
+ *  plays it, with the playhead there. The film itself is `voices()` in both, or a
+ *  song would fade out at its end in one and stop dead in the other. */
+export function afterwards(e: Edit): Voice[] {
+  const film = filmLength(e);
+  return voices(e, Infinity).flatMap((v) => {
+    if (v.at + v.outS - v.inS < film + 0.01) return [];
+    const heard = q(film - v.at);
+    return [heard > EPS ? { ...v, at: film, inS: q(v.inS + heard), fadeIn: 0 } : v];
+  });
 }
 
 /** Is every stretch a clip with exactly its own sound, and nothing else heard?

@@ -14,7 +14,7 @@
 // mixer and `static/limiter.js`, which does what the export's limiter does.
 //
 // A photo needs no element: the page shows its picture by itself.
-import { extent, filmLength, filmStart, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
+import { afterwards, extent, filmLength, filmStart, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
 
 /** A stretch of the film, and the one it goes on from in the same file. */
 type Part = Picture & { key: string; run: number };
@@ -239,7 +239,7 @@ export class Player {
       else runs.set(p.run, { path: p.clip.path, offset: p.start - p.inS, a: p.start, b: p.end });
     }
     const tunes = new Map<string, Tune>();
-    for (const v of voices(e, this.end)) {
+    for (const v of [...voices(e), ...afterwards(e)]) {
       const offset = v.at - v.inS;
       const end = v.at + v.outS - v.inS;
       const mine = [...runs].find(([, r]) => r.path === v.path && Math.abs(r.offset - offset) < 0.001 && v.at > r.a - 0.001 && end < r.b + 0.001);

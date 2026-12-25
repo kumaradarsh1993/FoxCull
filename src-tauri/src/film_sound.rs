@@ -1,11 +1,11 @@
 //! How loud a clip is along the way, for the outline the Edit window draws on
 //! its sound. Kept beside the clip's other pictures, so it is worked out once.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::commands::AppState;
 
@@ -63,8 +63,8 @@ fn work_out(ffmpeg: &Path, src: &Path) -> Result<ClipWave, String> {
 }
 
 #[tauri::command]
-pub async fn clip_wave(state: State<'_, AppState>, path: String) -> Result<ClipWave, String> {
-    let src = PathBuf::from(&path);
+pub async fn clip_wave(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<ClipWave, String> {
+    let src = crate::commands::canonical_file(Path::new(&path))?;
     let cache = state.cache_dir.lock().clone();
     let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -75,6 +75,10 @@ pub async fn clip_wave(state: State<'_, AppState>, path: String) -> Result<ClipW
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = kept(&file) {
             return Ok(w);
+        }
+        // Sixty clips can wait here; nobody looks at them once Edit is closed.
+        if app.get_webview_window(crate::edit_screens::LABEL).is_none() {
+            return Err("the Edit window is closed".into());
         }
         let w = work_out(&ffmpeg, &src)?;
         keep(&file, &w);

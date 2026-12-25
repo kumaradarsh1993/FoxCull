@@ -31,9 +31,10 @@ fn start_of(ffmpeg: &Path, cut: &Cut) -> Option<f64> {
     if cut.in_s < 0.001 {
         return Some(0.0);
     }
+    let src = crate::commands::canonical_file(Path::new(&cut.path)).ok()?;
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-ss", &format!("{:.6}", cut.in_s), "-i"])
-        .arg(&cut.path)
+        .arg(&src)
         .args(["-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-copyts", "-f", "framecrc", "-"]);
     #[cfg(windows)]
     {

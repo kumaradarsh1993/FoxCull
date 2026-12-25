@@ -76,6 +76,7 @@
     onincoming,
     ondropped,
     isclipdrag,
+    onfree,
   }: {
     edit: Edit;
     t: number;
@@ -118,6 +119,8 @@
     onincoming: (e: DragEvent | null) => void;
     ondropped: (e: DragEvent, at: DropPlace) => void;
     isclipdrag: (e: DragEvent) => boolean;
+    /** The mouse let go of something. */
+    onfree: () => void;
   } = $props();
 
   const HEAD = 58; // the names column
@@ -334,6 +337,8 @@
       raf = requestAnimationFrame(run);
     };
     const mv = (ev: PointerEvent) => {
+      // The button was let go where nobody told us: put it back, don't carry on.
+      if (ev.pointerType === "mouse" && !(ev.buttons & 1)) return end(null);
       last = ev;
       far ||= Math.abs(ev.clientX - e.clientX) > 6 || Math.abs(ev.clientY - e.clientY) > 6;
       go(ev);
@@ -357,6 +362,7 @@
       stopFollowing = null;
       again = null;
       done(ev);
+      onfree();
     };
     const up = (ev: PointerEvent) => end(ev);
     const off = () => end(null);
@@ -554,6 +560,8 @@
     if (d.mode === "move") return p ? onchange(p.next) : undefined;
     onchange(edit);
   }
+  /** Something is held: the film must not change under it. */
+  export const busy = () => !!drag;
   /** Esc in the middle of a drag; false when there is none. */
   export function abort(): boolean {
     if (!drag?.live && !box) return false;

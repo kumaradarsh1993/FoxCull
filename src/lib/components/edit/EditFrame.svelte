@@ -166,6 +166,12 @@
     if (d.moved) onreframe(d.id, {}, true);
     else toggle();
   }
+  /** Esc while the picture is being moved: true if it was. */
+  export function abort(): boolean {
+    if (!drag?.moved) return false;
+    drag = null;
+    return true;
+  }
   function wheel(e: WheelEvent) {
     if (!e.ctrlKey) return;
     e.preventDefault();

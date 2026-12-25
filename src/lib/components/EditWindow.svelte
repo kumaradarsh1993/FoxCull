@@ -20,15 +20,20 @@
   let dropHot = $state(false);
 
   type Action = { label: string; run: () => void };
-  type Notice = { id: number; text: string; warn: boolean; actions: Action[]; about?: string };
+  type Notice = { id: number; text: string; warn: boolean; actions: Action[]; about?: string; stay?: boolean };
   let notices = $state<Notice[]>([]);
   let seq = 0;
   /** `about`: one notice at a time about this (copying and pasting, say). */
+  /** Nothing to say (""): what was said about it goes. */
   function notify(text: string, o: { warn?: boolean; stay?: boolean; action?: Action; actions?: Action[]; about?: string } = {}) {
+    if (!text) {
+      notices = notices.filter((n) => !o.about || n.about !== o.about);
+      return 0;
+    }
     const id = ++seq;
     const actions = o.actions ?? (o.action ? [o.action] : []);
     // The same thing said twice is one notice.
-    notices = [...notices.filter((n) => n.text !== text && !(o.about && n.about === o.about)), { id, text, warn: !!o.warn, actions, about: o.about }].slice(-4);
+    notices = [...notices.filter((n) => n.text !== text && !(o.about && n.about === o.about)), { id, text, warn: !!o.warn, actions, about: o.about, stay: o.stay }].slice(-4);
     // Information fades. What the owner should act on stays until closed, and so
     // does a finished film: it may have taken an hour.
     if (!o.warn && !o.stay) setTimeout(() => dismiss(id), actions.length ? 15000 : 6000);
@@ -130,7 +135,10 @@
     if (!raw) return;
     try {
       const { id, json } = JSON.parse(raw);
-      await films.save(id, json);
+      // It nearly always got through after all, and since then the library may have
+      // moved the film's files: writing it again would point at the old places.
+      const there = (await films.load(id).catch(() => null)) as { edited?: number } | null;
+      if (!there || (there.edited ?? 0) < JSON.parse(json).edited) await films.save(id, json);
     } catch {
       /* the file itself is at most half a second older */
     }
@@ -162,14 +170,19 @@
     saved = "";
     onDisk = had;
     pictured = had ? firstPath(f.edit) : "";
-    adds.clear();
-    notices = []; // they were about another film
+    forget();
     film = f;
     phase = "film";
     document.title = `${f.name} · FoxCull Edit`;
     await films.setOpen(f.id);
     await tick();
     announce();
+  }
+  /** What was said about the film that was open, with its Undo, goes with it. A
+   *  finished export is still news. */
+  function forget() {
+    adds.clear();
+    notices = notices.filter((n) => n.stay);
   }
   async function open(id: string): Promise<boolean> {
     let f: Film | null = null;
@@ -192,6 +205,7 @@
     const now = text();
     if (now != null && now !== saved && kept !== saved) return false;
     film = null;
+    forget();
     if (nothing && onDisk) await films.delete(id).catch(() => {});
     await films.setOpen(null);
     announce();
@@ -261,6 +275,7 @@
     await report(res, { ...o, refs, there });
   }
   async function report(res: AddResult | null, o: { refs?: ClipRef[]; there?: ClipRef[]; stay?: boolean; other?: boolean; pasted?: boolean } = {}) {
+    if (res?.late) return void notify("The film was closed before the new clips could be read, so they aren't in it. Add them again.", { warn: true });
     if (!studio) return;
     const there = o.there ?? [];
     const can: FilmDo["do"][] = [];
@@ -268,10 +283,12 @@
     if (res && (res.clips || res.photos || res.songs)) {
       nameIt();
       const what = [res.clips && count(res.clips, "clip"), res.photos && count(res.photos, "photo"), res.songs && count(res.songs, "song")].filter(Boolean).join(" and ");
+      // Dropped or pasted in here, he sees it. A line only for what he can't see.
+      const seen = !o.stay && !o.other && !res.covered && res.segments <= res.clips && !there.length;
       const parts = res.segments > res.clips ? `, as the ${res.segments} parts marked in the library` : "";
-      said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
+      if (!seen) said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
       if (res.covered) said.push(`${res.clips + res.photos > 1 ? "They cover" : "It covers"} ${res.covered}. Hold Ctrl while dropping to move the rest aside instead.`);
-      can.push("undo");
+      if (!seen) can.push("undo");
       if (o.other) can.push("new");
     }
     if (there.length) {
@@ -286,7 +303,8 @@
     const left: string[] = [];
     if (res?.missing) left.push(`${count(res.missing, "missing file")} left out: shown as “?” in the library.`);
     if (res?.other) left.push(`${count(res.other, "file")} left out: FoxCull can't edit ${res.other === 1 ? "it" : "them"}.`);
-    if (!said.length && !left.length) left.push("Nothing to add.");
+    if (res?.unread.length) left.push(`${res.unread.length > 2 ? `${res.unread.length} files` : res.unread.join(" and ")} left out: ${res.unread.length === 1 ? "it" : "they"} can't be read right now.`);
+    if (!said.length && !left.length && !res?.paths.length && !res?.songs) left.push("Nothing to add.");
     if (o.stay) tellFilm("main", "film-said", { token: id, text: [...said, ...left].join(" "), warn: !said.length, can });
     else {
       if (said.length) notify(said.join(" "), { about: "clips", actions: can.map((d) => ({ label: d === "again" && there.length > 1 ? "Add them again" : DO_LABEL[d], run: () => void act({ token: id, do: d }) })) });
@@ -342,7 +360,7 @@
     if (!studio) return;
     const res = await studio.addClips(refs, at ?? studio.pastePlace(aside));
     // The next paste goes after this one.
-    if (res.end) studio.seek(res.end);
+    if (res.end) studio?.seek(res.end);
     await report(res, { refs, pasted: true });
   }
 
@@ -405,6 +423,7 @@
     if (id) {
       e.preventDefault();
       if (e.repeat && !HELD.has(id)) return;
+      if (studio.isBusy() && id !== "snap") return;
       if (id === "paste" || id === "pasteAside") await paste(undefined, id === "pasteAside");
       else if (id === "full") await wholeScreen(!studio.isFull());
       else studio.act(id);
@@ -470,7 +489,7 @@
   const offs: Promise<() => void>[] = [];
   onMount(async () => {
     document.title = "FoxCull Edit";
-    offs.push(api.onToolInbox(() => void drainInbox()), hearFilm("film-do", (d) => void act(d, true)), hearFilm("film-files-moved", (p) => studio?.follow(p)), api.onExports((l) => (exports = l)), api.onExportEnded(exportEnded));
+    offs.push(api.onToolInbox(() => void drainInbox()), hearFilm("film-do", (d) => void act(d, true)), hearFilm("film-files-moved", (p) => void studio?.follow(p)), api.onExports((l) => (exports = l)), api.onExportEnded(exportEnded));
     void api.exportsNow().then((l) => (exports = l));
     await takeUp();
     const had = await films.list().catch(() => ({ films: [] as FilmHead[], open: null }));

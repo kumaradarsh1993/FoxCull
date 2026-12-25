@@ -115,6 +115,16 @@ function check(e, least = M.MIN_S) {
     if (least === M.MIN_S && !sameHeard(h, heardAt(e, m))) fail("voices() plays something else", e, { m, want: heardAt(e, m), h });
   }
   for (const v of M.voices(e)) if (v.at + v.outS - v.inS > film + 1e-5) fail("sound past the end of the film", e, v);
+  // The window plays the film's own sounds, and behind it what is left of them.
+  const window_ = [...M.voices(e), ...M.afterwards(e)];
+  for (const v of M.afterwards(e)) if (v.at < film - 1e-5) fail("a sound of the film is taken for one after it", e, v);
+  if (least === M.MIN_S)
+    for (const m of moments(e)) {
+      const h = window_.filter((v) => m >= v.at && m < v.at + v.outS - v.inS).map((v) => [v.path, v.inS + m - v.at, v.volume]);
+      if (Math.abs(m - film) > 0.02 && !sameHeard(h, heardAt(e, m))) fail("the window plays something else", e, { m, film, want: heardAt(e, m), h });
+    }
+  const end = M.atTheEnd(e);
+  if (end.t && M.seenAt({ ...e, video: e.video.map((t, i) => (i === end.track ? { ...t, items: [...t.items, { ...t.items.at(-1), id: "new", start: end.t, inS: 0, outS: 1 }] } : t)) }, end.t + 0.5)?.id !== "new") fail("clips added at the end can't be seen", e, end);
 }
 /** Every sound that belongs to a picture lies against it as before. */
 function sameStep(was, now, why, except = new Set()) {

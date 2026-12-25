@@ -555,7 +555,7 @@ fn canonical_dir(path: &Path) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn canonical_file(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonical_file(path: &Path) -> Result<PathBuf, String> {
     let p = canonical_existing(path)?;
     if !p.is_file() {
         return Err("not a file".into());

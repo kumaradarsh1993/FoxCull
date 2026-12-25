@@ -76,7 +76,7 @@ instead of covering another one, unless you drop a sound itself.
 | **Ctrl+L** | Unlinks if any selected are linked. Else links each picture with the sound of the same file nearest to it; one picture and one sound are linked whatever their files |
 | **The red number** | Click: the sound goes back in step (room) |
 | **Paste** | At the playhead, on the track clicked last (V1 at first); the playhead goes to its end, so the next paste follows. Ctrl+Shift+V: the rest moves aside |
-| **E in the library** | At the end of V1 |
+| **E in the library** | Behind the last picture, on its track. On V1 they could land under what lies above: not seen, but heard |
 | **I, O** | Marks the film's start and end for the export; edges catch on them. Alt+X takes them away |
 
 ### Closing up
@@ -124,9 +124,19 @@ out the black: times with no picture on any track.
 - The zoom changes only when you ask, and when clips come into a film that was
   showing whole. Never after a trim, a move or a delete.
 - A press on nothing puts the playhead there; a drag from nothing draws a box.
-- Esc puts a drag back.
+- Esc puts a drag back, a picture being moved in its frame too. So does a button let
+  go where the window never hears of it.
+- **While something is held, the film doesn't change under it.** Letting go writes
+  what came of the film as it was picked up. So keys wait (except S), and so does
+  what arrives by itself: clips still being read, a file found to be silent, shorter
+  or moved.
+- A message only for what the screen doesn't show: parts marked in the library, what a
+  paste covered, files left out. Not for a clip that appeared where it was dropped.
 
 ## Playing
+
+The window plays `voices()` like the export, so a song fades out at the end of the film
+in both. What sounds on after it (`afterwards()`) plays only with the playhead there.
 
 Only the highest picture is decoded, and the next ones, loaded early and started
 a moment before their cut. A sound that lies whole under its own picture is played
