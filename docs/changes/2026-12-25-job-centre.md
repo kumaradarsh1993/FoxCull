@@ -48,6 +48,8 @@ be deleted (one of the two now, and it stays).
 | Export stopped (as done) | Stopped: nothing was saved |
 | Format error decoding Jpeg: Illegal start bytes… | X.jpg: it can't be read: the file is damaged, or isn't a photo |
 | Export failed: error | The photos couldn't be exported, and why |
+| Finished: Exporting 12 photos / 2 subclips | Exported 12 photos / Saved 2 subclips |
+| Couldn't convert X: ffmpeg export failed | Couldn't convert X: the converter stopped without saying why |
 | Quit while FoxCull is still working? Stop and quit | FoxCull is still working. Finish first, then close / Stop and close |
 
 ## Modules touched
@@ -63,6 +65,27 @@ be deleted (one of the two now, and it stays).
 | `src/lib/saves.svelte.ts`, `develop-session.svelte.ts`, `Loupe.svelte`, `stack-view.svelte.ts` | logic | Every kind of change through one queue; what can't be saved goes back |
 | `src/lib/activity.svelte.ts`, `ActivityBar.svelte` | logic, look | Standing still, read or not, Try again, the four parts of the list |
 | `src/routes/+page.svelte` | logic, texts | The three ways to close; moves that ended at a drive; the messages above |
+
+## Tested
+
+In the real app on Windows, with copies of files on a test drive:
+
+| What | Result |
+|---|---|
+| An ffmpeg frozen from outside | "No progress for 2 minutes" after 120 s; Try again starts over, Stop works, nothing half finished |
+| A copy paused at 90 % | grew by 0 bytes, the computer may sleep meanwhile, Resume finishes it |
+| Longest silence of healthy work | merges 2.6 s, photo exports from RAW 2.9 s |
+| Closing: Finish first with a merge, also with a paused one | goes on, the film is whole, FoxCull closes by itself |
+| The merge fails meanwhile | FoxCull stays open and says why, with Try again |
+| Drive letter taken away | the line at once; Check again brings it back, and marks are saved after that |
+| Catalog locked by another program | mark, edit with crop, in and out points, stack taken apart: taken back after 4 to 6 s with one line; Try again saves each |
+| A folder that couldn't be written to, unlocked later | marks of 2 files went across by themselves, 1 doubtful file was asked about, one that is gone was left |
+| Finding faces beside a folder of new clips | posters of 14 clips 17.2, 15.4 and 13.7 s with it, 19.6, 12.0 and 16.0 s without; opening the next clip 0.7 to 2.1 s either way. It stays as it is |
+
+**Simulated:** the pulled drive (its letter taken away), the locked drive (rights on a folder). A full drive was only
+tried as the line on screen and as Windows' own error in the tests of the code.
+
+**Not tried:** a real card pulled out or filled up in the middle of a job; macOS.
 
 ## Rules worth keeping
 
