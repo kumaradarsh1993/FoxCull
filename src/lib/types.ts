@@ -261,6 +261,13 @@ export interface DevelopOpened {
   note: string | null;
 }
 
+/** A finished preview. Draw it, then call `image.close()`. */
+export interface DevelopPreview {
+  width: number;
+  height: number;
+  image: ImageBitmap;
+}
+
 /** RGBA pixels as they come back from the engine. */
 export interface DevelopPicture {
   width: number;

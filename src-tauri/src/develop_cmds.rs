@@ -253,7 +253,9 @@ static NEWEST: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = LazyLock::new(
 const STALE: &str = "stale";
 
 /// The photo with these settings: 8 bytes (width and height, 32 bits each, low
-/// byte first), then RGBA pixels, row by row. Asking again before the answer came
+/// byte first), then a JPEG. (Bare pixels took three times as long to arrive: the
+/// webview takes in about 50 MB a second.) It keeps colour at every pixel, so that
+/// reds and soft gradients look as they will in the export. Asking again before the answer came
 /// makes the older request fail with "stale", so a dragged slider never queues up.
 /// `lane` keeps two pictures on screen at once (before and after) apart.
 #[tauri::command]
@@ -281,15 +283,17 @@ pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, 
                 }
             };
             current()?;
-            develop::render_quiet(&quiet, &d, Channels::Rgba, 0.0)
+            develop::render_quiet(&quiet, &d, Channels::Rgb, 0.0)
         } else {
-            develop::render(p, &d, Channels::Rgba)
+            develop::render(p, &d, Channels::Rgb)
         };
         current()?;
-        let mut out = Vec::with_capacity(8 + px.len());
+        let jpeg = crate::photo_export::encode(&px, p.w, p.h, (93, true), false)?;
+        current()?;
+        let mut out = Vec::with_capacity(8 + jpeg.len());
         out.extend((p.w as u32).to_le_bytes());
         out.extend((p.h as u32).to_le_bytes());
-        out.extend(px);
+        out.extend(jpeg);
         Ok(Response::new(out))
     })
     .await

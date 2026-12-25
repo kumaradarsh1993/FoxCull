@@ -89,7 +89,7 @@ usual `activity` events (`done`/`total` photos, `detail` = file name), and
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
 | `developOpen(path, edge)` | `develop_open` | `{ path, edge: number }` | `{ width, height, fullEdge, raw, note }`. Reads the photo so that the first preview is instant. Call it for the photo being opened, then for the next one |
-| `developPreview(path, develop, edge, lane?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string }` | bytes: width and height (u32, low byte first), then RGBA rows. The wrapper gives `{ width, height, data }`, ready for `new ImageData(data, width, height)`, or `null` when a newer request overtook this one |
+| `developPreview(path, develop, edge, lane?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string }` | bytes: width and height (u32, low byte first), then a JPEG. The wrapper gives `{ width, height, image: ImageBitmap }`: `ctx.drawImage(p.image, 0, 0)`, then `p.image.close()`. Or `null` when a newer request overtook this one |
 
 - `edge` is the long side in pixels, `0` for every pixel (the 100 % view). The picture can
   come back smaller: never larger than the photo, and from a RAW at most half the sensor's
