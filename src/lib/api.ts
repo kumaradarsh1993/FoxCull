@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ViewerInfo } from "$lib/second-screen";
+import type { WorkReport } from "$lib/activity.svelte";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   TreeDir,
@@ -23,6 +24,7 @@ import type {
   PhotoExportOptions,
   PhotosExported,
   MoveOutcome,
+  DriveState,
   EditExportRequest,
   ExportEnded,
   ExportNow,
@@ -119,6 +121,8 @@ export const api = {
   /** Activate the per-drive library for `root` and return where it lives. */
   /** A save failed with this: what is wrong, in words ("Drive E: is full"). Opens
    *  the catalog again when its drive is back. */
+  /** Marks this computer kept for the open drive: take them across. How many came. */
+  bringMarksHome: () => invoke<number>("bring_marks_home"),
   catalogTrouble: (error: string) => invoke<string>("catalog_trouble", { error }),
   setLibraryRoot: (root: string) =>
     invoke<LibraryInfo>("set_library_root", { root }),
@@ -273,6 +277,18 @@ export const api = {
     invoke<MoveOutcome>("move_media_files", { paths, dest, copy: opts.copy ?? false, job: opts.job ?? null }),
   /** Stop a running job (a move, a merge). False when it already finished. */
   cancelJob: (id: string) => invoke<boolean>("cancel_job", { id }).catch(() => false),
+  /** Hold a job where it is, or let it go on. */
+  pauseJob: (id: string, paused: boolean) => invoke<boolean>("pause_job", { id, paused }).catch(() => false),
+  /** What the owner waits for, for the taskbar, sleep and closing (jobs.rs). */
+  workRunning: (work: WorkReport) => invoke<void>("work_running", { work }).catch(() => {}),
+  /** Every FoxCull window to the taskbar, while the work goes on. */
+  outOfTheWay: () => invoke<void>("out_of_the_way").catch(() => {}),
+  /** FoxCull's button in the taskbar asks to be looked at. */
+  lookAtMe: () => invoke<void>("look_at_me").catch(() => {}),
+  /** How the open drive is doing; null when no folder is open. */
+  driveState: () => invoke<DriveState | null>("drive_state"),
+  /** The last merge once more. */
+  mergeAgain: () => invoke<MergeOutcome>("merge_again"),
   /** Create a subfolder inside `parent` and return its absolute path. */
   createFolder: (parent: string, name: string) =>
     invoke<string>("create_folder", { parent, name }),
@@ -323,8 +339,9 @@ export const api = {
   videoRanges: (paths: string[]) => invoke<Record<string, VideoSegment[]>>("video_ranges", { paths }),
   getVideoSegments: (path: string) =>
     invoke<VideoSegment[]>("get_video_segments", { path }),
+  /** Never with a `.catch` here: it hid every failed save. See `saves`. */
   setVideoSegments: (path: string, segments: VideoSegment[]) =>
-    invoke<void>("set_video_segments", { path, segments }).catch(() => {}),
+    invoke<void>("set_video_segments", { path, segments }),
   exportVideoSegments: (path: string, segments: VideoSegment[]) =>
     invoke<SegmentExportOutcome>("export_video_segments", { path, segments }),
   /** Queue an export; its id. Exports run one after another. */

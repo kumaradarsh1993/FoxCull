@@ -159,7 +159,7 @@ pub fn quit_app(app: AppHandle) {
 
 /// Something is still running or half-written (a merge, an export, a copy).
 pub fn work_in_progress() -> bool {
-    crate::procs::busy() && !QUIT_OK.load(std::sync::atomic::Ordering::SeqCst)
+    (crate::procs::busy() || crate::jobs::waiting_for_us()) && !QUIT_OK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 // A shared scratchpad between windows: "clips" is the library's ⌘C (pasted

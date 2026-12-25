@@ -60,8 +60,10 @@
   import DevelopMenu from "$lib/components/develop/DevelopMenu.svelte";
   import ExportSheet from "$lib/components/develop/ExportSheet.svelte";
   import { photoExport, type Outcome } from "$lib/photo-export.svelte";
-  import { saves, type Field, type Marked } from "$lib/saves.svelte";
+  import { saves, type Mark, type Marked } from "$lib/saves.svelte";
   import StatusLine from "$lib/components/StatusLine.svelte";
+  import { closeLater } from "$lib/close-later.svelte";
+  import { driveWatch } from "$lib/drive-watch.svelte";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -976,15 +978,15 @@
     // Resume and a way back to its window (which may have been closed).
     activity.addActions((j) => {
       if (j.id !== "merge") return [];
-      const show = { label: "Show merge window", run: () => void api.openToolWindow("merge", { type: "show" }) };
-      if (j.state !== "running") return [show];
-      return [
-        j.paused
-          ? { label: "Resume", run: () => void api.mergePause(false).catch(() => {}) }
-          : { label: "Pause", run: () => void api.mergePause(true).catch(() => {}) },
-        show,
-      ];
+      return [{ label: "Show merge window", run: () => void api.openToolWindow("merge", { type: "show" }) }];
     });
+    activity.always("merge", () => void api.mergeAgain().catch(() => {})); // its job says what went wrong
+    activity.report = (w) => void api.workRunning(w);
+    driveWatch.start();
+    driveWatch.onback = () => {
+      // The catalog was open on a drive that went: it has to be opened again.
+      void api.catalogTrouble("the drive was away").finally(() => currentDir && void openFolder(currentDir, { selectPath: active?.path ?? null, selectIndex: activeIndex }));
+    };
     activity.addActions((j) => (j.id === "edit-export" ? [{ label: "Show Edit window", run: () => void api.openToolWindow("edit") }] : []));
     activity.addActions((j) => (j.id === "reel-export" ? [{ label: "Show Reel window", run: () => void api.openToolWindow("reel") }] : []));
     // A merge, export or saved frame landed: show it if it's in this folder.
@@ -1010,24 +1012,23 @@
           setActiveTo(idx);
           setTimeout(scrollActive, 60);
         } else {
-          activity.notify("library-reveal", `${basename(path)} is hidden by the filters`, { detail: "Clear the filters to see it." });
+          showUndoToast(`${basename(path)} is hidden by the filters. Clear them to see it`);
         }
       })
       .catch(() => {});
-    // Quitting with work running: say what would stop, and let the owner
-    // decide. The backend kills ffmpeg and deletes half-written files.
+    // Closing with work running: finish it first, or stop. The backend ends
+    // ffmpeg and removes what is half written.
     void api
       .onConfirmQuit(() => {
         const running = activity.foreground.map((j) => j.label.split(" → ")[0]);
         openAsk({
-          title: "Quit while FoxCull is still working?",
+          title: "FoxCull is still working",
           body:
-            (running.length ? `Still running: ${running.join(", ")}.\n\n` : "") +
-            "Quitting stops it. A merge, an export or a playable copy in progress is deleted (nothing half-finished is left behind); files a move already finished stay where they went.",
-          confirmLabel: "Stop and quit",
-          onconfirm: async () => {
-            await api.quitApp().catch(() => {});
-          },
+            (running.length ? `${running.join("\n")}\n\n` : "") +
+            "It can finish out of your way and close by itself. If you stop it, what is done stays and nothing half finished is left.",
+          confirmLabel: "Finish first, then close",
+          onconfirm: () => closeLater.start(),
+          other: { label: "Stop and close", run: () => void api.quitApp().catch(() => {}) },
         });
       })
       .catch(() => {});
@@ -2008,7 +2009,7 @@
       : `${basename(dest) || dest}${otherDrive ? ` on ${driveLabelOf(destRoot)}` : ""}`;
     activity.start(job, {
       label: `${copy ? "Copying" : "Moving"} ${what} to ${where}`,
-      detail: movingFiles ? "Waiting for the previous move…" : undefined,
+      detail: movingFiles ? "Starts when the one before it is done" : undefined,
       queued: movingFiles,
       kind: copy ? "copy" : "move",
       // A queued move isn't known to the backend yet: remember to skip it.
@@ -2032,7 +2033,19 @@
       const r = await api.moveMediaFiles(paths, dest, { copy, job });
       const verb = copy ? "Copied" : "Moved";
       const open = { label: "Open folder", run: () => void openFolder(dest) };
-      if (r.cancelled) {
+      // "Try again" is for what is left, not for what went already.
+      const plain = (p: string) => p.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").toLowerCase();
+      const went = new Set(r.files.map((f) => plain(f.from)));
+      const rest = paths.filter((p) => !went.has(plain(p)));
+      activity.setAgain(job, () => movePathsTo(rest, dest, copy));
+      if (r.stopped_by) {
+        activity.finish(job, {
+          state: "error",
+          label: r.moved ? `${verb} ${r.moved} of ${paths.length} to ${where}` : `Couldn't ${copy ? "copy" : "move"} ${what} to ${where}`,
+          detail: `${r.stopped_by}${r.moved ? "" : " Nothing was changed."}`,
+          actions: r.moved ? [open] : [],
+        });
+      } else if (r.cancelled) {
         activity.finish(job, {
           state: "cancelled",
           label: `${copy ? "Copying" : "Moving"} ${what} to ${where}`,
@@ -2071,7 +2084,8 @@
         });
       }
     } catch (e) {
-      activity.finish(job, { state: "error", label: `Couldn't ${copy ? "copy" : "move"} ${what}`, detail: String(e) });
+      activity.setAgain(job, () => movePathsTo(paths, dest, copy));
+      activity.finish(job, { state: "error", label: `Couldn't ${copy ? "copy" : "move"} ${what} to ${where}`, detail: String(e) });
     } finally {
       movingFiles = false;
     }
@@ -2081,7 +2095,7 @@
     const paths = targetPaths();
     if (!paths.length) return;
     cutPaths = paths;
-    activity.local("cut-files", `Ready to move ${paths.length} file${paths.length === 1 ? "" : "s"}`, 1, 1);
+    showUndoToast(`${paths.length} file${paths.length === 1 ? "" : "s"} cut. Open a folder and press ${MOD}V to put ${paths.length === 1 ? "it" : "them"} there`);
   }
 
   async function pasteCutSelection() {
@@ -2157,12 +2171,7 @@
     showUndoToast(`Kept ${it.name}, rejected ${rest.size}`);
   }
   async function setApart(path: string, apart: boolean) {
-    try {
-      await stacks.setApart(path, apart);
-      showUndoToast(apart ? "Taken apart for good. Right-click one of them to stack them again" : "They stack again");
-    } catch (e) {
-      openAsk({ title: "That couldn't be saved", body: String(e) });
-    }
+    if (await stacks.setApart(path, apart)) showUndoToast(apart ? "Taken apart for good. Right-click one of them to stack them again" : "They stack again");
   }
   function stackMenu(ctx: MediaItem): MenuEntry[] {
     const s = inStack(ctx);
@@ -2335,6 +2344,7 @@
       total: order.length,
       kind: "prepare",
       cancel: () => (prepStop = true),
+      again: () => void prepareFolder(),
     });
     const CHUNK = 16;
     let done = 0;
@@ -2395,6 +2405,8 @@
      *  trimmed value is handed to `onconfirm`, and Confirm stays disabled while
      *  it is blank. Used for folder and event names. */
     input?: { placeholder?: string; value?: string };
+    /** A second way to go on. */
+    other?: { label: string; run: () => void };
     onconfirm?: (value: string) => void | Promise<void>;
   };
   let ask = $state<Ask | null>(null);
@@ -2430,11 +2442,18 @@
   }
   /** Save what was just changed on `ts`. One that can't be saved is taken back
    *  on screen, and a line says so (saves.svelte.ts). */
-  function save(field: Field, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
+  function save(field: Mark, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
     const was = new Map(before.map((s) => [s.path, s[field]]));
-    return saves.add(field, ts, ts.map((i) => was.get(i.path) as MediaItem[Field]), run);
+    return saves.add(field, ts, ts.map((i) => was.get(i.path) as MediaItem[Mark]), run);
   }
   saves.root = () => libInfo?.root ?? "";
+  saves.blocked = noMarks;
+  saves.tookBack = (to) => {
+    // Edits that didn't come about are no steps to take back either.
+    const back = new Map(to.filter((s) => s.field === "develop").map((s) => [s.path, JSON.stringify(s.value ?? null)]));
+    const lost = (e: UndoEntry) => e.kind === "develop" && Object.entries(e.after).some(([p, d]) => back.has(p) && back.get(p) !== JSON.stringify(d ?? null));
+    while (undoStack.length && lost(undoStack[undoStack.length - 1])) undoStack = undoStack.slice(0, -1);
+  };
   saves.show = (to) => {
     const byPath = itemsByPath(to.map((s) => s.path));
     for (const s of to) {
@@ -2522,14 +2541,14 @@
     let away: string | null = null;
     // Saved together per value, like the marks themselves: one write for a
     // whole selection, not one per file.
-    const writes = new Map<string, { field: Field; its: Marked[]; was: MediaItem[Field][]; save: (paths: string[]) => Promise<unknown> }>();
+    const writes = new Map<string, { field: Mark; its: Marked[]; was: MediaItem[Mark][]; save: (paths: string[]) => Promise<unknown> }>();
     // Called before the change, for what it was.
-    const write = (field: Field, to: unknown, it: MarkSnap, save: (paths: string[]) => Promise<unknown>) => {
+    const write = (field: Mark, to: unknown, it: MarkSnap, save: (paths: string[]) => Promise<unknown>) => {
       const key = `${field} ${to}`;
       const w = writes.get(key) ?? { field, its: [], was: [], save };
       writes.set(key, w);
       w.its.push(it);
-      w.was.push((it as Marked)[field] as MediaItem[Field]);
+      w.was.push((it as Marked)[field] as MediaItem[Mark]);
     };
     for (const [n, s] of snaps.entries()) {
       let it: MarkSnap | undefined = byPath.get(s.path);
@@ -2859,9 +2878,8 @@
     if (!ts.length || noMarks()) return;
     const before = snapEvents(ts);
     for (const it of ts) if (!it.events.includes(name)) it.events = [...it.events, name];
-    const ok = await save("events", ts, before, (all) => api.addToEvent(id, all));
+    await save("events", ts, before, (all) => api.addToEvent(id, all));
     await refreshEvents();
-    if (ok) activity.local("event-add", `Added ${ts.length} to “${name}”`, 1, 1);
   }
 
   async function removeTargetsFromEvent(id: number, name: string) {
@@ -2904,14 +2922,11 @@
   /** Make the active item the face of one of its events. */
   async function setEventCoverFromActive(ev: EventInfo) {
     if (!active) return;
-    try {
-      await api.setEventCover(ev.id, active.path);
-    } catch (e) {
-      openAsk({ title: "The cover wasn't saved", body: String(e) });
-      return;
-    }
-    await refreshEvents();
-    activity.local("event-cover", `“${ev.name}” cover set`, 1, 1);
+    const path = active.path;
+    await saves.put("cover", [`event ${ev.id}`], [path], [ev.cover_rel], async () => {
+      await api.setEventCover(ev.id, path);
+      void refreshEvents();
+    });
   }
 
   function renameEventPrompt(ev: EventInfo) {
@@ -2986,7 +3001,6 @@
           // view the moment it exists (it used to stay hidden until a restart).
           treeGen++;
           revealPath = created;
-          activity.local("new-folder", `Created ${basename(created)}`, 1, 1);
           // If files are staged for a move, land them straight in the new
           // folder — "make a folder for these" is the whole reason to be here.
           if (cutPaths.length) await movePathsTo(cutPaths, created);
@@ -3004,21 +3018,16 @@
     if (scanning) return;
     scanning = true;
     const job = "catalog-scan";
-    activity.local(job, "Checking catalog…", 0, 1);
+    activity.start(job, { label: "Looking for moved files" });
     try {
       const r = await api.catalogScan(true);
       missingRels = r.still_missing ? await api.listMissing().catch(() => []) : [];
-      activity.local(job, "Catalog checked", 1, 1);
+      activity.finish(job);
       api.logEvent(
         `CATALOG-SCAN tracked=${r.tracked} missing=${r.missing} relinked=${r.relinked} unresolved=${r.still_missing} ${r.elapsed_ms}ms`,
       );
       if (r.relinked) {
-        activity.local(
-          "catalog-relink",
-          `Reconnected ${r.relinked} moved file${r.relinked === 1 ? "" : "s"}`,
-          1,
-          1,
-        );
+        activity.notify("catalog-relink", `Found ${r.relinked} moved file${r.relinked === 1 ? "" : "s"}, marks and all`);
       }
       // At start-up only news gets a box: a file already reported stays in the
       // sidebar's "Missing on this drive" without another one at every launch.
@@ -3041,7 +3050,8 @@
       if (currentDir) await openFolder(currentDir, { selectPath: active?.path ?? null, selectIndex: activeIndex });
       return r;
     } catch (e) {
-      activity.error(job, `Catalog check failed (${e})`);
+      activity.finish(job, { state: "cancelled" });
+      if (opts.announce && String(e) !== "stopped") openAsk({ title: "Moved files couldn't be looked for", body: `${String(e)}.` });
       return null;
     } finally {
       scanning = false;
@@ -3097,7 +3107,7 @@
       // Not from the drive root: there "the same folder" is the whole drive,
       // and a filename match could pick up an unrelated IMG_0001.
       if (oldDir) more = (await api.relinkFolder(oldDir, parentOf(picked)).catch(() => null))?.relinked ?? 0;
-      activity.notify("relink", more ? `Reconnected ${item.name} and ${more} more from its folder` : `Reconnected ${item.name}`, { kind: "relink" });
+      if (more) showUndoToast(`${item.name} is back, and ${more} more from its folder`);
       missingRels = await api.listMissing().catch(() => []);
       if (currentDir) await openFolder(currentDir, { selectPath: picked });
     } catch (e) {
@@ -3142,7 +3152,6 @@
       onconfirm: async () => {
         await api.forgetMissing(rels).catch(() => {});
         missingRels = await api.listMissing().catch(() => []);
-        activity.notify("relink", `Removed ${rels.length} missing item${rels.length === 1 ? "" : "s"} from the catalog`, { kind: "relink" });
         if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
       },
     });
@@ -3509,7 +3518,7 @@
     if (!ex.paths.some((p) => samePath(p, path))) {
       await settings.set({ scanExcludes: { ...ex, paths: [...ex.paths, path] } });
     }
-    activity.local("exclude", `Excluded ${basename(path)} from scans`, 1, 1);
+    showUndoToast(`${basename(path)} is left out from now on. Settings has the list`);
     // The open folder itself can't vanish under the user; only its insides can.
     await applyScanExcludes();
   }
@@ -3632,26 +3641,18 @@
     deleting = null;
     undoStack = undoStack.flatMap((e) => (e.kind !== "delete" || e.run !== mine.run ? [e] : out.trashed.length ? [{ ...e, label: `Delete ${out.trashed.length} file${out.trashed.length === 1 ? "" : "s"}`, stored: out.trashed }] : []));
     if (out.failed.length) {
-      // Don't fail silently, and don't guess: the backend now says WHY each file
-      // survived (locked by another program vs. Windows permissions), and those
-      // need opposite responses. The activity chip is one line, so the real
-      // reasons go in a modal the user can actually read.
-      const reasons = [...new Set(out.errors)];
-      activity.error(
-        "delete",
-        `${out.failed.length} file${out.failed.length === 1 ? "" : "s"} couldn't be deleted`,
-      );
-      openAsk({
-        title: `${out.failed.length} file${out.failed.length === 1 ? "" : "s"} couldn't be deleted`,
-        body: reasons.join("\n\n"),
-      });
+      // How many and why, for as long as it takes to read it. In use by another
+      // program and not allowed by Windows need opposite answers, so every
+      // different reason is there.
+      activity.error("trash-delete", `${out.failed.length} of ${paths.length} files couldn't be deleted`, [...new Set(out.errors)].join(" "));
     }
     void refreshTrashCount();
     // They leave at once. You stay on your photo, or on the next one left; after
     // a review of the rejects, back where the culling was.
     const failed = new Set(out.failed);
     const gone = new Set(paths.filter((p) => !failed.has(p)));
-    items = items.filter((i) => !gone.has(i.path));
+    // (Stopped half way: only reading the folder again tells which are left.)
+    if (!out.cancelled) items = items.filter((i) => !gone.has(i.path));
     if (flagFilter === "reject" && !items.some((i) => i.flag === "reject")) flagFilter = "all";
     if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
   }
@@ -3853,12 +3854,18 @@
       body: `This permanently deletes ${n} file${n === 1 ? "" : "s"} (${fmtBytes(trashBytes)}) from ${libInfo ? driveLabelOf(libInfo.root) : "this drive"}. There is no undo, and they don't go to the system Trash.`,
       confirmLabel: "Empty Trash",
       onconfirm: async () => {
-        const done = await api.purgeTrash(trashItems.map((r) => r.stored));
-        activity.local("trash-purge", `Emptied the Trash (${done} file${done === 1 ? "" : "s"})`, 1, 1);
+        purged(n, await api.purgeTrash(trashItems.map((r) => r.stored)));
         await loadTrashRows();
         if (currentDir) await openFolder(currentDir);
       },
     });
+  }
+
+  /** Files that are gone need no message; ones that aren't do. */
+  function purged(asked: number, gone: number) {
+    const left = asked - gone;
+    if (left > 0 && activity.jobs["trash-purge"]?.state !== "cancelled")
+      activity.error("trash-purge", `${left} file${left === 1 ? "" : "s"} couldn't be deleted from the Trash`, "Another program may have them open. They are still in the Trash.");
   }
 
   async function loadTrashRows() {
@@ -3880,8 +3887,7 @@
   async function restoreSelected(rows: TrashItem[]) {
     if (!rows.length) return;
     const out = await api.restoreTrash(rows.map((r) => r.stored));
-    activity.local("trash-restore", `Restored ${out.restored} file${out.restored === 1 ? "" : "s"}`, 1, 1);
-    if (out.failed.length) activity.error("trash-restore-err", `${out.failed.length} could not be restored`);
+    if (out.failed.length) activity.error("trash-restore", `${out.failed.length} of ${rows.length} files couldn't be restored`, "They are still in the Trash. The drive may be locked, or another program has them open.");
     await loadTrashRows();
     if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
   }
@@ -3897,8 +3903,7 @@
           : "This erases them from the disk. There is no undo, and they don't go to the system Trash.",
       confirmLabel: "Delete permanently",
       onconfirm: async () => {
-        const n = await api.purgeTrash(rows.map((r) => r.stored));
-        activity.local("trash-purge", `Deleted ${n} file${n === 1 ? "" : "s"}`, 1, 1);
+        purged(rows.length, await api.purgeTrash(rows.map((r) => r.stored)));
         await loadTrashRows();
         if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
       },
@@ -5122,6 +5127,10 @@
         <div class="askRow">
           {#if ask.onconfirm}
             <button class="askBtn" onclick={() => (ask = null)}>Cancel</button>
+            {#if ask.other}
+              {@const other = ask.other}
+              <button class="askBtn" onclick={() => { ask = null; other.run(); }}>{other.label}</button>
+            {/if}
             <button class="askBtn primary" disabled={!!ask.input && !askValue.trim()} onclick={runAsk}>{ask.confirmLabel ?? "Confirm"}</button>
           {:else}
             <button class="askBtn primary" onclick={() => (ask = null)}>Close</button>

@@ -1,6 +1,7 @@
 // The stacks among the open files: which are folded, what stands for them, and
 // which files an action means. The rules themselves are in stacks.ts.
 import { api } from "$lib/api";
+import { saves } from "$lib/saves.svelte";
 import { origins } from "$lib/origins.svelte";
 import { settings } from "$lib/settings.svelte";
 import { coverOf, expandTargets, findStacks, partlyRejected, theRest, twins, unitsOf, type Stack, type StackEntry } from "$lib/stacks";
@@ -219,20 +220,25 @@ class StackView {
     return this.apart.has(path);
   }
   /** With its whole stack, or back into it with the files it would stack with. */
-  async setApart(path: string, apart: boolean) {
+  async setApart(path: string, apart: boolean): Promise<boolean> {
     let paths = [path];
     if (apart) paths = this.stackOf.get(path)?.stack.entries.map((e) => e.path) ?? paths;
     else {
       const all = findStacks(unitsOf(this.files.filter((f) => !f.missing), new Set()), this.shots);
       paths = all.find((s) => s.entries.some((e) => e.path === path))?.entries.map((e) => e.path) ?? paths;
     }
-    const next = new Set(this.apart);
-    for (const p of paths) {
-      if (apart) next.add(p);
-      else next.delete(p);
-    }
-    this.apart = next;
-    await api.setApart(paths, apart);
+    const was = paths.map((p) => this.apart.has(p));
+    const show = (to: { path: string; value: unknown }[]) => {
+      const next = new Set(this.apart);
+      for (const t of to) {
+        if (t.value) next.add(t.path);
+        else next.delete(t.path);
+      }
+      this.apart = next;
+    };
+    saves.on("apart", show);
+    show(paths.map((path) => ({ path, value: apart })));
+    return saves.put("apart", paths, paths.map(() => apart), was, (all) => api.setApart(all, apart));
   }
 }
 

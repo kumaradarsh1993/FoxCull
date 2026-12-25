@@ -4,6 +4,7 @@
 // commands are described in docs/design/develop.md.
 import { SvelteMap } from "svelte/reactivity";
 import { api } from "./api";
+import { saves } from "./saves.svelte";
 import { largest, sameFrame, tidyFrame, turnedRatio, turnFrame, type Box } from "./frame";
 import type { Develop, DevelopOpened, DevelopPicture, Frame, LookInfo, MediaItem } from "./types";
 
@@ -113,7 +114,8 @@ class DevelopSession {
   info = $state.raw<DevelopOpened | null>(null);
   /** The photo can't be read. */
   failed = $state<string | null>(null);
-  saveError = $state<string | null>(null);
+  /** Why the last settings weren't saved; they are taken back then. */
+  saveError = $derived(saves.trouble && !saves.trouble.trying && saves.trouble.what === "edits" ? saves.trouble.why : null);
   /** Auto is working on this photo. */
   thinking = $state(false);
   looks = $state.raw<LookInfo[]>([]);
@@ -140,8 +142,6 @@ class DevelopSession {
   private last: string | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private held = false;
-  /** Saves go out one after the other, so the last one also arrives last. */
-  private queue: Promise<unknown> = Promise.resolve();
   /** Photos with a save on its way, and how many. */
   private saving = new Map<string, number>();
   /** Light and colour before Auto, to give back when it's switched off. */
@@ -164,6 +164,17 @@ class DevelopSession {
   start() {
     if (this.listening) return;
     this.listening = true;
+    saves.on("develop", (to) => {
+      for (const { path, value } of to) {
+        const d = value as Develop | null;
+        const had = this.saved.get(path) ?? null;
+        this.remember(path, d);
+        if (path !== this.path) continue;
+        // Worked on since: what he sees stays, and is saved with the next change.
+        if (same(this.d, had)) this.adopt(d);
+        else this.base = tidy(d);
+      }
+    });
     api
       .onDevelopChanged((c) => {
         // A photo whose own save is still on its way: this is the news of the one
@@ -193,8 +204,9 @@ class DevelopSession {
     this.start();
     const got = await api.developGet(paths).catch(() => null);
     if (!got) return;
-    for (const p of [...this.saved.keys()]) if (!(p in got) && p !== this.path) this.saved.delete(p);
-    for (const [p, d] of Object.entries(got)) if (!same(this.saved.get(p), d)) this.remember(p, d);
+    // (One whose save is still on its way is newer here than there.)
+    for (const p of [...this.saved.keys()]) if (!(p in got) && p !== this.path && !this.saving.has(p)) this.saved.delete(p);
+    for (const [p, d] of Object.entries(got)) if (!this.saving.has(p) && !same(this.saved.get(p), d)) this.remember(p, d);
     if (this.path && !this.dirty) this.adopt(got[this.path] ?? this.saved.get(this.path) ?? null);
   }
 
@@ -215,7 +227,6 @@ class DevelopSession {
     this.before = false;
     this.info = null;
     this.failed = null;
-    this.saveError = null;
     this.thinking = false;
     this.held = false;
     this.cropping = false;
@@ -323,29 +334,24 @@ class DevelopSession {
     void this.write({ [p]: after });
   }
 
-  /** Give photos these settings (null: none), without a step for undo. */
+  /** Give photos these settings (null: none), without a step for undo. Settings
+   *  that can't be saved are taken back (saves.svelte.ts). */
   async write(to: Snapshot): Promise<boolean> {
-    const groups: { d: Develop | null; paths: string[] }[] = [];
+    this.start();
+    const groups: { d: Develop | null; paths: string[]; was: (Develop | null)[] }[] = [];
     for (const [p, d] of Object.entries(to)) {
+      const was = this.saved.get(p) ?? null;
       this.remember(p, d);
       const g = groups.find((g) => same(g.d, d));
-      if (g) g.paths.push(p);
-      else groups.push({ d: tidy(d), paths: [p] });
+      if (g) (g.paths.push(p), g.was.push(was));
+      else groups.push({ d: tidy(d), paths: [p], was: [was] });
     }
     if (this.path && this.path in to && !same(to[this.path], this.d)) this.adopt(to[this.path]);
     const paths = Object.keys(to);
     for (const p of paths) this.saving.set(p, (this.saving.get(p) ?? 0) + 1);
-    const work = this.queue.then(async () => {
-      for (const g of groups) await api.developSet(g.paths, g.d);
-    });
-    this.queue = work.catch(() => {});
     try {
-      await work;
-      this.saveError = null;
-      return true;
-    } catch (e) {
-      this.saveError = words(e);
-      return false;
+      const done = groups.map((g) => saves.put("develop", g.paths, g.paths.map(() => g.d), g.was, (all) => api.developSet(all, g.d)));
+      return (await Promise.all(done)).every(Boolean);
     } finally {
       for (const p of paths) {
         const n = (this.saving.get(p) ?? 1) - 1;
@@ -367,7 +373,7 @@ class DevelopSession {
     if (!paths.some((p) => !same(before[p], after[p]))) return;
     this.onundo({ label, before, after });
     if (said) this.say(said);
-    if (!(await this.write(after)) && this.saveError) this.say(`Couldn't save: ${this.saveError}`);
+    await this.write(after);
   }
 
   copy(from: string | null = this.path, crop = false) {
@@ -454,7 +460,7 @@ class DevelopSession {
   async autoMany(paths: string[], job = `auto-many-${++this.jobs}`): Promise<void> {
     if (!paths.length) return;
     this.save();
-    await this.queue;
+    await saves.settled();
     const before = this.snapshot(paths);
     for (const p of paths) if (!before[p]?.auto) this.beforeAuto.set(p, before[p] ?? {});
     try {

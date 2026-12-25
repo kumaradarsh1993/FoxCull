@@ -48,17 +48,52 @@ pub enum End {
     DriveGone,
 }
 
-/// Seconds a photo takes, and a second's worth of video bytes: running averages,
-/// for the time left.
+/// For the time left. A photo has a running average. A video takes a few seconds
+/// whatever its size, plus its bytes: a line through the videos so far, the older
+/// ones counting less and less. By size alone a library of thousands of short
+/// clips looked like 9 hours and was 15.
 struct Speed {
     photo: f64,
-    video: f64,
     known: bool,
+    /// Sums over the videos (gigabytes `x`, seconds `y`): n, x, y, xx, xy.
+    v: [f64; 5],
 }
 
 impl Speed {
+    fn new() -> Self {
+        let mut s = Speed { photo: 0.2, known: false, v: [0.0; 5] };
+        // Until some are done: 3 s each and 45 MB a second.
+        for gb in [0.0, 0.1, 2.0] {
+            s.video(gb * 1e9, 3.0 + gb * 1000.0 / 45.0);
+        }
+        s
+    }
+
+    fn video(&mut self, bytes: f64, secs: f64) {
+        let x = bytes / 1e9;
+        for (sum, now) in self.v.iter_mut().zip([1.0, x, secs, x * x, x * secs]) {
+            *sum = *sum * 0.99 + now;
+        }
+    }
+
+    /// Seconds for any video, and seconds for each gigabyte on top.
+    fn line(&self) -> (f64, f64) {
+        let [n, x, y, xx, xy] = self.v;
+        let spread = n * xx - x * x;
+        let gb = if spread > 1e-6 * n * n { (n * xy - x * y) / spread } else { 0.0 };
+        let each = (y - gb * x) / n;
+        if gb <= 0.0 {
+            (y / n, 0.0)
+        } else if each < 0.0 {
+            (0.0, y / x)
+        } else {
+            (each, gb)
+        }
+    }
+
     fn left(&self, c: &Counts) -> Option<f64> {
-        self.known.then(|| c.photos_left as f64 * self.photo + c.video_bytes_left as f64 / self.video.max(1.0))
+        let (each, gb) = self.line();
+        self.known.then(|| c.photos_left as f64 * self.photo + c.videos_left as f64 * each + c.video_bytes_left as f64 / 1e9 * gb)
     }
 }
 
@@ -71,7 +106,7 @@ pub fn run(store: &Store, engine: &mut Engine, root: &Path, ffmpeg: Option<&Path
     if host.gentle() {
         super::presence::step_back();
     }
-    let mut speed = Speed { photo: 0.2, video: 60e6, known: false };
+    let mut speed = Speed::new();
     let mut gallery = naming::gallery(store)?.0;
     let mut taught = store.meta("taught");
     let mut since_round = 0usize;
@@ -98,12 +133,14 @@ pub fn run(store: &Store, engine: &mut Engine, root: &Path, ffmpeg: Option<&Path
         let done = if photos.is_empty() {
             let v = &batch[0];
             let t = Instant::now();
-            let ok = clip(store, engine, &gallery, root, ffmpeg, host, v, &mut |held| {
+            let mut waited = Duration::ZERO;
+            let ok = clip(store, engine, &gallery, root, ffmpeg, host, v, &mut |held, w| {
+                waited += w;
                 host.report(&Progress { counts: counts.clone(), held, left_s: speed.left(&counts) })
             })?;
             if ok {
-                let rate = v.size as f64 / t.elapsed().as_secs_f64().max(0.01);
-                speed.video += (rate - speed.video) * 0.15;
+                speed.video(v.size as f64, t.elapsed().saturating_sub(waited).as_secs_f64());
+                speed.known = true;
             }
             1
         } else {
@@ -239,21 +276,27 @@ fn clip(
     ffmpeg: Option<&Path>,
     host: &dyn Host,
     v: &Pending,
-    tell: &mut dyn FnMut(Option<Why>),
+    tell: &mut dyn FnMut(Option<Why>, Duration),
 ) -> Result<bool, String> {
     let fail = |e: &str| store.failed(v.id, e).map_err(|e| e.to_string()).map(|_| false);
     let Some(ff) = ffmpeg else { return fail("videos need the bundled ffmpeg") };
-    if !wait(host, |w| tell(Some(w))) {
+    let t = Instant::now();
+    if !wait(host, |w| tell(Some(w), Duration::ZERO)) {
         return Ok(false);
     }
-    tell(None);
+    tell(None, t.elapsed());
     let path: PathBuf = root.join(&v.rel);
     let duration = crate::video::mp4_duration(&path);
     // Held for a while in the middle of a clip: let go of the file, so that the
     // drive can be taken away, and start this clip again later.
     let mut go_on = || {
         let t = Instant::now();
-        wait_at_most(host, Duration::from_secs(20), |w| tell(Some(w))) && t.elapsed() < Duration::from_secs(20)
+        let free = wait_at_most(host, Duration::from_secs(20), |w| tell(Some(w), Duration::ZERO));
+        let waited = t.elapsed();
+        if waited >= Duration::from_millis(200) {
+            tell(None, waited);
+        }
+        free && waited < Duration::from_secs(20)
     };
     match look::video(engine, ff, &path, duration, &mut go_on) {
         Ok(Some(faces)) => {

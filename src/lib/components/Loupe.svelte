@@ -7,6 +7,7 @@
   import { developVersion } from "$lib/develop.svelte";
   import { untrack, type Snippet } from "svelte";
   import { api } from "$lib/api";
+  import { saves } from "$lib/saves.svelte";
   import { activity } from "$lib/activity.svelte";
   import {
     loadThumb,
@@ -490,16 +491,19 @@
       posterSrc = null;
       // Segments are the one model now. A clip trimmed under the old single
       // in/out (the `trims` table) becomes one segment, once.
-      Promise.all([api.getVideoSegments(it.path).catch(() => [] as VideoSegment[]), api.getTrim(it.path).catch(() => null)]).then(([segs, trim]) => {
+      cutsRead = "reading";
+      Promise.all([api.getVideoSegments(it.path).catch(() => null), api.getTrim(it.path).catch(() => null)]).then(([segs, trim]) => {
         if (my !== epoch) return;
-        let list = normalize(segs);
-        if (!list.length && trim && trim[1] > trim[0]) {
+        // A save that is still on its way is newer than what the catalog has.
+        segs = (saves.coming("segments", it.path) as VideoSegment[] | undefined) ?? segs;
+        cutsRead = segs ? "yes" : "no";
+        let list = normalize(segs ?? []);
+        if (segs && !list.length && trim && trim[1] > trim[0]) {
           list = normalize([{ in_s: trim[0], out_s: trim[1] }]);
-          if (list.length) {
-            void api.setVideoSegments(it.path, list);
-            api.clearTrim(it.path);
-          }
+          // The old one goes only when the new one is saved; else the next time.
+          if (list.length) void api.setVideoSegments(it.path, list).then(() => api.clearTrim(it.path)).catch(() => {});
         }
+        cuts = list.map((x) => ({ ...x }));
         marks = { segments: list, open: openIns.get(it.path) ?? null, last: null };
       });
       api.probeMediaInfo(it.path).then((p) => {
@@ -1002,13 +1006,34 @@
     clearTimeout(markToastTimer);
     markToastTimer = setTimeout(() => (markToast = null), 2600);
   }
+  /** The segments as last saved, or on their way there. */
+  let cuts: VideoSegment[] = [];
+  /** Only when they were read does an empty list mean that there are none. */
+  let cutsRead: "reading" | "yes" | "no" = "reading";
+  $effect(() => {
+    saves.on("segments", (to) => {
+      for (const s of to) {
+        if (s.path !== item?.path) continue;
+        cuts = s.value as VideoSegment[];
+        marks = { segments: cuts.map((x) => ({ ...x })), open: null, last: null };
+        selMark = null;
+        openIns.delete(s.path);
+        reportRanges();
+      }
+    });
+    return () => saves.on("segments", null);
+  });
   function persistMarks() {
     if (!item) return;
     const path = item.path;
-    api.setVideoSegments(path, marks.segments.map((x) => ({ ...x }))).catch((e) => {
-      // Loud on purpose: in/out writes once failed silently for months.
-      exportNote = `Couldn't save the segments (${e})`;
-    });
+    if (cutsRead !== "yes") {
+      // Saving now would write over the ones that are there.
+      marks = { segments: [], open: null, last: null };
+      return toast(cutsRead === "reading" ? "One moment, this clip is still opening" : "This clip's in and out points can't be read right now. Open it again");
+    }
+    const [was, want] = [cuts, marks.segments.map((x) => ({ ...x }))];
+    cuts = want;
+    void saves.put("segments", [path], [want], [was], () => api.setVideoSegments(path, want));
     if (marks.open != null) openIns.set(path, marks.open);
     else openIns.delete(path);
     reportRanges();

@@ -2,6 +2,7 @@
 // components/develop/ExportSheet.svelte; the work is `export_photos` (Rust), which
 // never overwrites, never deletes, and counts a JPEG only once it was opened again.
 import { api } from "./api";
+import { saves } from "./saves.svelte";
 import { activity } from "./activity.svelte";
 import { develop } from "./develop-session.svelte";
 import type { MediaItem, PhotoExportOptions, PhotosExported } from "./types";
@@ -86,26 +87,26 @@ class PhotoExport {
         const doubtful = new Set(r.fromPreview.map((f) => f.path));
         const kinds = new Map(photos.map((i) => [i.path, i]));
         const good = r.made.filter((m) => kinds.get(m.from)?.kind === "raw" && !doubtful.has(m.from));
-        rejected.push(...good.map((m) => m.from));
-        if (rejected.length) await api.setFlagMany(rejected, "reject");
+        const raws = good.map((m) => m.from);
+        const were = raws.map((p) => kinds.get(p)?.flag ?? null);
+        if (await saves.put("flag", raws, raws.map(() => "reject"), were, (all) => api.setFlagMany(all, "reject"))) rejected.push(...raws);
         // A RAW that was rejected before hands its mark to the JPEG: not wanted here.
         const heirs = good.filter((m) => kinds.get(m.from)?.flag === "reject").map((m) => m.to);
-        if (heirs.length) await api.setFlagMany(heirs, null);
+        await saves.put("flag", heirs, heirs.map(() => null), heirs.map(() => "reject"), (all) => api.setFlagMany(all, null));
       }
       const folder = r.made.length && options.place !== "beside" ? r.made[0].to.replace(/[\\/][^\\/]*$/, "") : null;
       const o: Outcome = { ...r, asked: photos.length, rejected, folder };
       this.outcome = o;
       await after(o);
-      if (this.stage === "running") this.stage = "done";
-      else if (r.failed.length || r.fromPreview.length || rejected.length)
-        activity.notify(`${job}-result`, r.failed.length ? `${r.failed.length} of ${photos.length} photos could not be exported` : `Exported ${r.made.length} photos`, {
-          kind: "export",
-          actions: [{ label: "See the result", run: () => (this.stage = "done") }],
-        });
+      if (this.stage === "running") {
+        // He is looking at the result here: no second one in the job centre.
+        this.stage = "done";
+        activity.dismiss(job);
+      } else activity.setActions(job, [{ label: "See the result", run: () => (this.stage = "done") }]);
     } catch (e) {
       this.error = String(e);
       if (this.stage === "running") this.stage = "done";
-      else activity.error(`${job}-result`, `Export failed: ${this.error}`);
+      else activity.error(job, "The photos couldn't be exported", this.error);
     } finally {
       this.job = "";
     }

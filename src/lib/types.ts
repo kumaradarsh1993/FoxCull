@@ -195,6 +195,9 @@ export interface LibraryInfo {
    *  to and has none, so this computer keeps them; "none" = it can't be written
    *  to, its own catalog is only looked at. */
   marks: "drive" | "here" | "none";
+  /** Files with marks that were kept on this computer while the drive couldn't be
+   *  written to, and that may or may not be the same files. */
+  left_here: number;
 }
 
 export interface TrashItem {
@@ -351,6 +354,15 @@ export interface MoveOutcome {
   cross_drive: boolean;
   /** Stopped from the job centre; `files` lists what got through. */
   cancelled: boolean;
+  /** A drive that is full or gone ended it: what happened, what to do. */
+  stopped_by: string | null;
+}
+
+/** How the open drive is doing (jobs.rs). */
+export interface DriveState {
+  name: string;
+  connected: boolean;
+  free: number | null;
 }
 
 export interface EditClip {
