@@ -1,24 +1,21 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Edit keeps your films, and takes clips the way you'd expect
+## Develop: RAWs with real colours, 24 looks, and one export for photos
 
-**Your work saves itself.** Every film is kept as you go, even if FoxCull or the computer closes in the
-middle. Edit now opens with a list of your films, where you can rename, duplicate or delete them. The film
-you had open in the last version comes along.
+**RAWs no longer look washed out.** FoxCull now makes the picture from the RAW itself, matched to the colours
+your camera would have given it.
 
-**Copy and paste.** Press Ctrl+C on clips in the library or in Explorer, click a spot on the timeline, and
-press Ctrl+V.
+**Press E on a photo to develop it.** Auto, 24 looks shown on your own photo, light, colour and detail. Hold \
+to see it as it was. Copy and paste settings with Ctrl+Shift+C and Ctrl+Shift+V. Everything saves by itself, and your
+original is never changed.
 
-**One key from the library.** Select videos and press E to add them to the open film. You stay in the
-library and can keep choosing. Shift+E starts a new film. Files already in the film get a small mark.
+**For a whole folder:** select everything, press A for Auto on each photo, then go through them one by one.
+Ctrl+Z takes back a whole batch in one step.
 
-**Ctrl+Tab** goes back and forth between the library and Edit. With two screens, Edit opens on the larger
-one and the library stays on the other.
+**One window to export photos** (Ctrl+Shift+E): where to save, full size, 4K, Instagram or your own size, quality, and
+how much space it takes. Tick "Mark the RAWs as rejected" and each RAW is marked once its JPEG has been opened and
+checked. Nothing is deleted until you delete it. RAWs that FoxCull can't fully read are named and kept.
 
-**Exports take turns.** Start several and they run one after another, each with its own Stop, even with
-Edit closed. If something goes wrong, like a full drive, FoxCull says so in plain words. An unfinished film
-never looks like a finished one.
-
-Photos can't be added to a film yet. That comes next. If a clip says "File not found", use "Find it" on
-the clip to point to the file.
+**Good to know:** some new Nikon files (high efficiency RAW) can't be read yet, so they show the camera's own preview.
+There's no crop or rotate for photos yet. That comes next, along with these looks for videos.
