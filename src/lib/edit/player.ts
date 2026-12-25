@@ -5,6 +5,9 @@
 // its first frame, so a cut is a change of which element is visible and nothing
 // has to load at that moment. The clip on the main line is the clock (its sound
 // must not be touched while it runs); covers and songs are nudged to follow it.
+//
+// A photo needs no element: its picture is a file the page shows by itself, and
+// while one is the clip on the main line, the computer's clock is the clock.
 import { clipAt, filmLength, placeClips, placeCovers, placeSongs, type Clip, type Edit, type Placed, type Song } from "./model";
 
 type Slot = {
@@ -22,8 +25,11 @@ type Slot = {
 export type PlayerEvents = {
   time: (t: number) => void;
   playing: (on: boolean) => void;
-  /** Which element to show and what it holds (-1 = nothing to show). */
+  /** Which element to show and what it holds (-1 = nothing to show, PHOTO = the
+   *  clip is a photo). */
   show: (slot: number, clip: Clip | null) => void;
+  /** The photos on screen now or soon, so their pictures are there in time. */
+  photos: (clips: Clip[]) => void;
   /** An element learned its picture's size. */
   size: (slot: number, w: number, h: number) => void;
   /** The file's real length, when it isn't what the header said. */
@@ -32,6 +38,8 @@ export type PlayerEvents = {
   unplayable: (path: string) => void;
 };
 
+/** Where a photo is shown: not in any of the elements. */
+export const PHOTO = 100;
 /** Load the next clip this long before its cut. */
 const AHEAD_S = 4;
 /** Covers and songs may be this far off before they are moved. */
@@ -58,6 +66,10 @@ export class Player {
   private dead = false;
   /** performance.now() at which the clock last moved. */
   private moved = 0;
+  /** Pictures of the photos coming up, by address. */
+  private pics = new Map<string, HTMLImageElement>();
+  private near = "";
+  private hidden: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     videos: HTMLVideoElement[],
@@ -142,12 +154,16 @@ export class Player {
     this.say.playing(true);
     this.sync();
     this.loop();
+    // A photo has no "timeupdate" to carry it while the window is hidden.
+    clearInterval(this.hidden);
+    this.hidden = setInterval(() => document.hidden && this.on && this.tick(), 250);
   }
 
   pause() {
     if (!this.on) return;
     this.on = false;
     cancelAnimationFrame(this.raf);
+    clearInterval(this.hidden);
     this.raf = 0;
     this.say.playing(false);
     this.sync();
@@ -170,6 +186,8 @@ export class Player {
   destroy() {
     this.dead = true;
     cancelAnimationFrame(this.raf);
+    clearInterval(this.hidden);
+    this.pics.clear();
     for (const s of this.slots) {
       s.v.pause();
       s.v.removeAttribute("src");
@@ -201,6 +219,7 @@ export class Player {
   private tick() {
     const main = clipAt(this.clips, this.t);
     if (!main) return this.pause();
+    if (main.item.still) return this.tickPhoto(main);
     const s = this.slots.find((x) => x.id === main.item.id);
     if (!s || s.want != null || s.v.seeking || s.v.readyState < 2) {
       this.sync();
@@ -223,6 +242,44 @@ export class Player {
     this.sync();
   }
 
+  private tickPhoto(main: Placed<Clip>) {
+    const now = performance.now();
+    const at = this.t + (now - this.moved) / 1000;
+    this.moved = now;
+    if (!this.ready(main.item)) return this.sync(); // the clock waits for it
+    this.setTime(Math.min(at, main.end));
+    if (at >= main.end - 0.003) {
+      this.setTime(main.end);
+      if (main.end >= this.film - 1e-3) return this.pause();
+    }
+    this.sync();
+  }
+
+  /** The photo's picture has arrived (or never will: the film goes on). */
+  private ready(c: Clip): boolean {
+    const src = this.url(c.path);
+    return !!src && !!this.pics.get(src)?.complete;
+  }
+  private fetch(clips: Clip[]) {
+    const want = new Map(clips.map((c) => [this.url(c.path), c]));
+    want.delete("");
+    for (const src of this.pics.keys()) if (!want.has(src)) this.pics.delete(src);
+    for (const src of want.keys()) {
+      if (this.pics.has(src)) continue;
+      const pic = new Image();
+      this.pics.set(src, pic);
+      const there = () => !this.dead && this.pics.get(src) === pic && this.sync();
+      pic.onload = pic.onerror = there;
+      pic.src = src;
+      if (pic.complete) queueMicrotask(there);
+    }
+    const key = clips.map((c) => c.id + this.url(c.path)).join();
+    if (key !== this.near) {
+      this.near = key;
+      this.say.photos(clips);
+    }
+  }
+
   // ── putting the elements where they belong ───────────────────────────────
 
   private pathOf(s: Slot): string | null {
@@ -234,9 +291,14 @@ export class Player {
     if (this.dead) return;
     if (this.peek) {
       const { clip, at } = this.peek;
+      this.songs.forEach((a) => a.pause());
+      if (clip.still) {
+        this.slots.forEach((x) => x.v.pause());
+        this.fetch([clip]);
+        return this.reveal(null, clip);
+      }
       const s = this.hold(clip, new Set([clip.id]));
       this.slots.forEach((x) => x.v.pause());
-      this.songs.forEach((a) => a.pause());
       this.move(s, at);
       this.reveal(s, clip);
       return;
@@ -255,9 +317,11 @@ export class Player {
     const soon = [next && next.start - this.t < AHEAD_S ? next : null, nextCover && nextCover.start - this.t < AHEAD_S ? nextCover : null].filter(
       (p): p is Placed<Clip> => !!p,
     );
-    const wanted = new Set([main, cover, ...soon].flatMap((p) => (p ? [p.item.id] : [])));
+    const both = [main, ...(cover ? [cover] : [])];
+    this.fetch([...both, ...soon].map((p) => p.item).filter((c) => c.still));
+    const wanted = new Set([...both, ...soon].flatMap((p) => (p.item.still ? [] : [p.item.id])));
 
-    const front = [main, ...(cover ? [cover] : [])];
+    const front = both.filter((p) => !p.item.still);
     for (const p of front) {
       const s = this.hold(p.item, wanted);
       const at = Math.min(p.item.inS + (this.t - p.start), Math.max(p.item.inS, p.item.outS - 0.001));
@@ -275,7 +339,7 @@ export class Player {
     for (const p of soon) {
       // A split nobody moved apart just plays on: the element goes over to the
       // second half at the cut (see hold) and nothing needs loading.
-      if (p === next && this.continues(main, next)) continue;
+      if (p.item.still || (p === next && this.continues(main, next))) continue;
       const s = this.hold(p.item, wanted);
       if (!s.v.paused) s.v.pause();
       if (Math.abs((s.want ?? s.v.currentTime) - p.item.inS) > 0.004) this.move(s, p.item.inS);
@@ -334,13 +398,14 @@ export class Player {
   }
 
   private reveal(s: Slot | null, clip: Clip | null) {
-    const i = s ? this.slots.indexOf(s) : -1;
+    const photo = !!clip?.still;
+    const i = photo ? PHOTO : s ? this.slots.indexOf(s) : -1;
     // Keep the old picture up until the new one has any: no black flash. One
     // that is still seeking shows at once and catches up (a drone clip can need
     // a third of a second to reach a frame; the right clip shouldn't wait).
-    const blank = !!s && !s.lit;
+    const blank = photo ? !this.ready(clip) : !!s && !s.lit;
     this.due = blank ? s : null;
-    if (blank && i !== this.shown && this.shown >= 0) return;
+    if (blank && this.shown >= 0 && (photo ? clip.id !== this.shownClip?.id : i !== this.shown)) return;
     if (i === this.shown && clip === this.shownClip) return;
     this.shown = i;
     this.shownClip = clip;
@@ -350,7 +415,7 @@ export class Player {
   private sing(main: Placed<Clip>) {
     // Hold the song while the picture is loading, or it runs ahead.
     const s = this.slots.find((x) => x.id === main.item.id);
-    const waiting = !s || s.v.readyState < 3 || s.want != null;
+    const waiting = main.item.still ? !this.ready(main.item) : !s || s.v.readyState < 3 || s.want != null;
     for (const p of this.tunes) {
       const a = this.songs.get(p.item.id)!;
       const end = Math.min(p.end, this.film);

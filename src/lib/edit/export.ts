@@ -1,7 +1,7 @@
 // From an edit and three choices to an export: what size it can be, whether it
 // has to be re-encoded and why, how long that takes, and the request itself.
 import type { EditExportRequest, MediaProbe } from "../types";
-import { NEUTRAL, SHAPES, isPlain, pictures, soundUntouched, sounds, type Edit } from "./model";
+import { DRIFT, NEUTRAL, SHAPES, STILL_FILE, isPlain, pictures, soundUntouched, sounds, type Edit } from "./model";
 
 export type Purpose = "instagram" | "send" | "best";
 export type Quality = EditExportRequest["quality"];
@@ -44,7 +44,10 @@ export function difference(p: MediaProbe | undefined, ref: MediaProbe | undefine
 /** The frame of an uncropped film: its largest clip's. */
 export function canvas(e: Edit, probes: Record<string, MediaProbe>): { w: number; h: number } | null {
   let best: { w: number; h: number } | null = null;
-  for (const c of [...e.clips, ...e.covers]) {
+  // A film with any video in it is as big as the video: a photo has far more
+  // pixels and would make every one of them 4K.
+  const all = [...e.clips, ...e.covers];
+  for (const c of all.some((x) => !x.still) ? all.filter((x) => !x.still) : all) {
     const p = probes[c.path];
     if (p?.width && p.height && (!best || p.width * p.height > best.w * best.h)) best = { w: p.width, h: p.height };
   }
@@ -126,7 +129,8 @@ export function learn(p: Plan, keepHdr: boolean, took: number) {
 export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices): Plan {
   const parts = pictures(e);
   const seconds = parts.reduce((t, p) => t + p.end - p.start, 0);
-  const paths = [...new Set(parts.map((p) => p.clip.path))];
+  const paths = [...new Set(parts.filter((p) => !p.clip.still).map((p) => p.clip.path))];
+  const photos = parts.some((p) => p.clip.still);
   const read = paths.map((p) => probes[p]).filter((p): p is MediaProbe => !!p?.width);
   const first = probes[paths[0]];
   const own = canvas(e, probes);
@@ -146,9 +150,10 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices): P
   if (!crops && c.size && own && (w !== own.w || h !== own.h)) reasons.push("the new size");
   if (read.some((p) => p !== first && (p.width !== first?.width || p.height !== first?.height || p.codec !== first?.codec || p.hdr !== first?.hdr || fpsClass(p.fps) !== fpsClass(first?.fps ?? 0)))) reasons.push("clips that differ");
   if ([...e.clips, ...e.covers].some((x) => !isPlain(x.look))) reasons.push("the look");
+  if (photos) reasons.push("the photos");
   if (e.covers.length) reasons.push(e.covers.length > 1 ? "the covers" : "the cover");
   if (e.songs.length) reasons.push(e.songs.length > 1 ? "the songs" : "the song");
-  else if (!soundUntouched(e) && !e.covers.length) reasons.push("the volume");
+  else if ((e.clipSound !== 1 || e.clips.some((x) => !x.still && x.volume !== 1)) && !e.covers.length) reasons.push("the volume");
   if (c.fps && filmedFps && fps !== Math.min(60, filmedFps)) reasons.push("the frame rate");
   if (c.purpose !== "best" && hdr && !c.keepHdr) reasons.push("the HDR colours");
   if (c.purpose !== "best" && !reasons.length && filmedFps > 60) reasons.push("the frame rate");
@@ -176,7 +181,7 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices): P
     filmed: {
       size: kinds.length > 2 ? `${kinds.length} sizes` : kinds.join(", "),
       fps: speeds.length ? `${speeds.join(", ")} fps` : "",
-      codec: codecs.join(", ") + (hdr ? ", HDR" : ""),
+      codec: codecs.join(", ") + (hdr ? ", HDR" : "") + (photos ? (codecs.length ? " and photos" : "photos") : ""),
     },
     takes: reasons.length ? Math.max(2, 1.5 + work(out, c.keepHdr) * pace()) : Math.max(1, seconds / 60),
     ext: reasons.length ? "mp4" : (baseName(paths[0] ?? "a.mp4").match(/\.([^.]+)$/)?.[1] ?? "mp4"),
@@ -215,6 +220,7 @@ export function request(e: Edit, p: Plan, c: Choices, name: string, folder: stri
       crop_y: x.clip.cropY,
       zoom: x.clip.zoom,
       adjustments: isPlain(x.clip.look) ? null : x.clip.look.adj,
+      photo: x.clip.still ? { zoom_from_s: x.inS - STILL_FILE / 2, zoom_per_s: x.clip.drift ? DRIFT : 0 } : null,
     })),
     output_w: crops || c.size ? p.w : 0,
     output_h: crops || c.size ? p.h : 0,

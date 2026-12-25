@@ -9,6 +9,7 @@ const asModule = (js) => `data:text/javascript,${encodeURIComponent(js)}`;
 const model = asModule(compile("model.ts"));
 const M = await import(model);
 const F = await import(asModule(compile("film-file.ts").replaceAll('"./model"', JSON.stringify(model))));
+const X = await import(asModule(compile("export.ts").replaceAll('"./model"', JSON.stringify(model))));
 
 const rnd = (a, b) => a + Math.random() * (b - a);
 const int = (n) => Math.floor(Math.random() * n);
@@ -219,4 +220,28 @@ for (const [path, when, taken, want] of [
   ["a.mp4", null, ["New film"], "New film 2"],
 ]) if (F.filmName(path, when, taken) !== want) fail(`the film of ${path} is called ${F.filmName(path, when, taken)}, not ${want}`, M.EMPTY);
 if (F.unpack({ v: 4 }) || F.unpack(null) || F.unpack({ v: 3 })) fail("something that isn't a film opened as one", M.EMPTY);
+// Photos in the export: re-encoded, at the size and rate of the video beside
+// them, silent, and a split one zooms on from where it was.
+{
+  const probes = { "a.mp4": { width: 1920, height: 1080, fps: 29.97, duration: 30.09, codec: "h264", hdr: false }, "p.jpg": { width: 3840, height: 2880, fps: 0, duration: M.STILL_FILE, codec: null, hdr: false } };
+  const video = { id: "v", path: "a.mp4", name: "a.mp4", inS: 1, outS: 5, duration: 30.09, cropX: 0.5, cropY: 0.5, zoom: 1, look: M.PLAIN, volume: 1 };
+  const pic = { ...photo(), id: "p", drift: true };
+  const best = { purpose: "best", size: 0, fps: 0, quality: "best", keepHdr: false, encoder: "auto" };
+  let e = M.insertClips({ ...M.EMPTY, shape: "original" }, [video, pic]);
+  const p = X.plan(e, probes, best);
+  if (p.w !== 1920 || p.h !== 1080 || p.fps !== 30) fail("a photo changed the film's size or rate", e, p);
+  if (p.reasons.join() !== "the photos") fail("a film with a photo has to be re-encoded, for that reason", e, p.reasons);
+  if (M.sounds(e).some((s) => s.path === "p.jpg")) fail("a photo makes a sound", e);
+  e = M.patch(M.split(e, 5.5), "all", { cropX: 0.2 });
+  // A look on the second half keeps the two apart.
+  e = { ...e, clips: e.clips.map((c, i) => (i === 2 ? { ...c, zoom: 1.5 } : c)) };
+  const r = X.request(e, X.plan(e, probes, best), best, "x", null);
+  if (r.clips.length !== 3 || r.clips[0].photo || !r.clips[1].photo || !r.clips[2].photo) fail("the photos don't reach the export", e, r.clips);
+  const zoom = (c, t) => Math.max(1, 1 + c.photo.zoom_per_s * (c.photo.zoom_from_s + t));
+  if (!near(zoom(r.clips[1], 1.5), zoom(r.clips[2], 0), 1e-9) || !near(zoom(r.clips[2], 0), 1.03, 1e-9)) fail("a split photo jumps", e, r.clips);
+  for (const i of [1, 2]) for (const t of [0, 0.7]) if (!near(M.driftAt(e.clips[i], e.clips[i].inS + t), zoom(r.clips[i], t), 1e-9)) fail("the export zooms another way than the window", e, r.clips[i]);
+  const only = M.insertClips({ ...M.EMPTY, shape: "original" }, [pic]);
+  const q = X.plan(only, probes, best);
+  if (q.fps !== 30 || q.w !== 3840 || q.ext !== "mp4") fail("a film of photos only", only, q);
+}
 console.log(`ok: ${sessions} sessions, ${steps} changes`);

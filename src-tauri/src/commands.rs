@@ -4188,7 +4188,7 @@ mod merge_tests {
             .lines()
             .map(|l| {
                 let f: Vec<&str> = l.split('|').collect();
-                super::EditClip { path: f[0].into(), in_s: f[1].parse().unwrap(), out_s: f[2].parse().unwrap(), crop_x: 0.5, crop_y: 0.5, zoom: 1.0, adjustments: None }
+                super::EditClip { path: f[0].into(), in_s: f[1].parse().unwrap(), out_s: f[2].parse().unwrap(), crop_x: 0.5, crop_y: 0.5, zoom: 1.0, adjustments: None, photo: None, picture: None }
             })
             .collect();
         let req = super::reel_edit_request(clips, song, start, Some(30), "standard".into(), dest, "Test reel".into());
@@ -4592,6 +4592,17 @@ pub struct EditClip {
     /// This clip's own look; None = the request's.
     #[serde(default)]
     pub adjustments: Option<EditAdjustments>,
+    /// A photo instead of a video (film_photos.rs).
+    #[serde(default)]
+    pub photo: Option<crate::film_photos::EditPhoto>,
+    /// The picture ffmpeg reads for it.
+    #[serde(skip)]
+    pub picture: Option<PathBuf>,
+}
+impl EditClip {
+    fn source(&self) -> &Path {
+        self.picture.as_deref().unwrap_or(Path::new(&self.path))
+    }
 }
 
 /// One piece of sound in an Edit export: a clip's own sound, or a song. All of
@@ -4801,6 +4812,7 @@ fn edit_requires_reencode(req: &EditExportRequest) -> bool {
         || !neutral_adjustments(&req.adjustments)
         || req.clips.iter().any(|c| c.adjustments.as_ref().is_some_and(|a| !neutral_adjustments(a)))
         || req.sounds.is_some()
+        || req.clips.iter().any(|c| c.photo.is_some())
         || req.music_path.as_ref().is_some_and(|p| !p.trim().is_empty())
         // An explicit fps target can't be stream-copied.
         || req.fps.is_some_and(|f| f > 0)
@@ -5291,6 +5303,9 @@ fn build_video_filter(
         film_s += clip_duration(clip)?;
         let a = clip.adjustments.as_ref().unwrap_or(&req.adjustments);
         let mut filters = Vec::new();
+        if clip.photo.is_some() {
+            filters.push(crate::film_photos::TO_FILM.to_string());
+        }
         // HDR → SDR first, before any spatial/colour work, so the rest of the
         // chain operates on Rec.709.
         if req.normalize && hdr_flags.get(i).copied().unwrap_or(false) {
@@ -5327,7 +5342,10 @@ fn build_video_filter(
             filters.push(format!(
                 "scale={cw}:{ch}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             ));
-            filters.push(format!("pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black"));
+            // A photo is held before it gets its bars: it grows inside them.
+            if clip.photo.is_none() {
+                filters.push(format!("pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black"));
+            }
         }
         if !neutral_adjustments(a) {
             filters.push(eq_folded(a));
@@ -5353,11 +5371,18 @@ fn build_video_filter(
         // frame comes before its stated end holds that frame.
         let rate = match req.fps.filter(|f| *f > 0) {
             Some(f) => Some(f.min(60)),
-            None if req.normalize => Some(30),
+            None if req.normalize || clip.photo.is_some() => Some(30),
             None => None,
         };
-        if let Some(f) = rate {
-            let frames = ((film_s * f as f64).round() - (from_s * f as f64).round()).max(1.0) as u64;
+        let frames_at = |f: u32| ((film_s * f as f64).round() - (from_s * f as f64).round()).max(1.0) as u64;
+        if let (Some(p), Some(f)) = (&clip.photo, rate) {
+            let (x, y) = if crop { (clip.crop_x, clip.crop_y) } else { (0.5, 0.5) };
+            filters.push(crate::film_photos::hold(p, f, frames_at(f), x, y));
+            if let Some((cw, ch)) = conform.filter(|_| !crop) {
+                filters.push(format!("pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black"));
+            }
+        } else if let Some(f) = rate {
+            let frames = frames_at(f);
             filters.push(format!(
                 "fps={f}:start_time=0,tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},setpts=PTS-STARTPTS"
             ));
@@ -5385,10 +5410,10 @@ fn own_sounds(clips: &[EditClip]) -> Vec<EditSound> {
     let mut at = 0.0;
     clips
         .iter()
-        .map(|c| {
+        .filter_map(|c| {
             let s = EditSound { path: c.path.clone(), in_s: c.in_s, out_s: c.out_s, at_s: at, volume: 1.0, fade_in_s: 0.0, fade_out_s: 0.0 };
             at += (c.out_s - c.in_s).max(0.0);
-            s
+            c.photo.is_none().then_some(s)
         })
         .collect()
 }
@@ -5536,7 +5561,7 @@ fn export_reencoded(
     let probes: Vec<(u32, u32, bool, bool, Option<String>, bool)> = req
         .clips
         .iter()
-        .map(|c| seen.entry(c.path.clone()).or_insert_with(|| clip_probe(ffmpeg, Path::new(&c.path))).clone())
+        .map(|c| seen.entry(c.path.clone()).or_insert_with(|| clip_probe(ffmpeg, c.source())).clone())
         .collect();
     // Tone-map HDR→SDR only when normalising, tone-mapping this attempt, and NOT
     // keeping HDR (passthrough). The caller retries with tonemap=false if the
@@ -5584,6 +5609,10 @@ fn export_reencoded(
     cmd.args(["-v", "error"]); // so what it prints is why it failed
     for clip in &req.clips {
         let dur = clip_duration(clip)?;
+        if clip.photo.is_some() {
+            cmd.arg("-i").arg(clip.source());
+            continue;
+        }
         cmd.arg("-ss")
             .arg(format!("{:.6}", clip.in_s.max(0.0)))
             .arg("-t")
@@ -5742,8 +5771,13 @@ pub async fn edit_export(
                 format!("{}: {e}", file_label(&clip.path))
             }
         })?;
-        if !matches!(media::classify(&p), Kind::Video) {
-            return Err(format!("not a video file: {}", file_label(&clip.path)));
+        let right = match media::classify(&p) {
+            Kind::Video => clip.photo.is_none(),
+            Kind::Raw | Kind::Image => clip.photo.is_some(),
+            _ => false,
+        };
+        if !right {
+            return Err(format!("a film can't use {}", file_label(&clip.path)));
         }
         clip.path = p.to_string_lossy().to_string();
     }
@@ -5778,6 +5812,7 @@ pub async fn edit_export(
         *dest = p.to_string_lossy().to_string();
     }
     let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
+    let cache_dir = state.cache_dir.lock().clone();
     // It waits for the exports before it; how it ends reaches the window as an
     // event, so a window opened since then hears it too.
     let name = req.basename.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| file_label(&req.clips[0].path));
@@ -5787,7 +5822,7 @@ pub async fn edit_export(
         let went = place.wait();
         let from = Instant::now();
         let res = if went {
-            run_edit_export(app.clone(), &ffmpeg, req, "edit-export", place.stop.clone(), Some(format!("Exporting {name}")))
+            film_pictures(&cache_dir, &mut req).and_then(|()| run_edit_export(app.clone(), &ffmpeg, req, "edit-export", place.stop.clone(), Some(format!("Exporting {name}"))))
         } else {
             Err(EXPORT_CANCELLED.into())
         };
@@ -5801,6 +5836,15 @@ pub async fn edit_export(
         let _ = app.emit("export-ended", end);
     });
     Ok(id)
+}
+
+/// The upright picture of every photo in the film: the one the Edit window shows.
+fn film_pictures(cache_dir: &Path, req: &mut EditExportRequest) -> Result<(), String> {
+    for c in req.clips.iter_mut().filter(|c| c.photo.is_some()) {
+        let p = Path::new(&c.path);
+        c.picture = Some(thumbs::ensure(cache_dir, p, media::classify(p), thumbs::LOUPE_4K).map_err(|e| format!("{} can't be read: {e}.", file_label(&c.path)))?);
+    }
+    Ok(())
 }
 
 /// The body of an Edit export (and a Reel export, which is one with its own
@@ -6097,6 +6141,8 @@ pub async fn reel_export(app: AppHandle, state: State<'_, AppState>, req: ReelEx
             crop_y: 0.5,
             zoom: 1.0,
             adjustments: None,
+            photo: None,
+            picture: None,
         });
     }
     let music = canonical_file(Path::new(&req.music_path)).map_err(|_| "The song isn't there any more. Choose it again.".to_string())?;
@@ -6149,14 +6195,21 @@ pub async fn edit_snapshot(
     mut req: EditSnapshotRequest,
 ) -> Result<String, String> {
     let src = validate_media_anywhere(&state, &req.path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
+    let kind = media::classify(&src);
+    if matches!(kind, Kind::Other) {
+        return Err("not a video or a photo".into());
     }
+    let cache_dir = state.cache_dir.lock().clone();
     req.path = src.to_string_lossy().to_string();
     let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
     let dest = snapshot_output_path(&req, &src);
     tauri::async_runtime::spawn_blocking(move || {
-        export_snapshot(&ffmpeg, &req, &src, &dest)?;
+        if matches!(kind, Kind::Video) {
+            export_snapshot(&ffmpeg, &req, &src, &dest)?;
+        } else {
+            req.time_s = 0.0;
+            export_snapshot(&ffmpeg, &req, &thumbs::ensure(&cache_dir, &src, kind, thumbs::LOUPE_4K)?, &dest)?;
+        }
         let out = dest.to_string_lossy().to_string();
         let _ = app.emit("media-output", out.clone());
         Ok(out)

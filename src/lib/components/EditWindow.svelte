@@ -240,9 +240,9 @@
     const there = o.there ?? [];
     const can: FilmDo["do"][] = [];
     const said: string[] = [];
-    if (res && (res.clips || res.songs)) {
+    if (res && (res.clips || res.photos || res.songs)) {
       nameIt();
-      const what = [res.clips && count(res.clips, "clip"), res.songs && count(res.songs, "song")].filter(Boolean).join(" and ");
+      const what = [res.clips && count(res.clips, "clip"), res.photos && count(res.photos, "photo"), res.songs && count(res.songs, "song")].filter(Boolean).join(" and ");
       const parts = res.segments > res.clips ? `, as the ${res.segments} parts marked in the library` : "";
       said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
       can.push("undo");
@@ -258,7 +258,6 @@
       if (adds.size > 6) adds.delete(adds.keys().next().value!);
     }
     const left: string[] = [];
-    if (res?.photos) left.push(`${count(res.photos, "photo")} left out: the film takes videos.`);
     if (res?.missing) left.push(`${count(res.missing, "missing file")} left out: shown as “?” in the library.`);
     if (res?.other) left.push(`${count(res.other, "file")} left out: FoxCull can't edit ${res.other === 1 ? "it" : "them"}.`);
     if (!said.length && !left.length) left.push("Nothing to add.");
@@ -311,7 +310,7 @@
       }
       refs = had ?? [];
     }
-    if (!refs.length) return notify(`Nothing copied yet. Select videos in the library and press ${MOD}C, then paste here.`);
+    if (!refs.length) return notify(`Nothing copied yet. Select videos or photos in the library and press ${MOD}C, then paste here.`);
     if (!film) await startFilm();
     if (!studio) return;
     await report(await studio.addClips(refs, studio.pastePlace()), { refs, pasted: true });

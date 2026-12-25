@@ -1858,14 +1858,21 @@
     return ts.map((i) => ({ path: i.path, name: i.name, kind: i.kind, ext: i.ext, mtime: i.mtime, size: i.size, ranges: i.ranges ?? [], missing: i.missing }));
   }
 
+  /** What of a selection can go into a film. The RAW of a photo that is there
+   *  as a JPEG too would be the same picture twice. */
+  function forFilm(ts: MediaItem[]): MediaItem[] {
+    const stem = (i: MediaItem) => i.path.replace(/\.[^.\\/]+$/, "").toLowerCase();
+    const shot = new Set(ts.filter((i) => i.kind === "image").map(stem));
+    return ts.filter((i) => !i.missing && (i.kind === "video" || i.kind === "image" || (i.kind === "raw" && !shot.has(stem(i)))));
+  }
   const editFailed = (e: unknown) => openAsk({ title: "Couldn't open the Edit window", body: String(e) });
-  /** The selected videos into Edit. With a film open they join it at its end
+  /** The selected videos and photos into Edit. With a film open they join it at its end
    *  and you stay here to choose more (the film answers: `openFilm.said`);
    *  otherwise, or with `fresh`, they start a new film and Edit comes up. */
   async function toEdit(fresh = false) {
-    const refs = clipRefs(targets().filter((i) => i.kind === "video" && !i.missing));
+    const refs = clipRefs(forFilm(targets()));
     const stay = !fresh && !!openFilm.now && refs.length > 0;
-    if (!refs.length && openFilm.now) return showUndoToast("Select videos first, then add them to the film");
+    if (!refs.length && openFilm.now) return showUndoToast("Select videos or photos first, then add them to the film");
     try {
       await api.openToolWindow("edit", refs.length ? { type: "add", clips: refs, to: fresh ? "new" : "open", stay } : null, stay);
     } catch (e) {
@@ -1885,11 +1892,10 @@
 
   /** ⌘C: remember the selection for ⌘V in the Edit window. */
   async function copyClips() {
-    const ts = targets().filter((i) => !i.missing);
+    const ts = forFilm(targets());
     if (!ts.length) return;
     await api.stashSet("clips", clipRefs(ts));
-    const vids = ts.filter((i) => i.kind === "video").length;
-    showUndoToast(vids ? `Copied ${vids} video${vids === 1 ? "" : "s"}. Click a place on the timeline in Edit and press ${MOD}V.` : "Copied, but a film only takes videos");
+    showUndoToast(`Copied ${kindsOf(ts)}. Click a place on the timeline in Edit and press ${MOD}V.`);
   }
 
   function targets(): MediaItem[] {
@@ -3248,10 +3254,10 @@
       { label: "Pick", icon: "✓", keys: "P", on: allPick, action: () => flag("pick") },
       { label: "Reject", icon: "✕", keys: "X", on: allReject, action: () => flag("reject") },
       { separator: true },
-      ...(videos
+      ...(forFilm(ts).length
         ? [
-            { label: openFilm.now ? `Add ${stills ? `the ${videos === 1 ? "video" : `${videos} videos`} ` : ""}to “${openFilm.now.name}”` : stills ? `Edit the ${videos === 1 ? "video" : `${videos} videos`}` : "Edit", icon: "✎", keys: "E", action: () => void toEdit() } as MenuEntry,
-            ...(openFilm.now ? [{ label: "Start a new film with " + (videos === 1 ? "it" : "them"), icon: "✦", keys: `${isMac ? "⇧" : "Shift+"}E`, action: () => void toEdit(true) } as MenuEntry] : []),
+            { label: openFilm.now ? `Add to “${openFilm.now.name}”` : stills ? `Make a film with ${ts.length === 1 ? "it" : "them"}` : "Edit", icon: "✎", keys: "E", action: () => void toEdit() } as MenuEntry,
+            ...(openFilm.now ? [{ label: `Start a new film with ${ts.length === 1 ? "it" : "them"}`, icon: "✦", keys: `${isMac ? "⇧" : "Shift+"}E`, action: () => void toEdit(true) } as MenuEntry] : []),
           ]
         : []),
       ...(videos >= 2 ? [{ label: "Merge into one video…", icon: "⧉", action: openMerge } as MenuEntry] : []),
@@ -3268,7 +3274,7 @@
           ]
         : []),
       { separator: true },
-      ...(videos ? [{ label: "Copy, to paste in Edit", icon: "⧉", keys: `${MOD}C`, action: () => void copyClips() } as MenuEntry] : []),
+      ...(forFilm(ts).length ? [{ label: "Copy, to paste in Edit", icon: "⧉", keys: `${MOD}C`, action: () => void copyClips() } as MenuEntry] : []),
       { label: "Cut, to move to another folder", icon: "✂", keys: `${MOD}X`, action: cutSelection },
       { label: ctx.kind === "video" ? "Open in the default player" : "Open in the default app", icon: "▶", action: () => api.openExternal(ctx.path) },
       { label: REVEAL, icon: "⤴", action: () => api.reveal(ctx.path) },
@@ -4771,7 +4777,7 @@
         <!-- Edit is its own window (2026-10-04). With a film open, the chip goes
              to it and this button adds to it. -->
         <FilmChip onerror={editFailed} />
-        <button class="btn sm editWinBtn" onclick={() => void toEdit()} title={openFilm.now ? `Add the selected videos to “${openFilm.now.name}” (E). ${isMac ? "⇧" : "Shift+"}E starts a new film with them.` : "Edit the selected videos in a film (E)"}>
+        <button class="btn sm editWinBtn" onclick={() => void toEdit()} title={openFilm.now ? `Add the selected videos and photos to “${openFilm.now.name}” (E). ${isMac ? "⇧" : "Shift+"}E starts a new film with them.` : "Make a film with the selected videos and photos (E)"}>
           <svg class="btn-ico" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg>
           <span class="actionText">{openFilm.now ? "Add to film" : "Edit"}</span>
         </button>

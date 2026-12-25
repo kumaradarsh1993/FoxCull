@@ -92,7 +92,7 @@
   </header>
   <div class="scroll">
     {#if films.length}
-      <p class="how">Every film keeps itself while you work on it. To start one from the library, select videos there and press <kbd>E</kbd>, or copy them and <button class="link" onclick={onpaste}>paste</button> here ({MOD}V).</p>
+      <p class="how">Every film keeps itself while you work on it. To start one from the library, select videos or photos there and press <kbd>E</kbd>, or copy them and <button class="link" onclick={onpaste}>paste</button> here ({MOD}V).</p>
       <div class="grid">
         {#each films as f (f.id)}
           {@const src = store.pictureSrc(f)}
@@ -114,7 +114,7 @@
       <div class="none">
         <strong>Make a film from your clips</strong>
         <ol>
-          <li><b>Choose.</b> In the library, select videos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste here with <kbd>{MOD}V</kbd>.</li>
+          <li><b>Choose.</b> In the library, select videos or photos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste here with <kbd>{MOD}V</kbd>.</li>
           <li><b>Shape it.</b> Drag the clips into order, pull their ends to trim, pick a look, add a song.</li>
           <li><b>Export.</b> For Instagram, for WhatsApp, or in full quality.</li>
         </ol>

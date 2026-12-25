@@ -31,6 +31,8 @@
     MIN_S,
     PLAIN,
     SHAPES,
+    STILL_FILE,
+    STILL_S,
     addCovers,
     addSong,
     clipAt,
@@ -179,6 +181,7 @@
   let frame = $state<ReturnType<typeof EditFrame> | null>(null);
   let line = $state<ReturnType<typeof EditTimeline> | null>(null);
 
+  const stillsOf = (ids: Set<string>) => new Set([...edit.clips, ...edit.covers].filter((c) => c.still && ids.has(c.id)).map((c) => c.id));
   /** The clip the panel talks about: the selected one, else the one playing. */
   let current = $derived.by<Clip | null>(() => {
     const picked = [...edit.clips, ...edit.covers].find((c) => sel.has(c.id));
@@ -211,6 +214,17 @@
   // Every probe is an ffmpeg process: a few at a time, or a big drop pins the
   // computer.
   const asked = new Map<string, Promise<MediaProbe | null>>();
+  /** The photos among them. They are shown, and exported, as an upright picture
+   *  of up to 3840 pixels that FoxCull makes from the file: RAW and HEIC too. */
+  const photos = new Set([...first.edit.clips, ...first.edit.covers].filter((c) => c.still).map((c) => c.path));
+  async function photo(path: string): Promise<MediaProbe | null> {
+    const src = api.fileSrc(await api.loupeSrc(path, 3840));
+    const pic = new Image();
+    pic.src = src;
+    await pic.decode();
+    urls[path] = src;
+    return { duration: STILL_FILE, width: pic.naturalWidth, height: pic.naturalHeight, fps: 0, codec: null, camera: null, captured: null, hdr: false, audio: false };
+  }
   let busyProbes = 0;
   const waiting: (() => void)[] = [];
   function probe(path: string): Promise<MediaProbe | null> {
@@ -220,8 +234,8 @@
       if (busyProbes >= 4) await new Promise<void>((r) => waiting.push(r));
       busyProbes++;
       try {
-        const info = await api.probeMediaInfo(path);
-        probes[path] = info;
+        const info = photos.has(path) ? await photo(path) : await api.probeMediaInfo(path);
+        if (info) probes[path] = info;
         return info;
       } catch {
         asked.delete(path);
@@ -237,6 +251,7 @@
   /** Where the player loads a file from: its playable copy when it has one. */
   async function locate(path: string) {
     if (urls[path]) return;
+    if (photos.has(path)) return void photo(path).catch((e) => note(`${baseName(path)} can't be shown here: ${e}`, { warn: true }));
     const proxy = await api.videoProxyCached(path).catch(() => null);
     urls[path] = api.fileSrc(proxy ?? path);
   }
@@ -341,6 +356,7 @@
   $effect(() => {
     const paths = videoPaths;
     const there = ready;
+    for (const c of [...edit.clips, ...edit.covers]) if (c.still) photos.add(c.path);
     untrack(() => {
       for (const p of paths) {
         if (!there.has(p)) continue;
@@ -348,9 +364,9 @@
         void locate(p);
         if (!(p in posters)) {
           posters[p] = null;
-          api.videoPoster(p).then((f) => (posters[p] = api.fileSrc(f))).catch(() => {});
+          (photos.has(p) ? api.loupeSrc(p) : api.videoPoster(p)).then((f) => (posters[p] = api.fileSrc(f))).catch(() => {});
         }
-        if (!(p in strips) && !stripQueue.includes(p)) stripQueue.push(p);
+        if (!photos.has(p) && !(p in strips) && !stripQueue.includes(p)) stripQueue.push(p);
       }
     });
     void pumpStrips();
@@ -395,7 +411,7 @@
   });
   /** A file the window can't play as it is gets a playable copy, once. */
   async function makePlayable(path: string) {
-    if (making || gone.has(path) || bad[path] || urls[path] !== api.fileSrc(path)) return;
+    if (making || photos.has(path) || gone.has(path) || bad[path] || urls[path] !== api.fileSrc(path)) return;
     making = `Making a copy of ${baseName(path)} this window can play…`;
     try {
       urls[path] = api.fileSrc(await api.videoProxy(path));
@@ -407,12 +423,13 @@
     }
   }
 
-  let ref = $derived(edit.clips.map((c) => probes[c.path]).find((p) => p?.width));
-  const differs = (path: string) => (edit.clips.length > 1 || edit.covers.length ? difference(probes[path], ref) : null);
+  let ref = $derived(edit.clips.filter((c) => !c.still).map((c) => probes[c.path]).find((p) => p?.width));
+  const differs = (path: string) => (!photos.has(path) && edit.clips.length > 1 || edit.covers.length ? difference(probes[path], ref) : null);
 
   // ── bringing clips in ───────────────────────────────────────────────────
   /** Library clips as clips of the film: each in/out range marked there is a
-   *  piece of its own. Photos and missing files are counted, not lost quietly. */
+   *  piece of its own, a photo shows for a few seconds. Missing files are
+   *  counted, not lost quietly. */
   async function toClips(refs: ClipRef[]): Promise<{ made: Clip[]; res: AddResult }> {
     const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
@@ -421,14 +438,21 @@
     const usable = refs.filter((r) => {
       if (r.kind === "audio") return false; // addClips takes those
       if (r.missing) res.missing++;
-      else if (r.kind === "image" || r.kind === "raw") res.photos++;
-      else if (r.kind !== "video") res.other++;
+      else if (r.kind !== "video" && !isPhoto(r)) res.other++;
       else return true;
       return false;
     });
+    for (const r of usable) if (isPhoto(r)) photos.add(r.path);
     const infos = await Promise.all(usable.map((r) => probe(r.path)));
     const made: Clip[] = [];
     usable.forEach((r, i) => {
+      if (isPhoto(r)) {
+        const from = STILL_FILE / 2;
+        made.push({ id: newId(), path: r.path, name: r.name, inS: from, outS: from + STILL_S, duration: STILL_FILE, cropX: 0.5, cropY: 0.5, zoom: 1, look, volume: 1, still: true });
+        res.photos++;
+        res.paths.push(r.path);
+        return;
+      }
       const whole = Math.max(MIN_S, infos[i]?.duration || 1);
       let cuts = (r.ranges ?? [])
         .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, whole - MIN_S)), outS: Math.min(whole, Math.max(x.out_s, 0)) }))
@@ -441,6 +465,7 @@
     });
     return { made, res };
   }
+  const isPhoto = (r: ClipRef) => r.kind === "image" || r.kind === "raw";
   export async function addClips(refs: ClipRef[], at: DropPlace | null = null): Promise<AddResult> {
     const { made, res } = await toClips(refs);
     const ids = made.map((c) => c.id);
@@ -476,6 +501,7 @@
     return refs.flatMap((r) => {
       const mine = have.filter((c) => samePath(c.path, r.path));
       if (!mine.length) return [r];
+      if (isPhoto(r)) return [];
       const ranges = (r.ranges ?? []).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
       return ranges.length ? [{ ...r, ranges }] : [];
     });
@@ -690,7 +716,7 @@
       const c = (clip ?? cover)!;
       entries.push({ separator: true }, { label: "Use its look everywhere", icon: "◐", action: () => change(patch(edit, "all", { look: c.look })) });
       if (edit.shape !== "original") entries.push({ label: "Use its framing everywhere", icon: "⌗", action: () => change(patch(edit, "all", { cropX: c.cropX, cropY: c.cropY, zoom: c.zoom })) });
-      entries.push({ label: c.volume < 0.001 ? "Sound on" : "Sound off", icon: "♪", action: () => change(patch(edit, sel, { volume: c.volume < 0.001 ? 1 : 0 })) });
+      if (!c.still) entries.push({ label: c.volume < 0.001 ? "Sound on" : "Sound off", icon: "♪", action: () => change(patch(edit, sel, { volume: c.volume < 0.001 ? 1 : 0 })) });
     }
     if (gone.has(item.path)) entries.unshift({ label: "Find this file…", icon: "🔎", action: () => void findFile(item.path) }, { separator: true });
     entries.push(
@@ -860,7 +886,7 @@
     {#if empty}
       <div class="start">
         <strong>Bring in some clips</strong>
-        <p>In the library, select videos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste them here with <kbd>{MOD}V</kbd>, or drag them in. Parts you marked with <kbd>[</kbd> and <kbd>]</kbd> come in as pieces of their own.</p>
+        <p>In the library, select videos or photos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste them here with <kbd>{MOD}V</kbd>, or drag them in. Parts you marked with <kbd>[</kbd> and <kbd>]</kbd> come in as pieces of their own.</p>
         <span class="ways">
           <button class="go" onclick={() => toLibrary()}>Go to the library</button>
           {#if onsidebyside}<button class="soft" onclick={onsidebyside}>Put the two side by side</button>{/if}
@@ -886,7 +912,8 @@
         differs={current ? differs(current.path) : null}
         {waves}
         onlook={setLook}
-        onclip={(p, key) => change(patch(edit, reach, p), key && `${key}-${[...reach].join()}`)}
+        onclip={(p, key) => change(patch(edit, "drift" in p ? stillsOf(reach) : reach, p), key && `${key}-${[...reach].join()}`)}
+        onlasts={(s) => change([...stillsOf(reach)].reduce((e, id) => trim(e, id, "out", [...e.clips, ...e.covers].find((c) => c.id === id)!.inS + s), edit))}
         ontrim={(edge, v) => current && change(trim(edit, current.id, edge, v))}
         onhere={trimHere}
         onframing={() => current && change(patch(edit, "all", { cropX: current.cropX, cropY: current.cropY, zoom: current.zoom }))}

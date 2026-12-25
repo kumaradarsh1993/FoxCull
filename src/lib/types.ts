@@ -249,6 +249,9 @@ export interface EditClip {
   zoom: number;
   /** This clip's own look; null = the request's. */
   adjustments?: EditAdjustments | null;
+  /** A photo, shown from in_s to out_s; its zoom grows by zoom_per_s from
+   *  zoom_from_s seconds after it starts to (0 = it stands still). */
+  photo?: { zoom_from_s: number; zoom_per_s: number } | null;
 }
 
 /** One piece of sound in an export, at its place in the film. */

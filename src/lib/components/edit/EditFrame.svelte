@@ -5,7 +5,7 @@
   import { onMount, untrack } from "svelte";
   import { lookCss, needsSvg } from "$lib/edit/looks";
   import { Player } from "$lib/edit/player";
-  import type { Clip, Edit } from "$lib/edit/model";
+  import { driftAt, placeClips, placeCovers, type Clip, type Edit } from "$lib/edit/model";
   import { ZOOM } from "$lib/platform";
   import LookFilter from "./LookFilter.svelte";
 
@@ -54,15 +54,28 @@
   /** Which clip each element holds: the one shown now, and the last each showed. */
   let holds = $state<Record<number, string>>({});
   let shown = $derived(held.id ? (all.get(held.id) ?? null) : null);
+  /** Photos: the one on screen and those coming up, each its own picture. */
+  let photos = $state.raw<string[]>([]);
+  let now = $state(0);
+  /** How far a slowly zooming photo is in: 1 = not at all. */
+  let grown = $derived.by(() => {
+    if (!shown?.still || !shown.drift) return 1;
+    const at = [...placeCovers(edit), ...placeClips(edit)].find((p) => p.item.id === shown.id);
+    return at ? driftAt(shown, shown.inS + Math.max(0, Math.min(now, at.end) - at.start)) : 1;
+  });
 
   onMount(() => {
     const p = new Player(els, (path) => urls[path] ?? "", {
-      time: ontime,
+      time: (s) => {
+        now = s;
+        ontime(s);
+      },
       playing: onplaying,
       show: (slot, clip) => {
         if (clip) holds[slot] = clip.id;
         held = { slot, id: clip?.id ?? null };
       },
+      photos: (clips) => (photos = clips.map((c) => c.id)),
       size: (slot, w, h) => {
         if (w && h) natural[slot] = { w, h };
       },
@@ -110,7 +123,15 @@
     const slackY = Math.max(0, h - fh);
     return { left: -slackX * clip.cropX, top: -slackY * clip.cropY, w, h, slackX, slackY };
   }
-  const sizeOf = (slot: number, clip: Clip) => natural[slot] ?? sizes[clip.path] ?? { w: 16, h: 9 };
+  const sizeOf = (slot: number, clip: Clip) => (clip.still ? null : natural[slot]) ?? sizes[clip.path] ?? { w: 16, h: 9 };
+  /** The same as the export's: it grows about the point that stays put in the
+   *  crop; uncropped, it stays inside its own edges. */
+  function grow(clip: Clip, l: { left: number; top: number }) {
+    if (grown <= 1 || clip.id !== shown?.id) return "";
+    const by = `transform:scale(${grown});`;
+    if (crops) return `${by}transform-origin:${clip.cropX * frame.w - l.left}px ${clip.cropY * frame.h - l.top}px;`;
+    return `${by}clip-path:inset(${50 - 50 / grown}%);`;
+  }
 
   // ── moving it ───────────────────────────────────────────────────────────
   let drag = $state.raw<{ x: number; y: number; cropX: number; cropY: number; slackX: number; slackY: number; id: string; moved: boolean } | null>(null);
@@ -174,6 +195,14 @@
         style={l && clip ? `left:${l.left}px;top:${l.top}px;width:${l.w}px;height:${l.h}px;filter:${lookCss(clip.look.adj, `film-look-${i}`) || "none"}` : ""}
       ></video>
     {/each}
+    {#each photos as id (id)}
+      {@const clip = all.get(id)}
+      {#if clip && urls[clip.path]}
+        {@const l = lay(clip, sizeOf(0, clip))}
+        {#if needsSvg(clip.look.adj)}<LookFilter id="film-look-{id}" adj={clip.look.adj} />{/if}
+        <img src={urls[clip.path]} alt="" decoding="sync" draggable="false" class:up={held.id === id} style="left:{l.left}px;top:{l.top}px;width:{l.w}px;height:{l.h}px;filter:{lookCss(clip.look.adj, `film-look-${id}`) || "none"};{grow(clip, l)}" />
+      {/if}
+    {/each}
     {#if moving}<div class="mask" aria-hidden="true"><i></i><i></i><b></b><b></b></div>{/if}
   </div>
   {#if gone || busy}
@@ -199,14 +228,15 @@
   .frame.crops { cursor: grab; }
   /* While the picture is being moved, what the crop leaves out shows too. */
   .frame.moving { cursor: grabbing; overflow: visible; }
-  video {
+  video, img {
     position: absolute;
     display: block;
     object-fit: fill;
     visibility: hidden;
     pointer-events: none;
   }
-  video.up { visibility: visible; }
+  video.up, img.up { visibility: visible; }
+  img { max-width: none; }
   .mask {
     position: absolute;
     inset: 0;

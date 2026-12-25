@@ -3,7 +3,7 @@
   // shows at once in the film; nothing has an "apply".
   import type { BeatInfo, EditAdjustments, MediaProbe } from "$lib/types";
   import { LOOKS, LOOK_GROUPS, lookCss, lookOf, needsSvg, type LookId } from "$lib/edit/looks";
-  import { NEUTRAL, PLAIN, isPlain, lengthOf, type Clip, type Edit, type Look, type Song } from "$lib/edit/model";
+  import { NEUTRAL, PLAIN, STILL_FILE, isPlain, lengthOf, type Clip, type Edit, type Look, type Song } from "$lib/edit/model";
   import LookFilter from "./LookFilter.svelte";
 
   type Tab = "look" | "clip" | "sound";
@@ -22,6 +22,7 @@
     onlook,
     onclip,
     ontrim,
+    onlasts,
     onhere,
     onframing,
     onclips,
@@ -45,8 +46,10 @@
     differs: string | null;
     waves: Record<string, BeatInfo | null>;
     onlook: (l: Look, key: string) => void;
-    onclip: (p: Partial<Pick<Clip, "cropX" | "cropY" | "zoom" | "volume">>, key: string) => void;
+    onclip: (p: Partial<Pick<Clip, "cropX" | "cropY" | "zoom" | "volume" | "drift">>, key: string) => void;
     ontrim: (edge: "in" | "out", v: number) => void;
+    /** A photo shows this long (every selected one). */
+    onlasts: (s: number) => void;
     /** Start or end the clip at the playhead. */
     onhere: (edge: "in" | "out") => void;
     /** Give every clip this one's framing. */
@@ -81,7 +84,7 @@
   const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const pct = (v: number) => `${Math.round(v * 100)}%`;
   let facts = $derived(
-    probe ? [probe.width ? `${probe.width}×${probe.height}` : null, probe.fps ? `${Math.round(probe.fps)} fps` : null, probe.codec, probe.hdr ? "HDR" : null, probe.audio === false ? "no sound" : null].filter(Boolean).join(" · ") : "",
+    clip?.still ? (probe?.width ? "Photo" : "") : probe ? [probe.width ? `${probe.width}×${probe.height}` : null, probe.fps ? `${Math.round(probe.fps)} fps` : null, probe.codec, probe.hdr ? "HDR" : null, probe.audio === false ? "no sound" : null].filter(Boolean).join(" · ") : "",
   );
 </script>
 
@@ -127,11 +130,18 @@
       {#if clip}
         <div class="card">
           <span class="pic" style={poster ? `background-image:url("${poster}")` : ""}></span>
-          <span class="txt"><strong title={clip.path}>{clip.name}</strong><span>{lengthOf(clip).toFixed(1)} s of {clock(clip.duration)}{isCover ? " · cover" : ""}</span></span>
+          <span class="txt"><strong title={clip.path}>{clip.name}</strong><span>{lengthOf(clip).toFixed(1)} s{clip.still ? "" : ` of ${clock(clip.duration)}`}{isCover ? " · cover" : ""}</span></span>
         </div>
         {#if facts}<p class="note">{facts}</p>{/if}
         {#if differs}<p class="note warn">Differs from the rest: {differs}. The export fits it in.</p>{/if}
 
+        {#if clip.still}
+        <div class="head"><h3>Time</h3></div>
+        <div class="cut">
+          <label><span>Shows for (seconds)</span><input type="number" min="0.1" max={STILL_FILE / 2} step="0.5" value={+lengthOf(clip).toFixed(2)} onchange={(e) => num(e) > 0 && onlasts(num(e))} /></label>
+        </div>
+        <label class="tick"><input type="checkbox" checked={!!clip.drift} onchange={(e) => onclip({ drift: (e.currentTarget as HTMLInputElement).checked }, "")} /> Zoom in slowly while it shows</label>
+        {:else}
         <div class="head"><h3>Cut</h3></div>
         <div class="cut">
           <label><span>Starts at</span><input type="number" min="0" step="0.1" value={clip.inS.toFixed(2)} onchange={(e) => ontrim("in", num(e))} /></label>
@@ -139,6 +149,7 @@
           <button class="soft" onclick={() => onhere("in")} title="Drop what comes before the playhead">Start here <kbd>[</kbd></button>
           <button class="soft" onclick={() => onhere("out")} title="Drop what comes after the playhead">End here <kbd>]</kbd></button>
         </div>
+        {/if}
 
         <div class="head"><h3>Framing</h3>
           {#if crops}<button class="link" disabled={clip.cropX === 0.5 && clip.cropY === 0.5 && clip.zoom === 1} onclick={() => onclip({ cropX: 0.5, cropY: 0.5, zoom: 1 }, "")}>Reset</button>{/if}
@@ -153,12 +164,14 @@
           <p class="note">In "Original" the whole picture shows. Pick a shape at the top to crop or zoom.</p>
         {/if}
 
+        {#if !clip.still}
         <div class="head"><h3>Its sound</h3></div>
         {#if probe?.audio === false}
           <p class="note">This clip was filmed without sound.</p>
         {:else}
           <label class="row"><span>Volume <em>{clip.volume < 0.001 ? "off" : pct(clip.volume)}</em></span><input type="range" min="0" max="1" step="0.01" value={clip.volume} oninput={(e) => onclip({ volume: num(e) }, "vol")} ondblclick={() => onclip({ volume: 1 }, "")} /></label>
           {#if isCover}<p class="note">A cover is silent until you raise this: the film's own sound goes on under it.</p>{/if}
+        {/if}
         {/if}
       {:else}
         <p class="note">Bring in a clip and its cut, framing and sound are here.</p>
@@ -232,6 +245,7 @@
   .card .pic { flex: none; width: 76px; aspect-ratio: 16 / 10; border-radius: 7px; background: var(--bg-elev) center / cover; }
   .card .txt { display: flex; flex-direction: column; min-width: 0; gap: 2px; color: var(--text-faint); font-size: var(--fs-sm); }
   .card strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--fs-md); font-weight: var(--fw-semibold); }
+  .cut + .tick { margin-top: 10px; }
   .cut { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .cut label { display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--text-dim); font-size: var(--fs-sm); }
   .cut input { width: 100%; height: 30px; padding: 0 8px; color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); font-variant-numeric: tabular-nums; }

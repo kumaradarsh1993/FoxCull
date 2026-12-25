@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod edit_screens;
 mod exports;
+mod film_photos;
 mod films;
 mod log;
 mod media;
