@@ -6,11 +6,14 @@
 // Three lifetimes, because not everything deserves the same attention:
 //   * quiet housekeeping (thumbnails, capture dates, folder scans) shows while
 //     it runs and disappears 2 s after it ends;
-//   * real work the owner started (a move, a merge, an export) lands in a
-//     Recent list when it ends, with its result and follow-up actions
-//     ("Show in folder"), and stays until cleared or 15 minutes old;
-//   * failures stay in Recent until dismissed, so a failed move can't scroll
-//     past unseen.
+//   * real work the owner started (a move, a merge, an export) is kept under
+//     Finished when it ends, with its result and follow-up actions
+//     ("Show in folder"), until cleared or 15 minutes old;
+//   * failures stay until dismissed, and stay in view until they are read.
+//
+// Every report of a job is a sign of life. One that gives none for a while is
+// said to stand still, with Stop and Try again, instead of a bar that waits for
+// ever (`stalledFor`). See docs/design/activity.md.
 
 import { listen } from "@tauri-apps/api/event";
 
@@ -55,8 +58,16 @@ export interface Job {
   cancellable: boolean;
   /** Waiting its turn (a move queued behind another): no progress bar yet. */
   queued?: boolean;
-  /** Paused by the owner (a merge): no progress, no time left. */
+  /** Paused by the owner: no progress, no time left. */
   paused?: boolean;
+  /** How far exactly, 0 to 1, when `done` counts in whole percents. */
+  exact?: number;
+  /** When it last gave a sign of life. */
+  moved: number;
+  /** Stop was pressed then; it hasn't ended yet. */
+  stopping?: number;
+  /** A failure the owner has seen. */
+  read?: boolean;
   /** The file a finished job made (offers "Show in folder"). */
   path?: string;
   actions: JobAction[];
@@ -77,6 +88,16 @@ interface ActivityEvent {
   cancellable?: boolean;
   paused?: boolean;
   path?: string;
+  exact?: number;
+}
+
+/** What FoxCull tells the system about its work: whether to stay awake and to
+ *  ask before closing, and how full the bar on the taskbar is. */
+export interface WorkReport {
+  jobs: string[];
+  done?: number;
+  paused: boolean;
+  trouble: boolean;
 }
 
 const QUIET_LINGER_MS = 2000;
@@ -89,11 +110,21 @@ export const FRESH_MS = 6000;
 // ETA estimation: a sliding TIME window of progress samples per job (the last
 // 8 s, so a copy that slows on a fragmented file adapts), and how much history
 // a job needs before we show a time at all (a number from half a second of
-// data whipsaws; no ETA is better than a wrong one). A count-based window
-// (16 samples) never qualified once the backend reported every 150 ms.
+// data whipsaws; no ETA is better than a wrong one). A job that reports seldom,
+// one photo every five seconds, keeps its last few samples however old.
 const ETA_WINDOW_MS = 8000;
+const ETA_KEEP_SAMPLES = 6;
 const ETA_MIN_SPAN_MS = 2500;
 const ETA_MIN_SAMPLES = 3;
+
+/** Without a sign of life for this long, a job is said to stand still. Twice the
+ *  longest silence measured in healthy work of its kind, and at least a minute:
+ *  see "How long is too long" in docs/design/activity.md. */
+const STALL_MS: Partial<Record<JobKind, number>> = { thumbs: 60_000, dates: 60_000 };
+const STALL_DEFAULT_MS = 120_000;
+/** Longer between two ticks of the clock: the computer slept. (A minimised
+ *  window's clock ticks once a minute.) */
+const SLEPT_MS = 90_000;
 
 /** "~2m 40s" / "~45s" / "~1h 12m" — the tilde says estimate, always. */
 export function fmtEta(seconds: number): string {
@@ -198,6 +229,8 @@ export interface StartOpts {
   cancel?: () => void;
   actions?: JobAction[];
   queued?: boolean;
+  /** Does what is left of it once more: offered when it fails or stands still. */
+  again?: () => void;
 }
 
 class ActivityStore {
@@ -211,6 +244,13 @@ class ActivityStore {
   // Kept out of $state (reads happen during renders the jobs update drives).
   private samples = new Map<string, { t: number; done: number }[]>();
   private ticker: ReturnType<typeof setInterval> | null = null;
+  private ticked = 0;
+  private agains = new Map<string, () => void>();
+  /** Jobs to start again as soon as their Stop has gone through. */
+  private restart = new Set<string>();
+  /** Set by the library window: takes what the system should know. */
+  report: ((w: WorkReport) => void) | null = null;
+  private reported = "";
 
   list = $derived(Object.values(this.jobs).sort((a, b) => a.started - b.started));
   running = $derived(this.list.filter((j) => j.state === "running"));
@@ -222,7 +262,10 @@ class ActivityStore {
       .filter((j) => j.state !== "running" && !j.quiet)
       .sort((a, b) => (b.ended ?? 0) - (a.ended ?? 0)),
   );
-  problems = $derived(this.recent.filter((j) => j.state === "error").length);
+  failed = $derived(this.recent.filter((j) => j.state === "error"));
+  finished = $derived(this.recent.filter((j) => j.state !== "error"));
+  /** Failures nobody has looked at yet, newest first. */
+  unread = $derived(this.failed.filter((j) => !j.read));
 
   /** Extra actions per job from whoever knows about it (the library adds a
    *  merge's Pause/Resume and "Show merge window"), plus "Show in folder" for
@@ -235,6 +278,9 @@ class ActivityStore {
   }
   actionsOf(j: Job): JobAction[] {
     const out = [...j.actions, ...this.providers.flatMap((p) => p(j))];
+    if (this.agains.has(j.id) && !j.stopping && (j.state === "error" || this.stalledFor(j) > 0)) {
+      out.unshift({ label: "Try again", run: () => this.tryAgain(j.id) });
+    }
     if (j.state === "done" && j.path && !out.some((a) => a.label === "Show in folder")) {
       const path = j.path;
       out.unshift({ label: "Show in folder", run: () => void import("$lib/api").then(({ api }) => api.reveal(path)) });
@@ -250,7 +296,23 @@ class ActivityStore {
     const j = this.jobs[id];
     if (!j || j.state !== "running" || j.paused || j.total <= 0 || j.done <= 0) return NaN;
     const r = this.rate(id);
-    return r > 0 ? (j.total - j.done) / r : NaN;
+    if (!(r > 0) || j.stopping || this.stalledFor(j) > 0) return NaN;
+    // Counted from the last report, so it goes down between two of them.
+    const s = this.samples.get(id)!;
+    return Math.max(1, (j.total - this.exactly(j)) / r - (Date.now() - s[s.length - 1].t) / 1000);
+  }
+
+  /** `done`, with its decimals. */
+  private exactly(j: Job): number {
+    return j.exact !== undefined && j.unit !== "bytes" ? j.exact * j.total : j.done;
+  }
+
+  /** How long a running job has stood still, in ms. 0 = it moves, waits its
+   *  turn, or is paused. */
+  stalledFor(j: Job): number {
+    if (j.state !== "running" || j.paused || j.queued) return 0;
+    const still = Date.now() - j.moved;
+    return still >= (STALL_MS[j.kind] ?? STALL_DEFAULT_MS) ? still : 0;
   }
 
   /** Units per second over the sample window (bytes/s for a copy). 0 = unknown. */
@@ -299,7 +361,10 @@ class ActivityStore {
       actions: prev?.actions ?? [],
       queued: false,
       paused: !!e.paused,
+      exact: e.exact,
       path: e.path ?? prev?.path,
+      moved: Date.now(),
+      stopping: e.state === "running" && prev?.state === "running" ? prev.stopping : undefined,
       started: prev && prev.state === "running" ? prev.started : Date.now(),
     });
   }
@@ -309,14 +374,16 @@ class ActivityStore {
     // Feed the rate window. A job that restarts (done went backwards) resets it.
     if (j.state === "running" && j.total > 0) {
       let s = this.samples.get(j.id);
-      if (!s || (s.length && s[s.length - 1].done > j.done)) {
+      const done = this.exactly(j);
+      // Time spent paused is no measure of its speed.
+      if (!s || j.paused || (s.length && s[s.length - 1].done > done)) {
         s = [];
         this.samples.set(j.id, s);
       }
-      if (!s.length || s[s.length - 1].done !== j.done) {
+      if (!s.length || s[s.length - 1].done !== done) {
         const t = Date.now();
-        s.push({ t, done: j.done });
-        while (s.length > 2 && t - s[1].t > ETA_WINDOW_MS) s.shift();
+        s.push({ t, done });
+        while (s.length > ETA_KEEP_SAMPLES && t - s[1].t > ETA_WINDOW_MS) s.shift();
         if (s.length > 400) s.shift();
       }
     } else if (j.state !== "running") {
@@ -332,6 +399,8 @@ class ActivityStore {
     this.reapers.delete(j.id);
     if (j.state !== "running") {
       this.cancels.delete(j.id);
+      if (j.state === "done") this.agains.delete(j.id);
+      if (this.restart.delete(j.id)) setTimeout(() => this.runAgain(j.id));
       if (j.quiet) {
         const wait = j.state === "error" ? QUIET_ERROR_MS : QUIET_LINGER_MS;
         this.reapers.set(
@@ -346,6 +415,24 @@ class ActivityStore {
       }
     }
     this.syncTicker();
+    this.tell();
+  }
+
+  /** Pass on what runs, when that changed: names, whole percents, trouble. */
+  private tell() {
+    if (!this.report) return;
+    const work = Object.values(this.jobs).filter((j) => j.state === "running" && !j.quiet);
+    const known = work.filter((j) => j.total > 0);
+    const w: WorkReport = {
+      jobs: work.map((j) => j.label),
+      done: known.length ? Math.round((known.reduce((a, j) => a + Math.min(1, this.exactly(j) / j.total), 0) / known.length) * 100) / 100 : undefined,
+      paused: work.length > 0 && work.every((j) => j.paused),
+      trouble: Object.values(this.jobs).some((j) => j.state === "error" && !j.quiet && !j.read),
+    };
+    const key = JSON.stringify(w);
+    if (key === this.reported) return;
+    this.reported = key;
+    this.report(w);
   }
 
   private trimRecent() {
@@ -354,9 +441,9 @@ class ActivityStore {
       .filter((j) => j.state !== "running" && !j.quiet)
       .sort((a, b) => (b.ended ?? 0) - (a.ended ?? 0));
     done.forEach((j, i) => {
-      // Errors stay until dismissed; successes age out.
-      const old = j.state !== "error" && now - (j.ended ?? now) > RECENT_MAX_AGE_MS;
-      if (old || i >= RECENT_MAX) delete this.jobs[j.id];
+      // Failures stay until dismissed; the rest ages out.
+      if (j.state === "error") return;
+      if (i >= RECENT_MAX || now - (j.ended ?? now) > RECENT_MAX_AGE_MS) this.forget(j.id);
     });
   }
 
@@ -364,7 +451,15 @@ class ActivityStore {
   private syncTicker() {
     const busy = Object.values(this.jobs).some((j) => j.state === "running" || Date.now() - (j.ended ?? 0) < FRESH_MS + 1000);
     if (busy && !this.ticker) {
+      this.ticked = Date.now();
       this.ticker = setInterval(() => {
+        // While the computer slept nothing could move; that is not standing still.
+        const gap = Date.now() - this.ticked;
+        this.ticked += gap;
+        if (gap > SLEPT_MS) {
+          for (const j of Object.values(this.jobs)) if (j.state === "running") j.moved += gap;
+          this.samples.clear();
+        }
         this.tick++;
         this.trimRecent();
         this.syncTicker();
@@ -381,6 +476,8 @@ class ActivityStore {
     const c = classify(id);
     if (o.cancel) this.cancels.set(id, o.cancel);
     else this.cancels.delete(id);
+    if (o.again) this.agains.set(id, o.again);
+    else this.agains.delete(id);
     this.samples.delete(id);
     this.put({
       id,
@@ -395,6 +492,7 @@ class ActivityStore {
       cancellable: !!o.cancel,
       actions: o.actions ?? [],
       queued: o.queued,
+      moved: Date.now(),
       started: Date.now(),
     });
   }
@@ -402,7 +500,7 @@ class ActivityStore {
   update(id: string, patch: Partial<Pick<Job, "label" | "detail" | "done" | "total" | "unit" | "actions" | "queued">>) {
     const j = this.jobs[id];
     if (!j) return;
-    this.put({ ...j, ...patch });
+    this.put({ ...j, ...patch, moved: Date.now() });
   }
 
   /** End a job: "done" by default. Its label/detail/actions can be rewritten
@@ -425,8 +523,31 @@ class ActivityStore {
       quiet: j?.quiet ?? c.quiet,
       cancellable: false,
       actions: patch.actions ?? j?.actions ?? [],
+      path: j?.path,
+      moved: Date.now(),
       started: j?.started ?? Date.now(),
     });
+  }
+
+  /** What "Try again" does for a job, running or failed. */
+  setAgain(id: string, run: () => void) {
+    this.agains.set(id, run);
+  }
+
+  /** A failed job starts again at once; one that stands still is stopped first. */
+  tryAgain(id: string) {
+    const j = this.jobs[id];
+    if (!j) return;
+    if (j.state === "running") {
+      this.restart.add(id);
+      this.cancel(id);
+    } else this.runAgain(id);
+  }
+  private runAgain(id: string) {
+    const run = this.agains.get(id);
+    if (!run) return;
+    this.dismiss(id);
+    run();
   }
 
   /** Attach follow-up actions to a job, running or finished. */
@@ -447,14 +568,33 @@ class ActivityStore {
     if (f) f();
     else void import("$lib/api").then(({ api }) => api.cancelJob(id));
     const j = this.jobs[id];
-    if (j && j.state === "running") this.jobs[id] = { ...j, detail: "Stopping…", cancellable: false };
+    if (j && j.state === "running") this.jobs[id] = { ...j, stopping: Date.now(), cancellable: false };
+  }
+
+  /** Pause a job that can be paused, or let it go on. */
+  pause(id: string, paused: boolean) {
+    const j = this.jobs[id];
+    if (!j || j.state !== "running") return;
+    void import("$lib/api").then(({ api }) => api.pauseJob(id, paused));
+    this.put({ ...j, paused, moved: Date.now() });
   }
 
   dismiss(id: string) {
     const r = this.reapers.get(id);
     if (r) clearTimeout(r);
     this.reapers.delete(id);
-    if (this.jobs[id]?.state !== "running") delete this.jobs[id];
+    if (this.jobs[id]?.state !== "running") this.forget(id);
+    this.tell();
+  }
+  private forget(id: string) {
+    delete this.jobs[id];
+    this.agains.delete(id);
+  }
+
+  /** The failures on screen have been looked at. */
+  markRead() {
+    for (const j of Object.values(this.jobs)) if (j.state === "error" && !j.read) j.read = true;
+    this.tell();
   }
 
   clearFinished() {
@@ -497,6 +637,7 @@ class ActivityStore {
       quiet: j?.quiet ?? c.quiet,
       cancellable: false,
       actions: j?.actions ?? [],
+      moved: Date.now(),
       started: j?.started ?? Date.now(),
     });
   }

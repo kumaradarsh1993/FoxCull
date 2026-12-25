@@ -278,10 +278,12 @@ static PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// reporting progress (0.0..=1.0) via `on_progress`. Writes to a `.part` file
 /// and renames on success so a crash never leaves a half-written proxy that
 /// would later "play" as truncated. Serialized process-wide.
+/// `job`: the job it works for, so that its Stop reaches it.
 pub fn ensure_proxy(
     cache_dir: &Path,
     ffmpeg: Option<&Path>,
     src: &Path,
+    job: &str,
     mut on_progress: impl FnMut(f64),
 ) -> Result<PathBuf, String> {
     let out = proxy_path(cache_dir, src);
@@ -328,7 +330,7 @@ pub fn ensure_proxy(
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Quitting FoxCull ends it and removes the half-made file.
-    let running = crate::procs::register(&child, Some(&part), "proxy:");
+    let running = crate::procs::register(&child, Some(&part), job);
     if let Some(stdout) = child.stdout.take() {
         use std::io::BufRead;
         // ffmpeg's -progress stream is `key=value` lines; out_time_us tracks the

@@ -5,7 +5,8 @@
 //!   NtSuspendProcess/NtResumeProcess on Windows). Its files stay open and it
 //!   carries on exactly where it was. A convert-merge runs one ffmpeg per clip,
 //!   so the paused state is kept per job too: a part that starts while paused is
-//!   suspended the moment it's registered.
+//!   suspended the moment it's registered. Jobs that are FoxCull's own code (a
+//!   copy, a photo export) wait in `hold` between two pieces of work.
 //! - **Quit**: a child process outlives its parent, so quitting FoxCull used to
 //!   leave ffmpeg working for nobody. On exit every child is killed and what it
 //!   was writing removed, along with scratch paths (a convert-merge's work
@@ -42,6 +43,8 @@ extern "system" {
 #[cfg(windows)]
 extern "system" {
     fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+    fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut u64) -> i32;
+    fn GetProcessTimes(process: *mut std::ffi::c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
 }
 
 impl Proc {
@@ -77,6 +80,23 @@ impl Proc {
         {
             unsafe { NtResumeProcess(self.handle as *mut std::ffi::c_void) >= 0 }
         }
+    }
+
+    fn work(self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            let (mut io, mut t) = ([0u64; 6], [0u64; 4]);
+            let h = self.handle as *mut std::ffi::c_void;
+            // SAFETY: an open handle, and room for IO_COUNTERS and four FILETIMEs.
+            let ok = unsafe {
+                GetProcessIoCounters(h, io.as_mut_ptr()) != 0
+                    && GetProcessTimes(h, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) != 0
+            };
+            // Bytes moved, and hundredths of a second of kernel and user time.
+            ok.then(|| io[3].wrapping_add(io[4]).wrapping_add((t[2] + t[3]) / 100_000))
+        }
+        #[cfg(not(windows))]
+        None
     }
 
     fn kill(self) {
@@ -148,11 +168,30 @@ pub fn kill(id: u64) {
     }
 }
 
+/// Stop whatever runs for `job`. False when nothing does.
+pub fn kill_job(job: &str) -> bool {
+    let map = RUNNING.lock();
+    let mut any = false;
+    for e in map.values().filter(|e| !job.is_empty() && e.job == job) {
+        e.proc.kill();
+        any = true;
+    }
+    any
+}
+
 pub fn unregister(id: u64) {
     let gone = RUNNING.lock().remove(&id);
     if let Some(p) = gone.and_then(|e| e.partial) {
         journal::remove(&p);
     }
+}
+
+/// How much work a child has done so far: bytes read and written, and time on
+/// the processor. A number that stands still means it does nothing at all,
+/// which its own progress lines don't tell (ffmpeg says nothing for minutes
+/// while it finishes a large file). `None`: this system doesn't say.
+pub fn work_of(id: u64) -> Option<u64> {
+    RUNNING.lock().get(&id).and_then(|e| e.proc.work())
 }
 
 /// Pause or resume a job. Returns whether anything changed.
@@ -171,6 +210,14 @@ pub fn set_paused(job: &str, on: bool) -> bool {
 
 pub fn paused(job: &str) -> bool {
     PAUSED.lock().contains(job)
+}
+
+/// Between two pieces of work: wait here while the job is paused. A Stop, or
+/// FoxCull quitting, ends the wait.
+pub fn hold(job: &str, stop: &AtomicBool) {
+    while paused(job) && !stop.load(Ordering::SeqCst) && !quitting() {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
 }
 
 /// A path to remove if FoxCull quits before it's finished with it.

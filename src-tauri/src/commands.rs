@@ -339,6 +339,11 @@ pub struct Activity {
     /// The file a finished job made ("Show in folder").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// How far exactly, 0 to 1, for a job whose `done` counts in whole percents:
+    /// one of an hour moves by one percent in half a minute, too seldom to tell
+    /// the time left or that it still moves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<f64>,
 }
 
 fn emit_activity(app: &AppHandle, id: &str, label: &str, done: u64, total: u64, state: &str) {
@@ -383,9 +388,19 @@ pub(crate) fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
 /// Stop a running job (a move, a merge). Returns false when nothing by that id
 /// is running any more.
 #[tauri::command]
-pub fn cancel_job(id: String) -> bool {
+pub fn cancel_job(state: State<'_, AppState>, id: String) -> bool {
     if id == "edit-export" {
+        crate::procs::set_paused(&id, false);
         return crate::exports::stop(None);
+    }
+    // Housekeeping that a newer folder ends the same way.
+    if id.starts_with("warm:") {
+        state.warm_gen.fetch_add(1, Ordering::SeqCst);
+        return true;
+    }
+    if id.starts_with("strip:") || id.starts_with("scrub:") {
+        cancel_all_sprites();
+        return true;
     }
     let found = match JOB_CANCELS.lock().get(&id) {
         Some(flag) => {
@@ -394,12 +409,10 @@ pub fn cancel_job(id: String) -> bool {
         }
         None => false,
     };
-    // A paused merge's ffmpeg writes nothing, so its watcher would never get
-    // to see the stop flag: let it run again to be stopped.
-    if id == "merge" {
-        crate::procs::set_paused("merge", false);
-    }
-    found
+    // A paused ffmpeg writes nothing, so its watcher would never get to see the
+    // stop flag: let it run again to be stopped.
+    crate::procs::set_paused(&id, false);
+    found || crate::procs::kill_job(&id)
 }
 
 /// Seconds since the Unix epoch.
@@ -707,7 +720,7 @@ pub fn set_library_root(
 ) -> Result<LibraryInfo, String> {
     let p = PathBuf::from(&root);
     if !p.is_dir() {
-        return Err(format!("not a directory: {root}"));
+        return Err("it isn't connected".into());
     }
     let drive = drive_root(&root);
     let lib = resolve_library(&state.data_root, &drive);
@@ -1615,28 +1628,35 @@ pub async fn list_folder_media(
         // `Cell` because the walker takes a `Fn`, not a `FnMut`.
         let last_tick = std::cell::Cell::new(Instant::now());
         let announced = std::cell::Cell::new(false);
+        let stop = job_token("scan-folder");
         for walk_dir in &walk_dirs {
             collect_cancellable(walk_dir, recursive, &mut out, &|found| {
-                if gen_handle.load(Ordering::SeqCst) != my_gen {
+                if gen_handle.load(Ordering::SeqCst) != my_gen || stop.load(Ordering::SeqCst) {
                     return true;
                 }
                 if last_tick.get().elapsed().as_millis() >= 400 {
                     last_tick.set(Instant::now());
                     announced.set(true);
-                    emit_activity(
+                    emit_job(
                         &app_for_walk,
-                        "scan-folder",
-                        &format!("{label_for_walk} — {found} files"),
-                        0,
-                        0, // indeterminate: the total is unknowable until we finish
-                        "running",
+                        Activity {
+                            id: "scan-folder".into(),
+                            label: label_for_walk.clone(),
+                            state: "running".into(), // no total: unknowable until it is done
+                            detail: Some(format!("{found} photos and videos so far")),
+                            cancellable: true,
+                            ..Default::default()
+                        },
                     );
                 }
                 false
             });
         }
+        job_finished("scan-folder", &stop);
         if announced.get() {
-            emit_activity(&app_for_walk, "scan-folder", &label_for_walk, 1, 1, "done");
+            let state = if stop.load(Ordering::SeqCst) { "cancelled" } else { "done" };
+            let detail = (state == "cancelled").then(|| format!("Showing the {} files found so far", out.len()));
+            emit_job(&app_for_walk, Activity { id: "scan-folder".into(), label: label_for_walk.clone(), done: 1, total: 1, state: state.into(), detail, ..Default::default() });
         }
         out
     })
@@ -3011,7 +3031,7 @@ pub fn disk_free(path: String) -> Result<u64, String> {
     fs4::available_space(&dir).map_err(|e| e.to_string())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeRequest {
     /// Clips in the order they should play.
@@ -3209,6 +3229,16 @@ pub fn merge_status() -> MergeStatus {
     m
 }
 
+/// The merge that was asked for last, for "Try again".
+static LAST_MERGE: Mutex<Option<MergeRequest>> = Mutex::new(None);
+
+/// Do the last merge again, after one that failed or got stuck.
+#[tauri::command]
+pub async fn merge_again(app: AppHandle, state: State<'_, AppState>) -> Result<MergeOutcome, String> {
+    let req = LAST_MERGE.lock().clone().ok_or("there is no merge to do again")?;
+    merge_videos(app, state, req).await
+}
+
 /// Pause or resume the running merge (its ffmpeg is suspended in place).
 #[tauri::command]
 pub fn merge_pause(app: AppHandle, paused: bool) -> Result<MergeStatus, String> {
@@ -3398,6 +3428,7 @@ pub async fn merge_videos(
     }
     let flag = job_token("merge");
     crate::procs::set_paused("merge", false);
+    *LAST_MERGE.lock() = Some(req.clone());
     let in_bytes: u64 = out_estimate;
     let segments = items.iter().filter(|it| it.cut.is_some()).count();
     let label = {
@@ -4613,13 +4644,21 @@ pub async fn export_video_segments(
     tauri::async_runtime::spawn_blocking(move || {
         let total = segments.len() as u64;
         let label = format!("Exporting {total} subclip{}", if total == 1 { "" } else { "s" });
-        emit_activity(&app, "subclips", &label, 0, total, "running");
+        let tell = |done: u64, state: &str, detail: Option<String>| {
+            emit_job(&app, Activity { id: "subclips".into(), label: label.clone(), done, total, state: state.into(), detail, cancellable: state == "running", ..Default::default() });
+        };
+        let stop = job_token("subclips");
+        tell(0, "running", None);
         let mut out = SegmentExportOutcome {
             exported: Vec::new(),
             failed: Vec::new(),
             errors: Vec::new(),
         };
         for (i, segment) in segments.iter().enumerate() {
+            crate::procs::hold("subclips", &stop);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             let dest = subclip_output_path(&src, i + 1);
             let part = crate::exports::part_path(&dest);
             crate::procs::scratch_add(&part);
@@ -4635,22 +4674,14 @@ pub async fn export_video_segments(
                     out.errors.push(e);
                 }
             }
-            emit_activity(&app, "subclips", &label, i as u64 + 1, total, "running");
+            tell(i as u64 + 1, "running", None);
         }
-        match out.errors.first() {
-            None => emit_activity(&app, "subclips", &label, total, total, "done"),
-            Some(why) => emit_job(
-                &app,
-                Activity {
-                    id: "subclips".into(),
-                    label: format!("{} of {total} subclips couldn't be saved", out.failed.len()),
-                    done: total,
-                    total,
-                    state: "error".into(),
-                    detail: Some(why.clone()),
-                    ..Default::default()
-                },
-            ),
+        job_finished("subclips", &stop);
+        crate::procs::set_paused("subclips", false);
+        match (stop.load(Ordering::SeqCst), out.errors.first()) {
+            (true, _) => tell(0, "cancelled", Some(format!("{} of {total} were saved before that", out.exported.len()))),
+            (_, Some(e)) => emit_job(&app, Activity { id: "subclips".into(), label: format!("{} of {total} subclips couldn't be saved", out.failed.len()), done: total, total, state: "error".into(), detail: Some(e.clone()), ..Default::default() }),
+            _ => tell(total, "done", None),
         }
         Ok(out)
     })
@@ -4956,6 +4987,7 @@ fn run_ffmpeg(mut cmd: Command) -> Result<(), String> {
 pub const EXPORT_CANCELLED: &str = "export cancelled";
 
 /// Progress + cancellation context for a watched export run.
+#[derive(Clone)]
 struct ExportWatch {
     app: AppHandle,
     /// Activity id the run reports under: "edit-export" or "merge".
@@ -4984,11 +5016,13 @@ impl ExportWatch {
             || crate::procs::quitting()
     }
     fn emit(&self, pct: u64, state: &str) {
-        self.emit_with(pct, state, 0);
+        self.emit_with(pct as f64, state, 0);
     }
-    /// `written`: bytes ffmpeg has written so far (its `total_size`), 0 if unknown.
-    fn emit_with(&self, pct: u64, state: &str, written: u64) {
-        let paused = self.job == "merge" && state == "running" && crate::procs::paused("merge");
+    /// `at`: percent of the whole job. `written`: bytes ffmpeg has written so far
+    /// (its `total_size`), 0 if unknown.
+    fn emit_with(&self, at: f64, state: &str, written: u64) {
+        let pct = at as u64;
+        let paused = state == "running" && crate::procs::paused(self.job);
         let detail = if paused {
             Some("Paused".to_string())
         } else if self.expect_bytes > 0 && written > 0 && state == "running" {
@@ -5011,10 +5045,10 @@ impl ExportWatch {
                 total: 100,
                 state: state.to_string(),
                 detail: detail.clone(),
-                unit: None,
                 cancellable: state == "running",
                 paused,
-                path: None,
+                exact: Some(at / 100.0),
+                ..Default::default()
             },
         );
         if self.job == "merge" && state == "running" {
@@ -5071,12 +5105,26 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
     // Stop works at once, also while ffmpeg says nothing: a drive that went
     // away can hold it for a minute.
     let over = Arc::new(AtomicBool::new(false));
-    if let Some(stop) = w.flag.clone() {
-        let over = over.clone();
+    // All frames are in: ffmpeg now finishes the file (for a large one it moves
+    // the index to the front, minutes of copying) and says nothing about it.
+    let last_bit = Arc::new(AtomicBool::new(false));
+    {
+        let (over, last_bit, w) = (over.clone(), last_bit.clone(), w.clone());
         std::thread::spawn(move || {
+            let mut work = None;
+            let mut looked = Instant::now();
             while !over.load(Ordering::SeqCst) {
-                if stop.load(Ordering::SeqCst) {
+                if w.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
                     return crate::procs::kill(token);
+                }
+                if last_bit.load(Ordering::SeqCst) && looked.elapsed().as_secs() >= 3 {
+                    looked = Instant::now();
+                    let now = crate::procs::work_of(token);
+                    if now != work && work.is_some() {
+                        let w = ExportWatch { detail: Some("Finishing the file".into()), expect_bytes: 0, ..w.clone() };
+                        w.emit_with(w.base_pct + w.span_pct, "running", 0);
+                    }
+                    work = now;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
@@ -5093,7 +5141,7 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
     let mut cancelled = false;
     if let Some(stdout) = child.stdout.take() {
         use std::io::BufRead;
-        let mut last = u64::MAX;
+        let mut last = -1.0;
         let mut written = 0u64;
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
             if w.cancelled() {
@@ -5108,11 +5156,12 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
             if w.total_s > 0.0 {
                 if let Some(v) = line.strip_prefix("out_time_us=") {
                     if let Ok(us) = v.trim().parse::<f64>() {
-                        let pct = (w.base_pct + (us / 1_000_000.0 / w.total_s).clamp(0.0, 1.0) * w.span_pct) as u64;
-                        if pct != last {
-                            last = pct;
-                            w.emit_with(pct, "running", written);
+                        let at = w.base_pct + (us / 1_000_000.0 / w.total_s).clamp(0.0, 1.0) * w.span_pct;
+                        if at != last {
+                            last = at;
+                            w.emit_with(at, "running", written);
                         }
+                        last_bit.store(us / 1_000_000.0 >= w.total_s * 0.98, Ordering::SeqCst);
                     }
                 }
             }
@@ -6017,11 +6066,12 @@ fn run_edit_export(
         // the activity chip needs closing here.
         Err(e) if e == EXPORT_CANCELLED => {
             let _ = std::fs::remove_file(&dest);
-            emit_activity(&watch.app, job, "Export stopped", 100, 100, "done");
+            emit_job(&watch.app, Activity { id: job.into(), label: "Export stopped".into(), done: 0, total: 100, state: "cancelled".into(), detail: Some("Nothing was saved".into()), ..Default::default() });
         }
         Err(e) => {
             let _ = std::fs::remove_file(&dest);
-            emit_activity(&watch.app, job, e, 0, 100, "error");
+            let what = final_dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            emit_job(&watch.app, Activity { id: job.into(), label: format!("Couldn't export {what}"), done: 0, total: 100, state: "error".into(), detail: Some(e.clone()), ..Default::default() });
         }
     }
     res
@@ -6265,18 +6315,22 @@ pub async fn video_proxy(
     let id = format!("proxy:{path}");
     let label = format!("Converting {name} for playback");
     tauri::async_runtime::spawn_blocking(move || {
-        emit_activity(&app, &id, &label, 0, 100, "running");
-        let mut last = 0u64;
-        let res = video::ensure_proxy(&cache_dir, ffmpeg.as_deref(), &src, |frac| {
-            let pct = (frac * 100.0) as u64;
-            if pct != last {
-                last = pct;
-                emit_activity(&app, &id, &label, pct, 100, "running");
+        let tell = |frac: f64, state: &str, detail: Option<String>| {
+            emit_job(&app, Activity { id: id.clone(), label: label.clone(), done: (frac * 100.0) as u64, total: 100, state: state.into(), detail, cancellable: state == "running", exact: Some(frac), ..Default::default() });
+        };
+        let stop = job_token(&id);
+        let res = video::ensure_proxy(&cache_dir, ffmpeg.as_deref(), &src, &id, |frac| {
+            tell(frac, "running", None);
+            if stop.load(Ordering::SeqCst) {
+                crate::procs::kill_job(&id);
             }
         });
+        let stopped = stop.load(Ordering::SeqCst);
+        job_finished(&id, &stop);
         match &res {
-            Ok(_) => emit_activity(&app, &id, &label, 100, 100, "done"),
-            Err(e) => emit_activity(&app, &id, e, 0, 100, "error"),
+            Ok(_) => tell(1.0, "done", None),
+            Err(_) if stopped => tell(0.0, "cancelled", None),
+            Err(e) => tell(0.0, "error", Some(e.clone())),
         }
         res.map(|p| p.to_string_lossy().to_string())
     })
@@ -6303,6 +6357,9 @@ pub struct MoveOutcome {
     pub cross_drive: bool,
     /// Stopped from the job centre; `files` lists what got through first.
     pub cancelled: bool,
+    /// A drive that is full or gone ended it: what happened and what to do. The
+    /// files that aren't in `files` weren't touched.
+    pub stopped_by: Option<String>,
 }
 
 const TRANSFER_CANCELLED: &str = "transfer cancelled";
@@ -6465,6 +6522,7 @@ fn transfer_files(
         copied: plan.copy_mode,
         cross_drive: plan.cross_drive,
         cancelled: false,
+        stopped_by: None,
     };
     // (from rel under the active root, to rel under the dest's root)
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -6510,8 +6568,7 @@ fn transfer_files(
             detail: Some(format!("{} of {n} · {name}", i + 1)),
             unit: (total > 0).then_some("bytes"),
             cancellable: true,
-            paused: false,
-            path: None,
+            ..Default::default()
         });
     };
     for (i, src) in srcs.iter().enumerate() {
@@ -6581,6 +6638,12 @@ fn transfer_files(
                 break;
             }
             Err(e) => {
+                // Not this file but its drive: the others would fail alike.
+                out.stopped_by = crate::jobs::drive_fault(&e, src, &plan.dest_dir);
+                if out.stopped_by.is_some() {
+                    crate::log::line(&format!("MOVE gave up at {src:?}: {e}"));
+                    break;
+                }
                 out.failed.push(src.to_string_lossy().to_string());
                 out.errors.push(e);
             }
@@ -6651,6 +6714,7 @@ pub async fn move_media_files(
         copied: copy_mode,
         cross_drive: false,
         cancelled: false,
+        stopped_by: None,
     };
     let root_state = state.root.lock().clone();
     let root = match canonical_active_root(&root_state) {
@@ -6692,7 +6756,11 @@ pub async fn move_media_files(
         let job = job.clone();
         let cancel = cancel.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let emit = |a: Activity| emit_job(&app, Activity { id: job.clone(), ..a });
+            // Called every 8 MB, and before each file: the place to wait when paused.
+            let emit = |a: Activity| {
+                emit_job(&app, Activity { id: job.clone(), ..a });
+                crate::procs::hold(&job, &cancel);
+            };
             let res = transfer_files(&plan, paths, &cancel, &emit);
             (plan, res)
         })
@@ -6700,6 +6768,7 @@ pub async fn move_media_files(
         .map_err(|e| e.to_string())?
     };
     job_finished(&job, &cancel);
+    crate::procs::set_paused(&job, false);
 
     if let Err(e) = transfer_catalog(&catalog, &state.data_root, &plan, &pairs) {
         out.errors.push(format!("catalog update failed: {e}"));
@@ -6807,6 +6876,13 @@ pub async fn catalog_scan(
     let tracked = catalog.tracked_rels();
     let tracked_count = tracked.len();
 
+    let stop = job_token("catalog-scan");
+    let app_for_scan = app.clone();
+    let tell = move |detail: String| {
+        emit_job(&app_for_scan, Activity { id: "catalog-scan".into(), label: "Looking for moved files".into(), state: "running".into(), detail: Some(detail), cancellable: true, ..Default::default() });
+    };
+    let gone = |root: &Path| format!("{} isn't connected any more", crate::away::drive_name(root));
+
     let root_for_stat = root.clone();
     let tracked_for_stat = tracked.clone();
     let (mut missing, present): (Vec<String>, Vec<String>) =
@@ -6820,19 +6896,36 @@ pub async fn catalog_scan(
         .await
         .map_err(|e| e.to_string())?;
 
+    // A drive that went meanwhile has no files at all; that is not "missing".
+    if !missing.is_empty() && !root.is_dir() {
+        job_finished("catalog-scan", &stop);
+        return Err(gone(&root));
+    }
     let missing_before = missing.len();
     let mut relinked: Vec<(String, String)> = Vec::new();
     let mut scanned_files = 0usize;
 
     if !missing.is_empty() && relink {
         let root_for_walk = root.clone();
+        let (stop_walk, many) = (stop.clone(), missing_before);
         let disk: Vec<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
             let mut paths: Vec<(PathBuf, i64, u64)> = Vec::new();
-            collect(&root_for_walk, true, &mut paths);
+            let last = std::cell::Cell::new(Instant::now());
+            collect_cancellable(&root_for_walk, true, &mut paths, &|n| {
+                if last.get().elapsed().as_millis() >= 400 {
+                    last.set(Instant::now());
+                    tell(format!("{many} to find; {n} files looked at"));
+                }
+                stop_walk.load(Ordering::SeqCst)
+            });
             paths.into_iter().map(|(p, _, _)| p).collect()
         })
         .await
         .map_err(|e| e.to_string())?;
+        if stop.load(Ordering::SeqCst) || !root.is_dir() {
+            job_finished("catalog-scan", &stop);
+            return Err(if root.is_dir() { crate::library::STOPPED.into() } else { gone(&root) });
+        }
         scanned_files = disk.len();
 
         // Files that already carry metadata are off-limits as relink targets —
@@ -6925,6 +7018,7 @@ pub async fn catalog_scan(
         }
     }
 
+    job_finished("catalog-scan", &stop);
     catalog
         .set_missing(&missing)
         .map_err(|e| format!("could not record missing files: {e}"))?;
@@ -7363,13 +7457,12 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
     } else {
         paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
     };
-    let progress = crate::library::Progress::new(app, "trash-delete", format!("Deleting {many}"), if folder { None } else { Some("bytes") }, 500);
+    let progress = crate::library::Progress::new(app, "trash-delete", format!("Deleting {many}"), if folder { None } else { Some("bytes") }, 500).stoppable();
     let mut done = 0u64;
     let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new(), cancelled: false };
-    let stop = job_token("trash-delete");
     let mut batch: Vec<(String, String, String, i64)> = Vec::new();
     for p in &paths {
-        if stop.load(Ordering::SeqCst) {
+        if progress.stopped() {
             out.cancelled = true;
             break;
         }
@@ -7412,7 +7505,12 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
                 }
             }
             Err(e) => {
+                let gone = crate::jobs::drive_fault(&e, &src, &drive.recycle);
                 out.failed.push(p.clone());
+                if let Some(why) = gone {
+                    out.errors.push(why);
+                    break;
+                }
                 out.errors.push(e);
             }
         }
@@ -7427,8 +7525,14 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
         write_trash_index(&drive.recycle, &drive.db);
     }
     crate::library::reread_catalog(app);
-    job_finished("trash-delete", &stop);
-    progress.end();
+    let n = out.deleted;
+    if out.cancelled {
+        progress.end_with("cancelled", None, Some(if n == 0 { "Nothing was deleted".into() } else { format!("{n} of {} were deleted before that", paths.len()) }));
+    } else if let Some(why) = out.errors.first() {
+        progress.end_with("error", Some(format!("{} of {} files couldn't be deleted", paths.len() - n, paths.len())), Some(why.clone()));
+    } else {
+        progress.end_with("done", Some(format!("Deleted {n} file{}", if n == 1 { "" } else { "s" })), None);
+    }
     out
 }
 
@@ -7547,6 +7651,8 @@ pub async fn list_trash(
 pub struct RestoreOutcome {
     pub restored: usize,
     pub failed: Vec<String>,
+    /// Stopped half way: the rest is still in the Trash.
+    pub cancelled: bool,
 }
 
 /// Move trashed files back to their original location on the drive. Uniquifies
@@ -7561,19 +7667,24 @@ pub async fn restore_trash(app: AppHandle, stored: Vec<String>, undo: Option<boo
 
 fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
     let Ok(crate::library::Drive { db: catalog, root: drive, recycle }) = crate::library::drive(app) else {
-        return RestoreOutcome { restored: 0, failed: stored };
+        return RestoreOutcome { restored: 0, failed: stored, cancelled: false };
     };
     let orig_of: HashMap<String, String> = catalog
         .list_trash()
         .into_iter()
         .map(|r| (r.stored, r.orig))
         .collect();
-    let progress = crate::library::Progress::new(app, "trash-restore", format!("Restoring {} files", stored.len()), None, 500);
+    let progress = crate::library::Progress::new(app, "trash-restore", format!("Restoring {} file{}", stored.len(), if stored.len() == 1 { "" } else { "s" }), None, 500).stoppable();
+    let mut cancelled = false;
     let mut restored = 0usize;
     let mut failed = Vec::new();
     let mut done = Vec::new();
     let mut back = Vec::new();
     for (i, s) in stored.iter().enumerate() {
+        if progress.stopped() {
+            cancelled = true;
+            break;
+        }
         progress.at(i as u64, stored.len() as u64);
         let Some(orig) = orig_of.get(s) else {
             failed.push(s.clone());
@@ -7627,8 +7738,9 @@ fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
     let _ = catalog.return_trash_marks(&back, undo);
     crate::library::reread_catalog(app);
     write_trash_index(&recycle, &catalog);
-    progress.end();
-    RestoreOutcome { restored, failed }
+    let said = format!("Restored {restored} file{}", if restored == 1 { "" } else { "s" });
+    progress.end_with(if cancelled { "cancelled" } else { "done" }, (!cancelled).then_some(said.clone()), cancelled.then_some(said));
+    RestoreOutcome { restored, failed, cancelled }
 }
 
 /// Permanently delete trashed files (and their cached thumbs/posters). Returns
@@ -7644,10 +7756,10 @@ fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
     };
     let cache_dir = app.state::<AppState>().cache_dir.lock().clone();
     // Last chance to note what they were for the Google Photos list.
-    let progress = crate::library::Progress::new(app, "trash-purge", format!("Emptying {} files from the Trash", stored.len()), Some("bytes"), 500);
+    let progress = crate::library::Progress::new(app, "trash-purge", format!("Emptying {} file{} from the Trash", stored.len(), if stored.len() == 1 { "" } else { "s" }), Some("bytes"), 500).stoppable();
     crate::removed::finish(&catalog, &recycle, Some(&stored.iter().cloned().collect()), &|done, total| {
         progress.at(done, total);
-        false
+        progress.stopped()
     });
     let known: HashSet<String> = catalog
         .list_trash()
@@ -7657,6 +7769,9 @@ fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
     let mut n = 0usize;
     let mut done = Vec::new();
     for s in &stored {
+        if progress.stopped() {
+            break;
+        }
         if !known.contains(s) {
             continue;
         }

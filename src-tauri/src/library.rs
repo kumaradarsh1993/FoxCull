@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -15,7 +16,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::cameras::{self, Shot, Sidecar};
 use crate::catalog::Catalog;
-use crate::commands::{emit_job, is_trash_dirname, now, rel_of, rel_under, skip_built_in, Activity, AppState};
+use crate::commands::{emit_job, is_trash_dirname, job_finished, job_token, now, rel_of, rel_under, skip_built_in, Activity, AppState};
 use crate::library_db::CameraRow;
 use crate::media;
 use crate::removed::{self, Here};
@@ -198,12 +199,29 @@ pub(crate) struct Progress<'a> {
     quiet_for: Duration,
     began: Instant,
     last: Cell<Option<Instant>>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> Progress<'a> {
     pub fn new(app: &'a AppHandle, id: &str, label: String, unit: Option<&'static str>, quiet_ms: u64) -> Self {
         let job = Activity { id: id.into(), label, unit, state: "running".into(), ..Activity::default() };
-        Self { app, job, quiet_for: Duration::from_millis(quiet_ms), began: Instant::now(), last: Cell::new(None) }
+        Self { app, job, quiet_for: Duration::from_millis(quiet_ms), began: Instant::now(), last: Cell::new(None), stop: None }
+    }
+    /// One with a Stop and a Pause. Ask `stopped` between two files.
+    pub fn stoppable(mut self) -> Self {
+        self.stop = Some(job_token(&self.job.id));
+        self.job.cancellable = true;
+        self
+    }
+    /// What it is doing now, for a job of several parts.
+    pub fn step(&mut self, what: &str) {
+        self.job.detail = Some(what.into());
+    }
+    /// Waits here while the job is paused.
+    pub fn stopped(&self) -> bool {
+        let Some(stop) = &self.stop else { return false };
+        crate::procs::hold(&self.job.id, stop);
+        stop.load(Ordering::SeqCst) || crate::procs::quitting()
     }
     pub fn at(&self, done: u64, total: u64) {
         let due = match self.last.get() {
@@ -215,10 +233,19 @@ impl<'a> Progress<'a> {
             emit_job(self.app, Activity { done, total, ..self.job.clone() });
         }
     }
-    /// Take it away again, if it was shown at all.
+    /// It is over. Shown only if the job itself was.
     pub fn end(&self) {
-        if self.last.get().is_some() {
-            emit_job(self.app, Activity { done: 1, total: 1, state: "done".into(), ..self.job.clone() });
+        self.end_with("done", None, None);
+    }
+    /// The same, with what it came to ("Deleted 40 files").
+    pub fn end_with(&self, state: &str, said: Option<String>, detail: Option<String>) {
+        if let Some(stop) = &self.stop {
+            job_finished(&self.job.id, stop);
+            crate::procs::set_paused(&self.job.id, false);
+        }
+        if self.last.take().is_some() {
+            let label = said.unwrap_or_else(|| self.job.label.clone());
+            emit_job(self.app, Activity { label, detail, done: 1, total: 1, state: state.into(), cancellable: false, unit: None, ..self.job.clone() });
         }
     }
 }
@@ -286,17 +313,30 @@ pub struct SavedList {
 pub async fn save_removed_list(app: AppHandle, path: String) -> Result<SavedList, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let d = drive(&app)?;
-        let p = Progress::new(&app, "removed-list", "Making the list for Google Photos".into(), Some("bytes"), 300);
+        let mut p = Progress::new(&app, "removed-list", "Making the list for Google Photos".into(), Some("bytes"), 300).stoppable();
+        let stopped = |p: &Progress| {
+            p.end_with("cancelled", None, Some("No list was saved".into()));
+            Err(STOPPED.to_string())
+        };
+        p.step("Reading the files in the Trash");
         removed::finish(&d.db, &d.recycle, None, &|done, total| {
             p.at(done, total);
-            false
+            p.stopped()
         });
-        p.at(0, 0);
-        let mut here = everything(&d.root, &|| p.at(0, 0));
-        if here.is_empty() {
-            p.end();
-            return Err("The drive can't be read. Is it still connected?".to_string());
+        p.step("Looking through the drive for photos you still have");
+        let mut here = everything(&d.root, &|| {
+            p.at(0, 0);
+            p.stopped()
+        });
+        if p.stopped() {
+            return stopped(&p);
         }
+        if here.is_empty() || !d.root.is_dir() {
+            let why = format!("{} can't be read. Is it still connected?", crate::away::drive_name(&d.root));
+            p.end_with("error", None, Some(why.clone()));
+            return Err(why);
+        }
+        p.step("Comparing them");
         let known = d.db.cameras_under("");
         for h in &mut here {
             h.shot = known.get(&h.rel).filter(|c| c.mtime == h.mtime && c.size == h.size).map(|c| c.shot.clone());
@@ -306,6 +346,9 @@ pub async fn save_removed_list(app: AppHandle, path: String) -> Result<SavedList
         let mut read = Vec::with_capacity(shots.len());
         for i in shots {
             p.at(0, 0);
+            if p.stopped() {
+                return stopped(&p);
+            }
             let h = &mut here[i];
             let shot = cameras::shot_of(&h.path, media::classify(&h.path));
             h.shot = Some(shot.clone());
@@ -315,6 +358,9 @@ pub async fn save_removed_list(app: AppHandle, path: String) -> Result<SavedList
         let total: u64 = bytes.iter().map(|&i| here[i].size as u64).sum();
         let mut done = 0;
         for i in bytes {
+            if p.stopped() {
+                return stopped(&p);
+            }
             let sha1 = removed::sha1_of(&here[i].path, &mut |n| {
                 done += n;
                 p.at(done, total);
@@ -326,11 +372,13 @@ pub async fn save_removed_list(app: AppHandle, path: String) -> Result<SavedList
         let out = Path::new(&path).with_extension("json");
         let part = out.with_extension("json.part");
         let written = std::fs::write(&part, &made.json).and_then(|_| std::fs::rename(&part, &out));
-        p.end();
-        written.map_err(|e| {
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&part);
-            format!("The list couldn't be saved: {e}")
-        })?;
+            let why = crate::jobs::drive_fault(&e.to_string(), &out, &out).unwrap_or_else(|| format!("The list couldn't be saved: {e}"));
+            p.end_with("error", None, Some(why.clone()));
+            return Err(why);
+        }
+        p.end_with("done", Some("The list for Google Photos is ready".into()), None);
         Ok(SavedList { path: out.to_string_lossy().to_string(), items: made.items, kept: made.kept, unread: made.unread })
     })
     .await
@@ -343,12 +391,17 @@ fn local_offset(utc: i64) -> i64 {
     Local.timestamp_opt(utc, 0).single().map_or(0, |t| i64::from(t.offset().fix().local_minus_utc()))
 }
 
+/// What a stopped job answers; the window keeps quiet about it.
+pub const STOPPED: &str = "stopped";
+
 /// Every photo and clip of the drive, outside its Trash.
-fn everything(root: &Path, tick: &dyn Fn()) -> Vec<Here> {
+fn everything(root: &Path, stop: &dyn Fn() -> bool) -> Vec<Here> {
     let mut out = Vec::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
-        tick();
+        if stop() {
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let Ok(kind) = e.file_type() else { continue };

@@ -8,11 +8,14 @@
   //   * Several: "3 tasks", the combined bar and the longest time left; the
   //     chevron opens every job as its own row.
   //   * Just finished: the card says so for a few seconds with its follow-up
-  //     ("Show in folder"), then folds into a one-line "Recent" footer that
-  //     opens the list. Failures keep a red count until they're looked at.
+  //     ("Show in folder"), then folds into a one-line footer that opens the
+  //     list.
+  //   * Failed: what happened and what to do, with Try again. It stays there
+  //     until it is read, also when something else finished after it.
+  //   * Standing still: "No progress for 2 minutes", with Stop and Try again.
   //   * Housekeeping (thumbnails, capture dates) is shown smaller and greyer,
   //     and never kept once it ends.
-  import { activity, FRESH_MS, fmtBytes, fmtEta, type Job } from "$lib/activity.svelte";
+  import { activity, FRESH_MS, fmtBytes, fmtDuration, fmtEta, type Job } from "$lib/activity.svelte";
 
   let expanded = $state(false);
   let dockEl = $state<HTMLElement | null>(null);
@@ -34,7 +37,7 @@
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node | null;
       if (t && (dockEl?.contains(t) || (t as Element).closest?.(".jobPanel"))) return;
-      expanded = false;
+      toggle(false);
     };
     window.addEventListener("pointerdown", onDown, true);
     return () => {
@@ -42,8 +45,11 @@
       window.removeEventListener("pointerdown", onDown, true);
     };
   });
-  /** Recent was opened since the last failure arrived. */
-  let seenProblems = $state(0);
+  /** Opening the list is reading it; so is closing it, for what came in between. */
+  function toggle(open = !expanded) {
+    expanded = open;
+    activity.markRead();
+  }
 
   // Housekeeping (quiet jobs, like thumbnails for the folder on screen) only
   // shows once it has run for a second: most of it finishes before then, and
@@ -59,17 +65,17 @@
   let fresh = $derived.by(() => {
     void activity.tick;
     const j = recent[0];
-    return !fg.length && j && Date.now() - (j.ended ?? 0) < FRESH_MS ? j : undefined;
+    if (fg.length) return undefined;
+    return activity.unread[0] ?? (j && j.state !== "error" && Date.now() - (j.ended ?? 0) < FRESH_MS ? j : undefined);
   });
   /** The job the collapsed card headlines: work the owner is waiting on, else
    *  a just-finished result (below), else housekeeping. */
   let lead = $derived(fg[0] ?? (fresh ? undefined : running[0]));
-  let unseen = $derived(Math.max(0, activity.problems - seenProblems));
+  let unseen = $derived(activity.unread.length);
+  let waiting = $derived(running.filter((j) => j.queued));
+  let moving = $derived(running.filter((j) => !j.queued));
   let visible = $derived(running.length > 0 || recent.length > 0);
 
-  $effect(() => {
-    if (expanded) seenProblems = activity.problems;
-  });
   $effect(() => {
     if (!visible) expanded = false;
   });
@@ -85,7 +91,9 @@
    *  batches, then the job's own detail (the file in flight). */
   function runningLine(j: Job): string {
     void activity.tick;
-    if (j.paused) return `Paused at ${pct(j)}%`;
+    if (j.stopping) return Date.now() - j.stopping > 10_000 ? "Stopping. Waiting for the drive to answer" : "Stopping…";
+    if (j.paused) return determinate(j) ? `Paused at ${pct(j)}%` : "Paused";
+    if (stuck(j)) return `No progress for ${fmtStill(activity.stalledFor(j))}`;
     const parts: string[] = [];
     if (j.unit === "bytes" && j.total > 0) {
       parts.push(`${fmtBytes(j.done)} of ${fmtBytes(j.total)}`);
@@ -97,6 +105,17 @@
     if (j.detail) parts.push(j.detail);
     return parts.join(" · ");
   }
+  /** "2 minutes", "1 h 5 min": whole minutes, a stopwatch would look like progress. */
+  function fmtStill(ms: number): string {
+    const m = Math.floor(ms / 60_000);
+    return m < 60 ? `${m} minute${m === 1 ? "" : "s"}` : fmtDuration(m * 60_000);
+  }
+  function stuck(j: Job): boolean {
+    void activity.tick;
+    return !j.stopping && activity.stalledFor(j) > 0;
+  }
+  /** Pause where nothing is lost by it: work that goes on exactly where it was. */
+  const canPause = (j: Job) => j.state === "running" && !j.queued && !j.stopping && /^(merge$|(move|copy|export-photos)-|trash|subclips$|removed-list$)/.test(j.id);
   function left(j: Job): string {
     void activity.tick;
     const e = activity.eta(j.id);
@@ -124,7 +143,7 @@
     return `${Math.round(s / 3600)} h ago`;
   }
   function stateWord(j: Job): string {
-    return j.state === "cancelled" ? "Stopped" : j.state === "error" ? "Failed" : "";
+    return j.state === "cancelled" ? "Stopped" : "";
   }
 </script>
 
@@ -168,8 +187,18 @@
   </span>
 {/snippet}
 
+{#snippet actions(j: Job)}
+  {@const list = activity.actionsOf(j)}
+  {#if canPause(j) || list.length}
+    <div class="acts">
+      {#if canPause(j)}<button class="act" onclick={() => activity.pause(j.id, !j.paused)}>{j.paused ? "Resume" : "Pause"}</button>{/if}
+      {#each list as a (a.label)}<button class="act" onclick={a.run}>{a.label}</button>{/each}
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet row(j: Job)}
-  <div class="row" class:done={j.state !== "running"} class:quiet={j.quiet} class:err={j.state === "error"}>
+  <div class="row" class:done={j.state !== "running"} class:quiet={j.quiet} class:err={j.state === "error"} class:still={stuck(j)}>
     {@render icon(j)}
     <div class="rbody">
       <div class="rtop">
@@ -181,21 +210,13 @@
           <div class="rd"><span class="rdt" title={runningLine(j)}>{runningLine(j)}</span>{#if left(j)}<span class="rl2">{left(j)}</span>{/if}</div>
         {/if}
         {#if !j.queued}{@render bar(j, determinate(j) ? frac(j) : -1)}{/if}
-        {#if activity.actionsOf(j).length}
-          <div class="acts">
-            {#each activity.actionsOf(j) as a (a.label)}<button class="act" onclick={a.run}>{a.label}</button>{/each}
-          </div>
-        {/if}
+        {@render actions(j)}
       {:else}
         <div class="rd">
           {#if j.detail}<span class="rdt wrap" title={j.detail}>{j.detail}</span>{/if}
           <span class="age">{ago(j.ended)}</span>
         </div>
-        {#if activity.actionsOf(j).length}
-          <div class="acts">
-            {#each activity.actionsOf(j) as a (a.label)}<button class="act" onclick={a.run}>{a.label}</button>{/each}
-          </div>
-        {/if}
+        {@render actions(j)}
       {/if}
     </div>
     {#if j.state === "running" && j.cancellable}
@@ -214,18 +235,24 @@
   <section class="dock" class:busy={fg.length > 0} class:open={expanded} aria-label="Background tasks" bind:this={dockEl}>
     {#if expanded}
       <div class="panel jobPanel" style={panelPos} role="dialog" aria-label="Tasks">
-        {#if running.length}
-          <div class="sect">
-            <span>In progress</span>
-          </div>
-          {#each running as j (j.id)}{@render row(j)}{/each}
+        {#if moving.length}
+          <div class="sect"><span>Running</span></div>
+          {#each moving as j (j.id)}{@render row(j)}{/each}
         {/if}
-        {#if recent.length}
+        {#if waiting.length}
+          <div class="sect"><span>Waiting</span></div>
+          {#each waiting as j (j.id)}{@render row(j)}{/each}
+        {/if}
+        {#if activity.failed.length}
+          <div class="sect"><span>Failed</span></div>
+          {#each activity.failed as j (j.id)}{@render row(j)}{/each}
+        {/if}
+        {#if activity.finished.length}
           <div class="sect">
-            <span>Recent</span>
+            <span>Finished</span>
             <button class="clear" onclick={() => activity.clearFinished()}>Clear</button>
           </div>
-          {#each recent as j (j.id)}{@render row(j)}{/each}
+          {#each activity.finished as j (j.id)}{@render row(j)}{/each}
         {/if}
       </div>
     {/if}
@@ -233,11 +260,11 @@
     <!-- The headline. Always at the bottom so it doesn't jump when the list opens. -->
     <div class="head" role="status" aria-live="polite">
       {#if fg.length > 1}
-        <button class="main" onclick={() => (expanded = !expanded)} title="Show every task">
+        <button class="main" onclick={() => toggle()} title="Show every task">
           <span class="stackIco" aria-hidden="true">{fg.length}</span>
           <span class="mt">
             <span class="ml">{fg.length} tasks running</span>
-            <span class="md">{fg.map((j) => j.label.split(" → ")[0]).join(" · ")}</span>
+            <span class="md" class:still={fg.some(stuck)}>{fg.some(stuck) ? `One of them: ${runningLine(fg.find(stuck)!).toLowerCase()}` : fg.map((j) => j.label.split(" → ")[0]).join(" · ")}</span>
           </span>
           {#if allLeft}<span class="eta">{allLeft}</span>{/if}
           <span class="chev" class:up={!expanded} aria-hidden="true"></span>
@@ -245,12 +272,12 @@
         <div class="barRow">{@render bar(null, combined)}</div>
       {:else if lead}
         <div class="one" class:quiet={lead.quiet}>
-          <button class="main" onclick={() => (expanded = !expanded)} title={expanded ? "Hide details" : "Show details"}>
+          <button class="main" onclick={() => toggle()} title={expanded ? "Hide details" : "Show details"}>
             {@render icon(lead, lead.quiet ? 13 : 15)}
             <span class="mt">
               <span class="ml" title={lead.label}>{lead.label}</span>
               {#if runningLine(lead) || left(lead)}
-                <span class="md">{runningLine(lead)}{#if runningLine(lead) && left(lead)} · {/if}{#if left(lead)}<b>{left(lead)}</b>{/if}</span>
+                <span class="md" class:still={stuck(lead)}>{runningLine(lead)}{#if runningLine(lead) && left(lead)} · {/if}{#if left(lead)}<b>{left(lead)}</b>{/if}</span>
               {/if}
             </span>
             {#if determinate(lead)}<span class="pc">{pct(lead)}%</span>{/if}
@@ -262,14 +289,25 @@
           {/if}
         </div>
         <div class="barRow">{@render bar(lead, determinate(lead) ? frac(lead) : -1)}</div>
-        {#if activity.actionsOf(lead).length}
-          <div class="acts">
-            {#each activity.actionsOf(lead) as a (a.label)}<button class="act" onclick={a.run}>{a.label}</button>{/each}
-          </div>
-        {/if}
+        {@render actions(lead)}
+      {:else if fresh?.state === "error"}
+        <div class="one fresh err">
+          <button class="main" onclick={() => toggle()} title="Show every task">
+            {@render icon(fresh)}
+            <span class="mt">
+              <span class="ml" title={fresh.label}>{fresh.label}</span>
+              {#if fresh.detail}<span class="md wrap" title={fresh.detail}>{fresh.detail}</span>{/if}
+            </span>
+          </button>
+          <button class="x" title="Dismiss" aria-label="Dismiss" onclick={() => activity.dismiss(fresh.id)}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" /></svg>
+          </button>
+        </div>
+        {@render actions(fresh)}
+        {#if unseen > 1}<button class="probLine" onclick={() => toggle(true)}>{unseen - 1} more failed. Show</button>{/if}
       {:else if fresh}
-        <div class="one fresh" class:err={fresh.state === "error"}>
-          <button class="main" onclick={() => (expanded = !expanded)} title="Show recent tasks">
+        <div class="one fresh">
+          <button class="main" onclick={() => toggle()} title="Show every task">
             {@render icon(fresh)}
             <span class="mt">
               <span class="ml" title={fresh.label}>{#if stateWord(fresh)}<b class="sw">{stateWord(fresh)}:</b>{/if}{fresh.label}</span>
@@ -279,14 +317,13 @@
           {#if activity.actionsOf(fresh).length}<button class="act sm" onclick={activity.actionsOf(fresh)[0].run}>{activity.actionsOf(fresh)[0].label}</button>{/if}
         </div>
       {:else}
-        <button class="foot" onclick={() => (expanded = !expanded)} title="Recent tasks">
-          {#if unseen}<span class="prob">{unseen} problem{unseen === 1 ? "" : "s"}</span>{/if}
-          <span class="fl">{recent.length} recent task{recent.length === 1 ? "" : "s"}</span>
+        <button class="foot" onclick={() => toggle()} title="What FoxCull did lately">
+          <span class="fl">{activity.failed.length ? `${activity.failed.length} failed` : `${recent.length} finished`}</span>
           <span class="chev" class:up={!expanded} aria-hidden="true"></span>
         </button>
       {/if}
       {#if running.length && unseen && !expanded}
-        <button class="probLine" onclick={() => (expanded = true)}>{unseen} problem{unseen === 1 ? "" : "s"} — show</button>
+        <button class="probLine" onclick={() => toggle(true)}>{unseen} failed. Show</button>
       {/if}
     </div>
   </section>
@@ -448,6 +485,8 @@
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
+  .md.wrap { white-space: normal; display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; color: var(--text-dim); }
+  .md.still, .row.still .rdt { color: var(--star); }
   .md b { font-weight: var(--fw-medium); color: var(--text-dim); }
   .ml .sw { margin-right: 4px; }
   .one.quiet .ml { font-weight: var(--fw-medium); color: var(--text-dim); font-size: var(--fs-sm); }
@@ -492,17 +531,13 @@
   }
   .foot:hover .fl { color: var(--text-dim); }
   .fl { flex: 1; }
-  .prob, .probLine {
+  .probLine {
     font-size: var(--fs-xs);
     font-weight: var(--fw-semibold);
     color: var(--reject);
+    text-align: left;
+    padding: 0;
   }
-  .prob {
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--reject) 13%, transparent);
-  }
-  .probLine { text-align: left; padding: 0; }
 
   /* ── bars ── */
   .barRow { min-width: 0; }
