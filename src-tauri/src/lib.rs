@@ -112,6 +112,7 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
 
             log::init(data_dir.join("foxcull.log"));
+            procs::sweep_leftovers(data_dir.clone());
 
             // Startup catalog: honor a legacy relocated catalog if it still
             // EXISTS (used as the migration seed), else the app-data default.

@@ -15,9 +15,8 @@
 //! 5. Major beats: the downbeats, taking 4/4 and choosing which of the four
 //!    beat phases carries the most bass. The rest are minor beats.
 
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde::Serialize;
 
@@ -45,28 +44,10 @@ pub fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>, String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
-    let mut bytes = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or("no ffmpeg output")?
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let mut err = String::new();
-    if let Some(mut s) = child.stderr.take() {
-        let _ = s.read_to_string(&mut err);
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
+        .args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"]);
+    let out = crate::procs::output(&mut cmd).map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+    let (bytes, status) = (out.stdout, out.status);
+    let err = String::from_utf8_lossy(&out.stderr);
     if bytes.len() < 4 * SR as usize {
         let why = err.lines().last().unwrap_or("").trim().to_string();
         return Err(if !status.success() && !why.is_empty() {

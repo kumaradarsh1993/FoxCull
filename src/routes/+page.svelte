@@ -2130,10 +2130,8 @@
     const before = snapMarks([...new Set([it, ...rest, ...mine])]); // with the kept one, so undo stays on it
     for (const i of rest) i.flag = "reject";
     for (const i of mine) i.flag = null;
-    const out = [...rest].map((i) => i.path);
-    void save("flag", [...rest], before, () => api.setFlagMany(out, "reject"));
-    const back = mine.map((i) => i.path);
-    if (back.length) void save("flag", mine, before, () => api.setFlagMany(back, null));
+    void save("flag", [...rest], before, (all) => api.setFlagMany(all, "reject"));
+    if (mine.length) void save("flag", mine, before, (all) => api.setFlagMany(all, null));
     commitUndo("Keep one of the stack", before);
     showUndoToast(`Kept ${it.name}, rejected ${rest.size}`);
   }
@@ -2411,7 +2409,7 @@
   }
   /** Save what was just changed on `ts`. One that can't be saved is taken back
    *  on screen, and a line says so (saves.svelte.ts). */
-  function save(field: Field, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: () => Promise<unknown>): Promise<boolean> {
+  function save(field: Field, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
     const was = new Map(before.map((s) => [s.path, s[field]]));
     return saves.add(field, ts, ts.map((i) => was.get(i.path) as MediaItem[Field]), run);
   }
@@ -2544,7 +2542,7 @@
         tagsTouched = true;
       }
     }
-    const saved = Promise.all([...writes.values()].map((w) => saves.add(w.field, w.its, w.was, () => w.save(w.its.map((i) => i.path)))));
+    const saved = Promise.all([...writes.values()].map((w) => saves.add(w.field, w.its, w.was, w.save)));
     if (tagsTouched) void saved.then(refreshTags);
     // An undo you can't see is a guess: go to the photo it changed.
     if (byPath.size && !(here && byPath.has(here))) {
@@ -2622,12 +2620,12 @@
     if (ts.length === 1) {
       const to = ts[0].rating === r ? 0 : r;
       ts[0].rating = to;
-      void save("rating", ts, before, () => api.setRating(before[0].path, to));
+      void save("rating", ts, before, ([p]) => api.setRating(p, to));
     } else {
       // As for one: the rating they all have already comes off again.
       if (r && ts.every((i) => i.rating === r)) r = 0;
       for (const it of ts) it.rating = r;
-      void save("rating", ts, before, () => api.setRatingMany(before.map((i) => i.path), r));
+      void save("rating", ts, before, (all) => api.setRatingMany(all, r));
     }
     commitUndo(r === 0 ? "Clear stars" : `Rate ${"★".repeat(r)}`, before);
   }
@@ -2638,11 +2636,11 @@
     if (ts.length === 1) {
       const to = ts[0].label === key ? null : key;
       ts[0].label = to;
-      void save("label", ts, before, () => api.setLabel(before[0].path, to));
+      void save("label", ts, before, ([p]) => api.setLabel(p, to));
     } else {
       const next = ts.every((i) => i.label === key) ? null : key;
       for (const it of ts) it.label = next;
-      void save("label", ts, before, () => api.setLabelMany(before.map((i) => i.path), next));
+      void save("label", ts, before, (all) => api.setLabelMany(all, next));
     }
     commitUndo(`Label ${key}`, before);
   }
@@ -2656,7 +2654,7 @@
     const before = snapMarks(ts);
     const next = ts.every((i) => i.flag === f) ? null : f;
     for (const it of ts) it.flag = next;
-    void save("flag", ts, before, () => (before.length === 1 ? api.setFlag(before[0].path, next) : api.setFlagMany(before.map((i) => i.path), next)));
+    void save("flag", ts, before, (all) => (all.length === 1 ? api.setFlag(all[0], next) : api.setFlagMany(all, next)));
     commitUndo(next === null ? `Un${f}` : f === "reject" ? "Reject" : "Pick", before);
   }
   function unset() {
@@ -2668,10 +2666,9 @@
       it.label = null;
       it.flag = null;
     }
-    const paths = ts.map((i) => i.path);
-    void save("rating", ts, before, () => api.setRatingMany(paths, 0));
-    void save("label", ts, before, () => api.setLabelMany(paths, null));
-    void save("flag", ts, before, () => api.setFlagMany(paths, null));
+    void save("rating", ts, before, (all) => api.setRatingMany(all, 0));
+    void save("label", ts, before, (all) => api.setLabelMany(all, null));
+    void save("flag", ts, before, (all) => api.setFlagMany(all, null));
     commitUndo("Clear marks", before);
   }
 
@@ -2680,8 +2677,7 @@
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.rating = 0;
-    const paths = ts.map((i) => i.path);
-    void save("rating", ts, before, () => api.setRatingMany(paths, 0));
+    void save("rating", ts, before, (all) => api.setRatingMany(all, 0));
     commitUndo("Clear stars", before);
   }
 
@@ -2690,8 +2686,7 @@
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.label = null;
-    const paths = ts.map((i) => i.path);
-    void save("label", ts, before, () => api.setLabelMany(paths, null));
+    void save("label", ts, before, (all) => api.setLabelMany(all, null));
     commitUndo("Clear labels", before);
   }
 
@@ -2700,8 +2695,7 @@
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.flag = null;
-    const paths = ts.map((i) => i.path);
-    void save("flag", ts, before, () => api.setFlagMany(paths, null));
+    void save("flag", ts, before, (all) => api.setFlagMany(all, null));
     commitUndo("Clear flags", before);
   }
 
@@ -2709,11 +2703,10 @@
     const ts = targets();
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
-    const paths = ts.map((i) => i.path);
     const tags = [...new Set(ts.flatMap((i) => i.tags))];
     for (const it of ts) it.tags = [];
-    await save("tags", ts, before, async () => {
-      for (const tag of tags) await api.removeTag(paths, tag);
+    await save("tags", ts, before, async (all) => {
+      for (const tag of tags) await api.removeTag(all, tag);
     });
     refreshTags();
     commitUndo("Clear tags", before);
@@ -2731,12 +2724,11 @@
     if (!ts.length || noMarks()) return;
     const names = [...new Set(ts.flatMap((i) => i.events))];
     if (!names.length) return;
-    const paths = ts.map((i) => i.path);
     const ids = names.flatMap((name) => eventByName.get(name)?.id ?? []);
     const before = snapEvents(ts);
     for (const it of ts) it.events = [];
-    await save("events", ts, before, async () => {
-      for (const id of ids) await api.removeFromEvent(id, paths);
+    await save("events", ts, before, async (all) => {
+      for (const id of ids) await api.removeFromEvent(id, all);
     });
     if (eventFilter && !items.some((i) => i.events.includes(eventFilter!))) eventFilter = null;
     await refreshEvents();
@@ -2795,7 +2787,7 @@
     const before = snapMarks(ts);
     for (const it of ts) if (!it.tags.includes(tag)) it.tags = [...it.tags, tag];
     tagInput = "";
-    await save("tags", ts, before, () => api.addTag(before.map((i) => i.path), tag));
+    await save("tags", ts, before, (all) => api.addTag(all, tag));
     refreshTags();
     commitUndo(`Tag "${tag}"`, before);
   }
@@ -2821,7 +2813,7 @@
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.tags = it.tags.filter((t) => t !== tag);
-    await save("tags", ts, before, () => api.removeTag(before.map((i) => i.path), tag));
+    await save("tags", ts, before, (all) => api.removeTag(all, tag));
     refreshTags();
     if (tagFilter === tag && !items.some((i) => i.tags.includes(tag))) tagFilter = null;
     commitUndo(`Untag "${tag}"${ts.length > 1 ? ` (${ts.length})` : ""}`, before);
@@ -2846,7 +2838,7 @@
     if (!ts.length || noMarks()) return;
     const before = snapEvents(ts);
     for (const it of ts) if (!it.events.includes(name)) it.events = [...it.events, name];
-    const ok = await save("events", ts, before, () => api.addToEvent(id, before.map((i) => i.path)));
+    const ok = await save("events", ts, before, (all) => api.addToEvent(id, all));
     await refreshEvents();
     if (ok) activity.local("event-add", `Added ${ts.length} to “${name}”`, 1, 1);
   }
@@ -2856,7 +2848,7 @@
     if (!ts.length || noMarks()) return;
     const before = snapEvents(ts);
     for (const it of ts) it.events = it.events.filter((e) => e !== name);
-    await save("events", ts, before, () => api.removeFromEvent(id, before.map((i) => i.path)));
+    await save("events", ts, before, (all) => api.removeFromEvent(id, all));
     if (eventFilter === name && !items.some((i) => i.events.includes(name))) eventFilter = null;
     await refreshEvents();
   }
@@ -3175,7 +3167,7 @@
     const before = snapMarks(sel);
     const next = sel.every((i) => i.flag === "reject") ? null : "reject";
     for (const it of sel) it.flag = next;
-    void save("flag", sel, before, () => api.setFlagMany(before.map((i) => i.path), next));
+    void save("flag", sel, before, (all) => api.setFlagMany(all, next));
     commitUndo(next === null ? "Unreject" : "Reject", before);
   }
 

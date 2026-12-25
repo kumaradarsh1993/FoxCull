@@ -30,7 +30,8 @@ interface Op {
   root: string;
   paths: string[];
   want: Value[];
-  run: () => Promise<unknown>;
+  /** Saves them for `paths`: those of its photos that weren't marked anew. */
+  run: (paths: string[]) => Promise<unknown>;
   done: (ok: boolean) => void;
 }
 
@@ -61,7 +62,7 @@ export class Saves {
 
   /** Save what was just changed on `items`. `was`: what they had before. Answers
    *  whether it was saved; if not, it has been taken back on screen. */
-  add(field: Field, items: Marked[], was: Value[], run: () => Promise<unknown>): Promise<boolean> {
+  add(field: Field, items: Marked[], was: Value[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
     if (!items.length) return Promise.resolve(true);
     return new Promise((done) => {
       items.forEach((it, i) => {
@@ -144,6 +145,11 @@ export class Saves {
             if (at >= 0) (f.paths.splice(at, 1), f.want.splice(at, 1));
           }
         });
+        this.failed = this.failed.filter((f) => f.paths.length);
+        if (this.trouble && !this.trouble.trying) {
+          if (this.failed.length) this.trouble.files = this.count();
+          else this.forget();
+        }
         op.done(true);
         continue;
       }
@@ -171,7 +177,7 @@ export class Saves {
     const t0 = Date.now();
     for (let n = 0; ; n++) {
       try {
-        await op.run();
+        await op.run(op.paths);
         return null;
       } catch (e) {
         this.lastError = String(e);

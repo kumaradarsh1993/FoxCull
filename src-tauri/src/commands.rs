@@ -397,7 +397,7 @@ pub fn cancel_job(id: String) -> bool {
     // A paused merge's ffmpeg writes nothing, so its watcher would never get
     // to see the stop flag: let it run again to be stopped.
     if id == "merge" {
-        crate::procs::set_merge_paused(false);
+        crate::procs::set_paused("merge", false);
     }
     found
 }
@@ -1900,13 +1900,7 @@ fn clip_probe(ffmpeg: &Path, src: &Path) -> (u32, u32, bool, bool, Option<String
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
+    match crate::procs::output(&mut cmd) {
         Ok(out) => {
             let banner = String::from_utf8_lossy(&out.stderr);
             let (w, h, _, codec, hdr) = parse_video_stream(&banner);
@@ -1960,13 +1954,7 @@ pub async fn probe_media_info(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let out = cmd.output().map_err(|e| e.to_string())?;
+        let out = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?;
         let err = String::from_utf8_lossy(&out.stderr);
         let (width, height, fps, codec, hdr) = parse_video_stream(&err);
         let (width, height) = if stored_sideways(&err) { (height, width) } else { (width, height) };
@@ -2647,13 +2635,7 @@ fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
+    let out = crate::procs::output(&mut cmd).ok()?;
     Some(String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -3223,7 +3205,7 @@ pub fn merge_status() -> MergeStatus {
     if m.state.is_empty() {
         m.state = "idle".into();
     }
-    m.paused = m.state == "running" && crate::procs::merge_paused();
+    m.paused = m.state == "running" && crate::procs::paused("merge");
     m
 }
 
@@ -3233,7 +3215,7 @@ pub fn merge_pause(app: AppHandle, paused: bool) -> Result<MergeStatus, String> 
     if MERGE.lock().state != "running" {
         return Err("no merge is running".into());
     }
-    crate::procs::set_merge_paused(paused);
+    crate::procs::set_paused("merge", paused);
     let m = merge_status();
     emit_job(
         &app,
@@ -3415,7 +3397,7 @@ pub async fn merge_videos(
         return Err("A merge is already running. Wait for it to finish, or stop it from the progress panel.".into());
     }
     let flag = job_token("merge");
-    crate::procs::set_merge_paused(false);
+    crate::procs::set_paused("merge", false);
     let in_bytes: u64 = out_estimate;
     let segments = items.iter().filter(|it| it.cut.is_some()).count();
     let label = {
@@ -3467,12 +3449,21 @@ pub async fn merge_videos(
             files[0].parent()
         ));
 
+        // Written under another name until it is whole, like Edit's exports, so a
+        // crash can't leave half a merge that looks like the real one.
+        let part = crate::exports::part_path(&dest);
+        crate::procs::scratch_add(&part);
         let res = match &req.convert {
-            Some(conv) => merge_convert(&ffmpeg, &items, conv, &dest, Some(&watch)),
-            None => merge_items_copy(&ffmpeg, &items, &dest, Some(&watch)),
-        };
+            Some(conv) => merge_convert(&ffmpeg, &items, conv, &part, Some(&watch)),
+            None => merge_items_copy(&ffmpeg, &items, &part, Some(&watch)),
+        }
+        .and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| format!("the merged file is ready but couldn't be given its name: {e}")));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        crate::procs::scratch_remove(&part);
         job_finished("merge", &flag);
-        crate::procs::set_merge_paused(false);
+        crate::procs::set_paused("merge", false);
         let res = res.map_err(|e| if e == EXPORT_CANCELLED { e } else { friendly_merge_error(&e, &files, &dest) });
         {
             let mut m = MERGE.lock();
@@ -3537,8 +3528,6 @@ pub async fn merge_videos(
                 Err(e)
             }
             Err(e) => {
-                // Never leave a half-written file behind to be uploaded by mistake.
-                let _ = std::fs::remove_file(&dest);
                 emit_job(
                     &app,
                     Activity {
@@ -4632,7 +4621,14 @@ pub async fn export_video_segments(
         };
         for (i, segment) in segments.iter().enumerate() {
             let dest = subclip_output_path(&src, i + 1);
-            match video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &dest) {
+            let part = crate::exports::part_path(&dest);
+            crate::procs::scratch_add(&part);
+            let made = video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &part).and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| e.to_string()));
+            if made.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            crate::procs::scratch_remove(&part);
+            match made {
                 Ok(()) => out.exported.push(dest.to_string_lossy().to_string()),
                 Err(e) => {
                     out.failed.push(src.to_string_lossy().to_string());
@@ -4947,13 +4943,7 @@ fn concat_list_escape(p: &Path) -> String {
 }
 
 fn run_ffmpeg(mut cmd: Command) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -4998,7 +4988,7 @@ impl ExportWatch {
     }
     /// `written`: bytes ffmpeg has written so far (its `total_size`), 0 if unknown.
     fn emit_with(&self, pct: u64, state: &str, written: u64) {
-        let paused = self.job == "merge" && state == "running" && crate::procs::merge_paused();
+        let paused = self.job == "merge" && state == "running" && crate::procs::paused("merge");
         let detail = if paused {
             Some("Paused".to_string())
         } else if self.expect_bytes > 0 && written > 0 && state == "running" {
@@ -5077,7 +5067,7 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Reachable by Pause (a merge) and by Quit (kill it, delete `dest`).
-    let token = crate::procs::register(&child, Some(dest), w.job == "merge");
+    let token = crate::procs::register(&child, Some(dest), w.job);
     // Stop works at once, also while ffmpeg says nothing: a drive that went
     // away can hold it for a minute.
     let over = Arc::new(AtomicBool::new(false));
