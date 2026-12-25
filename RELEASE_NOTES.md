@@ -1,37 +1,31 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Deleting is fast, undo is complete, and you keep your place
+## Stacks: files that belong together act as one
 
-**Deleting takes seconds.** Three hundred rejects on a hard drive took 51 seconds, and now take about 4. You can keep
-working while it runs.
+A RAW and its JPEG, a burst, or a photo and its crops are one stack.
 
-**Undo brings everything back.** A file you take out of the Trash has its stars, colour, tags, events and cuts again. Until
-now, deleting lost them for good.
+**A folded stack is one thing.** Pick, reject, stars, colours, tags, moving, deleting and exporting apply to every file in
+it, with one undo. Open the stack and each file is on its own again.
 
-**You stay where you were.** After a delete, an undo or a change of filter, FoxCull keeps you at the same spot in
-the folder.
+**Two keys and a button.** O opens or folds the stack you're on. Shift+O does all of them. The new button at the top shows how
+many stacks there are and does the same.
 
-**A list for Google Photos.** FoxCull now remembers which files you delete, so the same photos can be found and
-removed there later. Go to Settings → Files & catalog → List of deleted files. A photo that still exists
-anywhere on the drive is left out. FoxCull itself never connects to Google, and files deleted before this version
-aren't on the list.
+**Shift+X keeps this one and rejects the rest.** Made for bursts.
 
-## New in the last nightly: RAWs with real colours, 24 looks, and one export for photos
+**You can see what's inside.** A small number shows how many files there are. If you rejected the RAW and kept the JPEG, the
+tile shows the JPEG and says "RAW rejected".
 
-**RAWs no longer look washed out.** FoxCull now makes the picture from the RAW itself, matched to the colours
-your camera would have given it.
+**Bursts are found by camera and time,** not only by name. If FoxCull stacks photos that don't belong together,
+right-click and take the stack apart. It remembers.
 
-**Press E on a photo to develop it.** Auto, 24 looks shown on your own photo, light, colour and detail. Hold \
-to see it as it was. Copy and paste settings with Ctrl+Shift+C and Ctrl+Shift+V. Everything saves by itself, and your
-original is never changed.
+A folded RAW and JPEG export as one picture. Moving files still can't be undone with Ctrl+Z.
 
-**For a whole folder:** select everything, press A for Auto on each photo, then go through them one by one.
-Ctrl+Z takes back a whole batch in one step.
+## From the last two nightlies
 
-**One window to export photos** (Ctrl+Shift+E): where to save, full size, 4K, Instagram or your own size, quality, and
-how much space it takes. Tick "Mark the RAWs as rejected" and each RAW is marked once its JPEG has been opened and
-checked. Nothing is deleted until you delete it. RAWs that FoxCull can't fully read are named and kept.
+- **Develop:** RAWs with real colours, Auto, 24 looks, and one window to export photos. Press E on a photo.
+- **Deleting takes seconds,** and undo brings stars, tags and events back.
+- **A list of deleted files** for cleaning up Google Photos, in Settings → Files & catalog.
 
-**Good to know:** some new Nikon files (high efficiency RAW) can't be read yet, so they show the camera's own preview.
-There's no crop or rotate for photos yet. That comes next, along with these looks for videos.
+**Known problem:** with Develop open, going through RAWs very quickly can make the next photo slow to appear. A
+fix is being tested.
