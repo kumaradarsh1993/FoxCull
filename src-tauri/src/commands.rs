@@ -4698,7 +4698,7 @@ pub async fn export_video_segments(
         match (stop.load(Ordering::SeqCst), out.errors.first()) {
             (true, _) => tell(0, "cancelled", Some(format!("{} of {total} were saved before that", out.exported.len()))),
             (_, Some(e)) => emit_job(&app, Activity { id: "subclips".into(), label: format!("{} of {total} subclips couldn't be saved", out.failed.len()), done: total, total, state: "error".into(), detail: Some(e.clone()), ..Default::default() }),
-            _ => tell(total, "done", None),
+            _ => emit_job(&app, Activity { id: "subclips".into(), label: format!("Saved {total} subclip{}", if total == 1 { "" } else { "s" }), done: total, total, state: "done".into(), ..Default::default() }),
         }
         Ok(out)
     })
@@ -5235,7 +5235,7 @@ fn ffmpeg_reason(err_text: &str) -> String {
         ([.., a, b], _) if a != b => format!("{a} / {b}"),
         ([.., a], _) => a.to_string(),
         (_, Some(last)) => last.clone(),
-        _ => "ffmpeg export failed".into(),
+        _ => "the converter stopped without saying why".into(),
     }
 }
 
@@ -5262,7 +5262,7 @@ mod ffmpeg_reason_tests {
             "Error opening output Q:/z.mp4: No such file or directory"
         );
         assert_eq!(ffmpeg_reason("\nConversion failed!\n"), "Conversion failed!");
-        assert_eq!(ffmpeg_reason("  \n"), "ffmpeg export failed");
+        assert_eq!(ffmpeg_reason("  \n"), "the converter stopped without saying why");
     }
 }
 

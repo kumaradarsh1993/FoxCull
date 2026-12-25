@@ -205,7 +205,11 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
     } else {
         match out.failed.first() {
             _ if out.cancelled => tell(done, "cancelled", Some(format!("{} of {total} were exported before that", out.made.len()))),
-            None => tell(done, "done", None),
+            None => {
+                let n = out.made.len();
+                let label = format!("Exported {n} photo{}", if n == 1 { "" } else { "s" });
+                emit_job(app, Activity { id: job.to_string(), label, done, total, state: "done".into(), ..Default::default() })
+            }
             Some(f) => emit_job(
                 app,
                 Activity {
