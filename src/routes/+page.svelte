@@ -12,6 +12,7 @@
     LABEL_VAR,
     type MediaItem,
     type TreeDir,
+    type TrashOutcome,
     type LibraryInfo,
     type TrashItem,
     type EventInfo,
@@ -54,6 +55,8 @@
   import DevelopMenu from "$lib/components/develop/DevelopMenu.svelte";
   import ExportSheet from "$lib/components/develop/ExportSheet.svelte";
   import { photoExport, type Outcome } from "$lib/photo-export.svelte";
+  import { saves, type Field, type Marked } from "$lib/saves.svelte";
+  import StatusLine from "$lib/components/StatusLine.svelte";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -83,6 +86,8 @@
   let items = $state<MediaItem[]>([]);
   let loading = $state(false);
   let writable = $state(true);
+  /** Why the folder couldn't be opened, until it can. */
+  let openFailed = $state<string | null>(null);
 
   let activeIndex = $state(0);
   let selected = $state<Set<string>>(new Set());
@@ -1183,7 +1188,10 @@
     let wasView = view;
     let wasIndex = activeIndex;
     try {
-      libInfo = await api.setLibraryRoot(rootForDir(dir));
+      const root = rootForDir(dir);
+      if (libInfo && !samePath(root, libInfo.root)) await saves.settled(); // they belong to the drive being left
+      libInfo = await api.setLibraryRoot(root);
+      openFailed = null;
       const found = await api.listFolderMedia(dir, settings.s.includeSub, several ? dirs.filter((d) => d !== dir) : undefined);
       if (gen !== openGen) return; // superseded — the newer open owns the view
       // With the new list, not before it: clearing the dates first sorted the
@@ -1201,6 +1209,7 @@
       if (gen !== openGen) return;
       items = [];
       folderRefreshKey++;
+      openFailed = String(e);
       console.error(e);
     }
     if (gen !== openGen) return;
@@ -2115,13 +2124,16 @@
     const s = inStack(it);
     if (!it || !s) return showUndoToast("This one isn't in a stack");
     if (stacks.folded(s) && !s.burst) return showUndoToast("Open the stack first (O), then choose the file to keep");
+    if (noMarks()) return;
     const rest = new Set(stacks.rest(it.path));
     const mine = s.items.filter((i) => !rest.has(i) && i.flag === "reject"); // it was out, now it is the one
     const before = snapMarks([...new Set([it, ...rest, ...mine])]); // with the kept one, so undo stays on it
     for (const i of rest) i.flag = "reject";
     for (const i of mine) i.flag = null;
-    api.setFlagMany([...rest].map((i) => i.path), "reject").catch(() => {});
-    if (mine.length) api.setFlagMany(mine.map((i) => i.path), null).catch(() => {});
+    const out = [...rest].map((i) => i.path);
+    void save("flag", [...rest], before, () => api.setFlagMany(out, "reject"));
+    const back = mine.map((i) => i.path);
+    if (back.length) void save("flag", mine, before, () => api.setFlagMany(back, null));
     commitUndo("Keep one of the stack", before);
     showUndoToast(`Kept ${it.name}, rejected ${rest.size}`);
   }
@@ -2345,7 +2357,7 @@
    *  a filesystem move, so unlike a mark it asks first, and it is deliberately
    *  NOT redoable: "redo" on a delete would silently re-trash files while the
    *  user is stepping back through history. */
-  type DeleteEntry = { kind: "delete"; label: string; stored: string[] };
+  type DeleteEntry = { kind: "delete"; label: string; stored: string[]; run: number };
   type DevelopEntry = { kind: "develop" } & DevelopUndo;
   type UndoEntry = MarkEntry | DeleteEntry | DevelopEntry;
   const UNDO_CAP = 100;
@@ -2389,6 +2401,32 @@
     askValue = "";
     await a?.onconfirm?.(value);
   }
+  /** The open drive can't be written to: nothing is marked that would be lost.
+   *  True = leave it; the line over the photos says why. */
+  let noMarksTold = $state(0);
+  function noMarks(): boolean {
+    if (libInfo?.marks !== "none") return false;
+    noMarksTold++;
+    return true;
+  }
+  /** Save what was just changed on `ts`. One that can't be saved is taken back
+   *  on screen, and a line says so (saves.svelte.ts). */
+  function save(field: Field, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: () => Promise<unknown>): Promise<boolean> {
+    const was = new Map(before.map((s) => [s.path, s[field]]));
+    return saves.add(field, ts, ts.map((i) => was.get(i.path) as MediaItem[Field]), run);
+  }
+  saves.root = () => libInfo?.root ?? "";
+  saves.show = (to) => {
+    const byPath = itemsByPath(to.map((s) => s.path));
+    for (const s of to) {
+      const it = byPath.get(s.path);
+      if (it) Object.assign(it, { [s.field]: s.value });
+    }
+    // Steps that didn't come about are none to take back.
+    const lost = (e: UndoEntry) => e.kind === "marks" && e.after.some((a) => byPath.has(a.path) && JSON.stringify(a) !== JSON.stringify(snapMarks([byPath.get(a.path)!])[0]));
+    while (undoStack.length && lost(undoStack[undoStack.length - 1])) undoStack = undoStack.slice(0, -1);
+    void refreshTags();
+  };
   function showUndoToast(msg: string) {
     undoToast = msg;
     clearTimeout(undoToastTimer);
@@ -2419,12 +2457,39 @@
     redoStack = [];
     api.logEvent(`MARK ${label} (${before.length} item${before.length === 1 ? "" : "s"})`);
   }
-  /** Record a dispose so Undo can pull it back out of the in-app Trash. */
-  function commitDeleteUndo(stored: string[]) {
-    if (!stored.length) return;
-    const label = `Delete ${stored.length} file${stored.length === 1 ? "" : "s"}`;
-    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "delete", label, stored }];
+  /** The delete that is going on. It is a step to undo from its first moment:
+   *  Ctrl+Z ends it after the file it is at, and brings back what went. */
+  let deleting: { run: number; stop: boolean; ended: Promise<TrashOutcome | null> } | null = null;
+  let deleteRuns = 0;
+  function commitDeleteUndo(run: number, n: number) {
+    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "delete", label: `Delete ${n} file${n === 1 ? "" : "s"}`, stored: [], run }];
     redoStack = [];
+  }
+  async function undoRunningDelete(d: NonNullable<typeof deleting>) {
+    undoStack = undoStack.filter((e) => e.kind !== "delete" || e.run !== d.run);
+    d.stop = true;
+    let out: TrashOutcome | null | undefined;
+    void d.ended.then((r) => (out = r));
+    // Asked again until it ends: it may not have begun when this comes.
+    while (out === undefined) {
+      void api.cancelJob("trash-delete");
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    const went = out?.trashed ?? [];
+    const back = went.length ? await api.restoreTrash(went, true) : { restored: 0, failed: [] as string[] };
+    const kept = (out?.deleted ?? 0) - went.length;
+    showUndoToast(
+      back.failed.length
+        ? `${back.restored} came back, ${back.failed.length} couldn't be restored: see the Trash`
+        : kept > 0
+          ? `Stopped. ${kept} file${kept === 1 ? " is" : "s are"} in the Recycle Bin already`
+          : back.restored
+            ? `Delete undone: ${back.restored} file${back.restored === 1 ? "" : "s"} came back`
+            : "Delete undone: nothing was deleted yet",
+    );
+    api.logEvent(`UNDO a running delete → restored ${back.restored}`);
+    void refreshTrashCount();
+    if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
   }
   /** Re-apply a snapshot: reconcile each item's marks to it and persist only the
    *  fields that actually differ (`from` = how the marks were until now). Files
@@ -2438,11 +2503,14 @@
     let away: string | null = null;
     // Saved together per value, like the marks themselves: one write for a
     // whole selection, not one per file.
-    const writes = new Map<string, { paths: string[]; save: (paths: string[]) => Promise<unknown> }>();
-    const write = (key: string, path: string, save: (paths: string[]) => Promise<unknown>) => {
-      const w = writes.get(key);
-      if (w) w.paths.push(path);
-      else writes.set(key, { paths: [path], save });
+    const writes = new Map<string, { field: Field; its: Marked[]; was: MediaItem[Field][]; save: (paths: string[]) => Promise<unknown> }>();
+    // Called before the change, for what it was.
+    const write = (field: Field, to: unknown, it: MarkSnap, save: (paths: string[]) => Promise<unknown>) => {
+      const key = `${field} ${to}`;
+      const w = writes.get(key) ?? { field, its: [], was: [], save };
+      writes.set(key, w);
+      w.its.push(it);
+      w.was.push((it as Marked)[field] as MediaItem[Field]);
     };
     for (const [n, s] of snaps.entries()) {
       let it: MarkSnap | undefined = byPath.get(s.path);
@@ -2453,27 +2521,30 @@
       if (!it) continue;
       done++;
       if (it.rating !== s.rating) {
+        write("rating", s.rating, it, (all) => api.setRatingMany(all, s.rating));
         it.rating = s.rating;
-        write(`rating ${s.rating}`, s.path, (all) => api.setRatingMany(all, s.rating));
       }
       if (it.label !== s.label) {
+        write("label", s.label, it, (all) => api.setLabelMany(all, s.label));
         it.label = s.label;
-        write(`label ${s.label}`, s.path, (all) => api.setLabelMany(all, s.label));
       }
       if (it.flag !== s.flag) {
+        write("flag", s.flag, it, (all) => api.setFlagMany(all, s.flag));
         it.flag = s.flag;
-        write(`flag ${s.flag}`, s.path, (all) => api.setFlagMany(all, s.flag));
       }
-      const cur = new Set(it.tags);
-      const want = new Set(s.tags);
-      for (const t of want) if (!cur.has(t)) write(`tag ${t}`, s.path, (all) => api.addTag(all, t));
-      for (const t of cur) if (!want.has(t)) write(`untag ${t}`, s.path, (all) => api.removeTag(all, t));
-      if (cur.size !== want.size || [...cur].some((t) => !want.has(t))) {
+      const cur = it.tags;
+      const plus = s.tags.filter((t) => !cur.includes(t));
+      const minus = cur.filter((t) => !s.tags.includes(t));
+      if (plus.length || minus.length) {
+        write("tags", `${JSON.stringify([plus, minus])}`, it, async (all) => {
+          for (const t of plus) await api.addTag(all, t);
+          for (const t of minus) await api.removeTag(all, t);
+        });
         it.tags = [...s.tags];
         tagsTouched = true;
       }
     }
-    const saved = Promise.all([...writes.values()].map((w) => w.save(w.paths).catch(() => {})));
+    const saved = Promise.all([...writes.values()].map((w) => saves.add(w.field, w.its, w.was, () => w.save(w.its.map((i) => i.path)))));
     if (tagsTouched) void saved.then(refreshTags);
     // An undo you can't see is a guess: go to the photo it changed.
     if (byPath.size && !(here && byPath.has(here))) {
@@ -2495,6 +2566,8 @@
       showUndoToast("Nothing to undo");
       return;
     }
+    if (e.kind === "delete" && deleting?.run === e.run) return undoRunningDelete(deleting);
+    if (e.kind === "marks" && noMarks()) return;
     if (e.kind === "delete") {
       // Files come back out of the Trash — a real filesystem move, and one that
       // can arrive mid-way through a run of rapid Ctrl+Z presses. Confirm before
@@ -2533,6 +2606,7 @@
       showUndoToast("Nothing to redo");
       return;
     }
+    if (e.kind === "marks" && noMarks()) return;
     redoStack = redoStack.slice(0, -1);
     if (e.kind === "delete") return; // never re-delete from history (see DeleteEntry)
     undoStack = [...undoStack, e];
@@ -2543,36 +2617,38 @@
 
   function rate(r: number) {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     if (ts.length === 1) {
-      ts[0].rating = ts[0].rating === r ? 0 : r;
-      api.setRating(ts[0].path, ts[0].rating).catch(() => {});
+      const to = ts[0].rating === r ? 0 : r;
+      ts[0].rating = to;
+      void save("rating", ts, before, () => api.setRating(before[0].path, to));
     } else {
       // As for one: the rating they all have already comes off again.
       if (r && ts.every((i) => i.rating === r)) r = 0;
       for (const it of ts) it.rating = r;
-      api.setRatingMany(ts.map((i) => i.path), r).catch(() => {});
+      void save("rating", ts, before, () => api.setRatingMany(before.map((i) => i.path), r));
     }
     commitUndo(r === 0 ? "Clear stars" : `Rate ${"★".repeat(r)}`, before);
   }
   function label(key: string) {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     if (ts.length === 1) {
-      ts[0].label = ts[0].label === key ? null : key;
-      api.setLabel(ts[0].path, ts[0].label).catch(() => {});
+      const to = ts[0].label === key ? null : key;
+      ts[0].label = to;
+      void save("label", ts, before, () => api.setLabel(before[0].path, to));
     } else {
       const next = ts.every((i) => i.label === key) ? null : key;
       for (const it of ts) it.label = next;
-      api.setLabelMany(ts.map((i) => i.path), next).catch(() => {});
+      void save("label", ts, before, () => api.setLabelMany(before.map((i) => i.path), next));
     }
     commitUndo(`Label ${key}`, before);
   }
   function flag(f: "pick" | "reject") {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     // Toggle semantics that match the Reject/Pick toolbar buttons (rejectSelected):
     // if EVERY target already carries this flag, pressing the key clears it on all
     // of them; otherwise it sets the flag on all. This makes X/P un-flag a whole
@@ -2580,13 +2656,12 @@
     const before = snapMarks(ts);
     const next = ts.every((i) => i.flag === f) ? null : f;
     for (const it of ts) it.flag = next;
-    if (ts.length === 1) api.setFlag(ts[0].path, next).catch(() => {});
-    else api.setFlagMany(ts.map((i) => i.path), next).catch(() => {});
+    void save("flag", ts, before, () => (before.length === 1 ? api.setFlag(before[0].path, next) : api.setFlagMany(before.map((i) => i.path), next)));
     commitUndo(next === null ? `Un${f}` : f === "reject" ? "Reject" : "Pick", before);
   }
   function unset() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) {
       it.rating = 0;
@@ -2594,56 +2669,52 @@
       it.flag = null;
     }
     const paths = ts.map((i) => i.path);
-    if (ts.length === 1) {
-      api.setRating(paths[0], 0).catch(() => {});
-      api.setLabel(paths[0], null).catch(() => {});
-      api.setFlag(paths[0], null).catch(() => {});
-    } else {
-      api.setRatingMany(paths, 0).catch(() => {});
-      api.setLabelMany(paths, null).catch(() => {});
-      api.setFlagMany(paths, null).catch(() => {});
-    }
+    void save("rating", ts, before, () => api.setRatingMany(paths, 0));
+    void save("label", ts, before, () => api.setLabelMany(paths, null));
+    void save("flag", ts, before, () => api.setFlagMany(paths, null));
     commitUndo("Clear marks", before);
   }
 
   function clearRatings() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.rating = 0;
     const paths = ts.map((i) => i.path);
-    (ts.length === 1 ? api.setRating(paths[0], 0) : api.setRatingMany(paths, 0)).catch(() => {});
+    void save("rating", ts, before, () => api.setRatingMany(paths, 0));
     commitUndo("Clear stars", before);
   }
 
   function clearLabels() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.label = null;
     const paths = ts.map((i) => i.path);
-    (ts.length === 1 ? api.setLabel(paths[0], null) : api.setLabelMany(paths, null)).catch(() => {});
+    void save("label", ts, before, () => api.setLabelMany(paths, null));
     commitUndo("Clear labels", before);
   }
 
   function clearFlags() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.flag = null;
     const paths = ts.map((i) => i.path);
-    (ts.length === 1 ? api.setFlag(paths[0], null) : api.setFlagMany(paths, null)).catch(() => {});
+    void save("flag", ts, before, () => api.setFlagMany(paths, null));
     commitUndo("Clear flags", before);
   }
 
   async function clearTagsOnTargets() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     const paths = ts.map((i) => i.path);
     const tags = [...new Set(ts.flatMap((i) => i.tags))];
     for (const it of ts) it.tags = [];
-    for (const tag of tags) await api.removeTag(paths, tag).catch(() => {});
+    await save("tags", ts, before, async () => {
+      for (const tag of tags) await api.removeTag(paths, tag);
+    });
     refreshTags();
     commitUndo("Clear tags", before);
   }
@@ -2653,18 +2724,20 @@
     await clearTagsOnTargets();
   }
 
+  const snapEvents = (ts: MediaItem[]) => ts.map((i) => ({ path: i.path, events: [...i.events] }));
   /** Remove every event membership from the selection (part of Clear metadata). */
   async function clearEventsOnTargets() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const names = [...new Set(ts.flatMap((i) => i.events))];
     if (!names.length) return;
     const paths = ts.map((i) => i.path);
+    const ids = names.flatMap((name) => eventByName.get(name)?.id ?? []);
+    const before = snapEvents(ts);
     for (const it of ts) it.events = [];
-    for (const name of names) {
-      const ev = eventByName.get(name);
-      if (ev) await api.removeFromEvent(ev.id, paths).catch(() => {});
-    }
+    await save("events", ts, before, async () => {
+      for (const id of ids) await api.removeFromEvent(id, paths);
+    });
     if (eventFilter && !items.some((i) => i.events.includes(eventFilter!))) eventFilter = null;
     await refreshEvents();
   }
@@ -2718,11 +2791,11 @@
   async function addTagToTargets() {
     const tag = tagInput.trim();
     const ts = targets();
-    if (!tag || !ts.length) return;
+    if (!tag || !ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) if (!it.tags.includes(tag)) it.tags = [...it.tags, tag];
     tagInput = "";
-    await api.addTag(ts.map((i) => i.path), tag).catch(() => {});
+    await save("tags", ts, before, () => api.addTag(before.map((i) => i.path), tag));
     refreshTags();
     commitUndo(`Tag "${tag}"`, before);
   }
@@ -2745,10 +2818,10 @@
    *  not, which made "tag these forty, then untag them" a forty-click undo. */
   async function removeTagFromTargets(tag: string) {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.tags = it.tags.filter((t) => t !== tag);
-    await api.removeTag(ts.map((i) => i.path), tag).catch(() => {});
+    await save("tags", ts, before, () => api.removeTag(before.map((i) => i.path), tag));
     refreshTags();
     if (tagFilter === tag && !items.some((i) => i.tags.includes(tag))) tagFilter = null;
     commitUndo(`Untag "${tag}"${ts.length > 1 ? ` (${ts.length})` : ""}`, before);
@@ -2770,25 +2843,27 @@
 
   async function addTargetsToEvent(id: number, name: string) {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
+    const before = snapEvents(ts);
     for (const it of ts) if (!it.events.includes(name)) it.events = [...it.events, name];
-    await api.addToEvent(id, ts.map((i) => i.path)).catch(() => {});
+    const ok = await save("events", ts, before, () => api.addToEvent(id, before.map((i) => i.path)));
     await refreshEvents();
-    activity.local("event-add", `Added ${ts.length} to “${name}”`, 1, 1);
+    if (ok) activity.local("event-add", `Added ${ts.length} to “${name}”`, 1, 1);
   }
 
   async function removeTargetsFromEvent(id: number, name: string) {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
+    const before = snapEvents(ts);
     for (const it of ts) it.events = it.events.filter((e) => e !== name);
-    await api.removeFromEvent(id, ts.map((i) => i.path)).catch(() => {});
+    await save("events", ts, before, () => api.removeFromEvent(id, before.map((i) => i.path)));
     if (eventFilter === name && !items.some((i) => i.events.includes(name))) eventFilter = null;
     await refreshEvents();
   }
 
   function newEventForTargets() {
     const ts = targets();
-    if (!ts.length) return;
+    if (!ts.length || noMarks()) return;
     openAsk({
       title: "New event",
       body: `Name this event — the ${ts.length} selected item${ts.length === 1 ? "" : "s"} will start it. Events span folders, so anything you add later joins the same block wherever it lives.`,
@@ -2816,7 +2891,12 @@
   /** Make the active item the face of one of its events. */
   async function setEventCoverFromActive(ev: EventInfo) {
     if (!active) return;
-    await api.setEventCover(ev.id, active.path).catch(() => {});
+    try {
+      await api.setEventCover(ev.id, active.path);
+    } catch (e) {
+      openAsk({ title: "The cover wasn't saved", body: String(e) });
+      return;
+    }
     await refreshEvents();
     activity.local("event-cover", `“${ev.name}” cover set`, 1, 1);
   }
@@ -2860,7 +2940,12 @@
       body: `The ${ev.count} photo${ev.count === 1 ? "" : "s"} in it are not touched — only the grouping goes away. Nothing is removed from disk.`,
       confirmLabel: "Delete event",
       onconfirm: async () => {
-        await api.deleteEvent(ev.id).catch(() => {});
+        try {
+          await api.deleteEvent(ev.id);
+        } catch (e) {
+          openAsk({ title: "Could not delete the event", body: String(e) });
+          return;
+        }
         for (const it of items) {
           if (it.events.includes(ev.name)) it.events = it.events.filter((e) => e !== ev.name);
         }
@@ -3086,11 +3171,11 @@
   }
   function rejectSelected() {
     const sel = targets();
-    if (!sel.length) return;
+    if (!sel.length || noMarks()) return;
     const before = snapMarks(sel);
     const next = sel.every((i) => i.flag === "reject") ? null : "reject";
     for (const it of sel) it.flag = next;
-    api.setFlagMany(sel.map((i) => i.path), next).catch(() => {});
+    void save("flag", sel, before, () => api.setFlagMany(before.map((i) => i.path), next));
     commitUndo(next === null ? "Unreject" : "Reject", before);
   }
 
@@ -3472,7 +3557,19 @@
     // It used to ask the catalog, which answers for the whole drive, so rejects
     // left in other folders went along unseen.
     const paths = items.filter((i) => i.flag === "reject" && !i.missing).map((i) => i.path);
-    if (!paths.length) return;
+    if (!paths.length || deleting) return;
+    const run = ++deleteRuns;
+    let over: (r: TrashOutcome | null) => void = () => {};
+    const mine = (deleting = { run, stop: false, ended: new Promise<TrashOutcome | null>((r) => (over = r)) });
+    commitDeleteUndo(run, paths.length);
+    try {
+      await deleteNow(paths, mine, (r) => over(r));
+    } finally {
+      if (deleting === mine) deleting = null;
+      over(null);
+    }
+  }
+  async function deleteNow(paths: string[], mine: NonNullable<typeof deleting>, over: (r: TrashOutcome | null) => void) {
     // A sprite build / warm pass may hold one of these files open — on Windows
     // that open handle makes the dispose rename fail "in use". Cancel background
     // work and give the current ffmpeg frame extraction a beat to drain (builds
@@ -3480,12 +3577,16 @@
     api.cancelAllSprites();
     api.cancelWarm();
     await new Promise((r) => setTimeout(r, 350));
+    if (mine.stop) return;
     // "folder" -> the active drive's _FoxCull/recycle (recoverable in-app Trash);
     // "recycle" → the OS Recycle Bin / Trash.
     const out = await api.disposeRejected(paths, settings.s.deleteMode);
-    // Deletes into the in-app Trash are undoable — record the batch BEFORE the
-    // folder reload, so Ctrl+Z right after a delete pulls exactly these back.
-    commitDeleteUndo(out.trashed);
+    // Taken back while it ran: whoever did that brings the files back.
+    if (mine.stop) return over(out);
+    // From here on Ctrl+Z restores exactly these, and asks first. (Nothing to
+    // restore: they went to the Recycle Bin, or none could be deleted.)
+    deleting = null;
+    undoStack = undoStack.flatMap((e) => (e.kind !== "delete" || e.run !== mine.run ? [e] : out.trashed.length ? [{ ...e, label: `Delete ${out.trashed.length} file${out.trashed.length === 1 ? "" : "s"}`, stored: out.trashed }] : []));
     if (out.failed.length) {
       // Don't fail silently, and don't guess: the backend now says WHY each file
       // survived (locked by another program vs. Windows permissions), and those
@@ -4390,8 +4491,8 @@
 
   <!-- ░ center ░ -->
   <main class="center">
-    {#if !writable && currentDir}
-      <div class="banner">Read-only location — rating works; the delete sweep is disabled here.</div>
+    {#if currentDir}
+      <StatusLine info={libInfo} {writable} failed={openFailed} drive={driveLabelOf(libInfo?.root ?? currentDir)} nudge={noMarksTold} onreopen={() => void openFolder(currentDir!)} />
     {/if}
 
     {#if inTrashFolder}
@@ -5153,7 +5254,7 @@
         <button class="btn sm danger" disabled={!trows.length} onclick={() => purgeSelected(trows)} title="Erase from the disk: no undo (Delete)">Delete permanently</button>
       </div>
     {:else if active}
-      <div class="info">
+      <div class="info" class:looking={libInfo?.marks === "none"}>
         <span class="activeIdentity">
           {#if selectionSummary}
             <span class="name" title={`Active: ${active.name}`}>{selectionSummary.name}</span>
@@ -5329,7 +5430,7 @@
   .app.fs .tree,
   .app.fs .treeSplit,
   .app.fs .bar,
-  .app.fs .banner,
+  .app.fs :global(.statusLine:not(.bad)),
   .app.fs .info,
   .app.fs .treeRestore { display: none; }
   .tree { display: flex; flex-direction: column; background: var(--bg-panel); border-right: 1px solid var(--border); flex: 0 0 auto; min-width: 0; transition: width 0.14s ease; }
@@ -5610,6 +5711,8 @@
   .menuSep { height: 1px; margin: 3px 4px; background: var(--border); }
   /* Undo/redo feedback (Ctrl+Z / Ctrl+Y): transient, bottom-center, never
      intercepts the pointer. */
+  /* A drive that can't be written to: its marks show, and can't be changed. */
+  .info.looking :is(.rate, .dot, .btn:not(.hold), .clearWrap, .tagx, .taginput) { opacity: 0.45; pointer-events: none; }
   .undoToast {
     position: fixed;
     left: 50%;

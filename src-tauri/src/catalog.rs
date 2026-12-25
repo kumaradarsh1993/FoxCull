@@ -22,6 +22,8 @@ pub struct Catalog {
     /// The open library's catalog, whose developed photos `developed` knows. The
     /// catalog of another drive, opened for a moment to move files there, isn't.
     main: AtomicBool,
+    /// Only looked at: its drive can't be written to (`away.rs`).
+    look: AtomicBool,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -159,6 +161,7 @@ impl Catalog {
         Ok(Self {
             conn: Mutex::new(Self::open_conn(path)?),
             main: AtomicBool::new(false),
+            look: AtomicBool::new(false),
         })
     }
 
@@ -179,12 +182,27 @@ impl Catalog {
     /// SSD, or back to the default). The in-flight connection is swapped under
     /// the lock; callers migrate/copy the file first if needed.
     pub fn reopen(&self, path: &Path) -> rusqlite::Result<()> {
+        self.reopen_as(path, false)
+    }
+
+    /// The same one again, after its drive was away.
+    pub fn reopen_same(&self, path: &Path) -> rusqlite::Result<()> {
+        self.reopen_as(path, self.look.load(Ordering::SeqCst))
+    }
+
+    /// `look`: to look at only (`away.rs`). Every save then fails, so nothing is
+    /// marked that would be gone again later.
+    pub fn reopen_as(&self, path: &Path, look: bool) -> rusqlite::Result<()> {
         // Leave the outgoing drive's catalog complete on its own: it may be
         // unplugged next, or copied without its `-wal`.
         self.checkpoint();
         let conn = Self::open_conn(path)?;
+        if look {
+            conn.execute_batch("PRAGMA query_only=ON;")?;
+        }
         self.tell_developed(&conn);
         *self.conn.lock() = conn;
+        self.look.store(look, Ordering::SeqCst);
         Ok(())
     }
 

@@ -1,4 +1,5 @@
 mod auto;
+mod away;
 mod beats;
 mod cameras;
 mod cast;
@@ -173,6 +174,7 @@ pub fn run() {
             updates::update_status,
             updates::download_and_install,
             commands::set_library_root,
+            away::catalog_trouble,
             commands::list_drives,
             commands::list_tree,
             commands::set_scan_excludes,

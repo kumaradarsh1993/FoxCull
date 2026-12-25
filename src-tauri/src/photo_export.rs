@@ -187,8 +187,23 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
     let mut out = out.into_inner();
     out.cancelled = stop.load(Ordering::SeqCst);
     job_finished(job, &stop);
-    let detail = (!out.failed.is_empty()).then(|| format!("{} could not be exported", out.failed.len()));
-    tell(done.into_inner() as u64, if out.cancelled { "cancelled" } else { "done" }, detail);
+    let done = done.into_inner() as u64;
+    match out.failed.first() {
+        _ if out.cancelled => tell(done, "cancelled", Some(format!("{} of {total} were exported before that", out.made.len()))),
+        None => tell(done, "done", None),
+        Some(f) => emit_job(
+            app,
+            Activity {
+                id: job.to_string(),
+                label: if total == 1 { "The photo couldn't be exported".into() } else { format!("{} of {total} photos couldn't be exported", out.failed.len()) },
+                done,
+                total,
+                state: "error".into(),
+                detail: Some(f.reason.clone()),
+                ..Default::default()
+            },
+        ),
+    }
     crate::log::line(&format!(
         "EXPORT photos={} made={} copied={} from-preview={} failed={} bytes={} of {}",
         total,

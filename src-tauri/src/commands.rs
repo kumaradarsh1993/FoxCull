@@ -173,6 +173,9 @@ struct Library {
     cache: PathBuf,
     recycle: PathBuf,
     on_drive: bool,
+    /// The drive's own catalog, when the drive can't be written to: a copy of it
+    /// is opened to look at.
+    look: Option<PathBuf>,
 }
 
 /// Can we create files directly in `dir`? Decides on-drive vs app-data fallback.
@@ -183,7 +186,8 @@ fn is_writable(dir: &Path) -> bool {
             let _ = std::fs::remove_file(&probe);
             true
         }
-        Err(_) => false,
+        // Full is another trouble: the catalog there opens, and says so itself.
+        Err(e) => e.kind() == std::io::ErrorKind::StorageFull,
     }
 }
 
@@ -204,23 +208,27 @@ fn drive_id(root: &Path) -> String {
 
 /// Resolve the library for a drive: on the drive itself (`<drive>/_FoxCull`) when
 /// writable, else a per-drive folder under app-data (read-only mounts — e.g. NTFS
-/// on a Mac without Paragon — so rating/culling still works there).
+/// on a Mac without Paragon — so rating/culling still works there). A read-only
+/// drive that has a catalog shows that one, and takes no marks (`away.rs`).
 fn resolve_library(data_root: &Path, root: &Path) -> Library {
     let (dir, on_drive) = if is_writable(root) {
         (root.join(LIB_DIRNAME), true)
     } else {
         (data_root.join("libraries").join(drive_id(root)), false)
     };
+    let own = root.join(LIB_DIRNAME).join("catalog.sqlite");
+    let look = (!on_drive && own.is_file()).then_some(own);
     // The Trash sits beside the user's folders, not inside our hidden library —
     // that is the whole point of the move. A read-only mount can't host it, so
     // that case keeps the old app-data location.
-    let recycle = if on_drive {
+    let recycle = if on_drive || look.is_some() {
         root.join(TRASH_DIRNAME)
     } else {
         dir.join("recycle")
     };
     Library {
-        catalog: dir.join("catalog.sqlite"),
+        catalog: dir.join(if look.is_some() { crate::away::LOOKING } else { "catalog.sqlite" }),
+        look,
         cache: dir.join("thumbs"),
         recycle,
         dir,
@@ -264,11 +272,13 @@ fn migrate_recycle(old: &Path, new: &Path, catalog: &Catalog) {
         .collect();
     let mut rows: Vec<(String, String, String, i64)> = Vec::new();
     let mut drop_old: Vec<String> = Vec::new();
+    let mut left = false;
     for (path, mtime, _) in found {
         let rel = rel_under(old, &path);
         let name = rel_name(&rel).to_string();
         let target = uniquify(new.join(&name));
         if std::fs::rename(&path, &target).is_err() {
+            left = true;
             continue;
         }
         let stored = rel_under(new, &target);
@@ -292,7 +302,10 @@ fn migrate_recycle(old: &Path, new: &Path, catalog: &Catalog) {
         ));
     }
     write_trash_index(new, catalog);
-    let _ = std::fs::remove_dir_all(old);
+    // One that couldn't be moved (in use) stays where it is, for the next time.
+    if !left {
+        let _ = std::fs::remove_dir_all(old);
+    }
 }
 
 // ── background-activity reporting (the job centre, bottom of the sidebar) ────
@@ -485,6 +498,8 @@ pub struct TrashOutcome {
     /// this batch. Empty in OS-recycle-bin mode, where we hold no handle on
     /// what the shell took.
     pub trashed: Vec<String>,
+    /// Stopped half way (Ctrl+Z): the files not named here weren't touched.
+    pub cancelled: bool,
 }
 
 /// Path relative to the active library root, using `/` separators so the same
@@ -659,6 +674,18 @@ pub struct LibraryInfo {
     pub on_drive: bool,
     /// Whether the opened drive root is writable (proxy for "can delete here").
     pub writable: bool,
+    /// Where marks go: "drive"; "here" = the drive can't be written to and has no
+    /// catalog, so they are kept on this computer; "none" = it can't be written
+    /// to, and its own catalog is only looked at.
+    pub marks: &'static str,
+}
+
+fn marks_go(on_drive: bool, catalog: &Path) -> &'static str {
+    match on_drive {
+        true => "drive",
+        false if catalog.ends_with(crate::away::LOOKING) => "none",
+        false => "here",
+    }
 }
 
 /// Activate the library for the drive that `root` lives on, switching the catalog,
@@ -688,7 +715,20 @@ pub fn set_library_root(
     let current = state.catalog_path.lock().clone();
     if current != lib.catalog {
         std::fs::create_dir_all(&lib.dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&lib.recycle).ok();
+        if let Some(own) = &lib.look {
+            crate::away::copy_to_look(own, &lib.catalog).map_err(|e| format!("its catalog can't be read: {e}"))?;
+            crate::log::line(&format!("CATALOG {} can't be written to: looking at a copy of its catalog", drive.display()));
+        } else {
+            std::fs::create_dir_all(&lib.recycle).ok();
+        }
+        // Marks an earlier FoxCull took on this computer for a drive that has a
+        // catalog of its own. Nothing is done with them, but it is worth knowing.
+        let here = state.data_root.join("libraries").join(drive_id(&drive)).join("catalog.sqlite");
+        if here != lib.catalog && here.is_file() {
+            if let Some(n) = crate::away::marks_in(&here).filter(|n| *n > 0) {
+                crate::log::line(&format!("CATALOG marks for {n} file(s) of {} are also on this computer: {}", drive.display(), here.display()));
+            }
+        }
 
         // Seed/adopt a fresh per-drive catalog without ever destroying the source.
         let mut legacy_to_remove: Option<PathBuf> = None;
@@ -726,15 +766,17 @@ pub fn set_library_root(
         std::fs::create_dir_all(&lib.cache).ok();
 
         catalog
-            .reopen(&lib.catalog)
-            .map_err(|e| format!("failed to open catalog: {e}"))?;
+            .reopen_as(&lib.catalog, lib.look.is_some())
+            .map_err(|e| format!("its catalog can't be opened: {e}"))?;
         *state.catalog_path.lock() = lib.catalog.clone();
         *state.cache_dir.lock() = lib.cache.clone();
         *state.lib_dir.lock() = lib.dir.clone();
         *state.recycle_dir.lock() = lib.recycle.clone();
         // Relocate a pre-existing hidden recycle folder into the visible Trash.
         // Same volume, so even an 18 GB clip is an instant rename.
-        migrate_recycle(&lib.dir.join("recycle"), &lib.recycle, &catalog);
+        if lib.look.is_none() {
+            migrate_recycle(&lib.dir.join("recycle"), &lib.recycle, &catalog);
+        }
         let _ = app.asset_protocol_scope().allow_directory(&lib.cache, true);
         let _ = app.asset_protocol_scope().allow_directory(&lib.recycle, true);
 
@@ -767,6 +809,7 @@ pub fn set_library_root(
         recycle: lib.recycle.to_string_lossy().to_string(),
         on_drive: lib.on_drive,
         writable: is_writable(&drive),
+        marks: marks_go(lib.on_drive, &lib.catalog),
     })
 }
 
@@ -4598,7 +4641,21 @@ pub async fn export_video_segments(
             }
             emit_activity(&app, "subclips", &label, i as u64 + 1, total, "running");
         }
-        emit_activity(&app, "subclips", &label, total, total, "done");
+        match out.errors.first() {
+            None => emit_activity(&app, "subclips", &label, total, total, "done"),
+            Some(why) => emit_job(
+                &app,
+                Activity {
+                    id: "subclips".into(),
+                    label: format!("{} of {total} subclips couldn't be saved", out.failed.len()),
+                    done: total,
+                    total,
+                    state: "error".into(),
+                    detail: Some(why.clone()),
+                    ..Default::default()
+                },
+            ),
+        }
         Ok(out)
     })
     .await
@@ -7303,7 +7360,7 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
     let drive = crate::library::drive(app);
     let (drive, root_canon) = match drive.and_then(|d| Ok((canonical_active_root(&Some(d.root.clone()))?, d))) {
         Ok((canon, d)) => (d, canon),
-        Err(e) => return TrashOutcome { deleted: 0, failed: paths, errors: vec![e], trashed: Vec::new() },
+        Err(e) => return TrashOutcome { deleted: 0, failed: paths, errors: vec![e], trashed: Vec::new(), cancelled: false },
     };
     let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
     let cache_dir = state.cache_dir.lock().clone();
@@ -7318,9 +7375,14 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
     };
     let progress = crate::library::Progress::new(app, "trash-delete", format!("Deleting {many}"), if folder { None } else { Some("bytes") }, 500);
     let mut done = 0u64;
-    let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new() };
+    let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new(), cancelled: false };
+    let stop = job_token("trash-delete");
     let mut batch: Vec<(String, String, String, i64)> = Vec::new();
     for p in &paths {
+        if stop.load(Ordering::SeqCst) {
+            out.cancelled = true;
+            break;
+        }
         let src = match validate_active_media_file(&root_canon, lib.as_ref(), p) {
             Ok(src) => src,
             Err(e) => {
@@ -7375,6 +7437,7 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
         write_trash_index(&drive.recycle, &drive.db);
     }
     crate::library::reread_catalog(app);
+    job_finished("trash-delete", &stop);
     progress.end();
     out
 }
@@ -7646,6 +7709,7 @@ pub fn library_info(state: State<'_, AppState>) -> LibraryInfo {
         recycle: recycle.to_string_lossy().to_string(),
         on_drive,
         writable,
+        marks: marks_go(on_drive, &catalog),
     }
 }
 

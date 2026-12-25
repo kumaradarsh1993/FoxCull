@@ -117,6 +117,9 @@ export const api = {
   readFileRange: (path: string, offset: number, len: number) =>
     invoke<ArrayBuffer>("read_file_range", { path, offset, len }),
   /** Activate the per-drive library for `root` and return where it lives. */
+  /** A save failed with this: what is wrong, in words ("Drive E: is full"). Opens
+   *  the catalog again when its drive is back. */
+  catalogTrouble: (error: string) => invoke<string>("catalog_trouble", { error }),
   setLibraryRoot: (root: string) =>
     invoke<LibraryInfo>("set_library_root", { root }),
   listDrives: () => invoke<TreeDir[]>("list_drives"),

@@ -176,6 +176,8 @@ export interface TrashOutcome {
   /** Trash keys of what this dispose put in the in-app Trash — the handle an
    *  Undo needs to restore exactly this batch. Empty in OS-recycle-bin mode. */
   trashed: string[];
+  /** Stopped half way: the files not named here weren't touched. */
+  cancelled: boolean;
 }
 
 export interface LibraryInfo {
@@ -189,6 +191,10 @@ export interface LibraryInfo {
   on_drive: boolean;
   /** Whether the drive root is writable (proxy for "can delete here"). */
   writable: boolean;
+  /** Where marks go: the drive's own catalog; "here" = the drive can't be written
+   *  to and has none, so this computer keeps them; "none" = it can't be written
+   *  to, its own catalog is only looked at. */
+  marks: "drive" | "here" | "none";
 }
 
 export interface TrashItem {

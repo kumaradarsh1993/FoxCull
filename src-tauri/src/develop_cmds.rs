@@ -127,8 +127,8 @@ pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Re
         job_finished(&job, &stop);
         let failed = failed.into_inner();
         let seen = done.into_inner();
-        let detail = (!failed.is_empty()).then(|| format!("{} could not be read", failed.len()));
-        tell(seen as u64, if cancelled { "cancelled" } else { "done" }, detail);
+        let state = if cancelled { "cancelled" } else if failed.is_empty() { "done" } else { "error" };
+        tell(seen as u64, state, failed.first().map(|f| format!("{} of {total} couldn't be done: {}", failed.len(), f.reason)));
         Ok(AutoOutcome { done: seen - failed.len(), failed, cancelled })
     })
     .await
