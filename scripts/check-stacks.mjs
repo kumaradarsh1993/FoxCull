@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const src = readFileSync(new URL("../src/lib/stacks.ts", import.meta.url), "utf8");
 const js = ts.transpileModule(src, { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
-const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins, ownFiles } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
+const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins, ownFiles, withVideos, toMove } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
 
 const kindOf = (e) => ({ nef: "raw", dng: "raw", arw: "raw", mp4: "video", mov: "video" })[e] ?? "image";
 const file = (path) => {
@@ -59,6 +59,27 @@ assert.equal(say(stacks({ "D/a.NEF": null, "D/Exports/a.jpg": null })), "", "tim
   assert.equal(found(all, ["FoxCull Clips/2026-10-12 DJI_1 1.mp4"]), "DJI_1.MP4+2026-10-12 DJI_1 2.mp4", "taken out for good");
   assert.deepEqual(ownFiles(all).map((f) => f.name), ["DJI_1.MP4", "DJI_2.MP4", "2026-10-12 DJI_9 1.mp4"], "a video and its clips: the video");
   assert.equal(ownFiles(all.slice(2)).length, 3, "only the clips chosen: the clips");
+
+  // The clips are the good seconds: whatever happens to the folded stack of the
+  // video, to the video or to its marks, they stay as they are.
+  const [video, second, one, two, lone] = all;
+  const reject = (f) => ({ ...f, flag: "reject", rating: 0 });
+  const plain = (f) => ({ ...f, flag: null, rating: 0 });
+  const pile = { folded: true, items: [video, one, two] };
+  const at = (p) => (pile.items.some((f) => f.path === p) ? pile : undefined);
+  assert.deepEqual(expandTargets([video, second], at), [video, second], "X on a folded video: the video");
+  assert.deepEqual(expandTargets([one], at), [video], "a clip chosen, then folded: what the tile stands for");
+  assert.deepEqual(expandTargets([video], at, true), [video, one, two], "a selection lets go of all of them");
+  assert.deepEqual(expandTargets([one], () => ({ ...pile, folded: false })), [one], "open: the clip alone");
+  assert.equal(coverOf([reject(video), plain(one)], false).path, video.path, "a rejected video isn't stood for by its clip");
+  assert.equal(partlyRejected([reject(video), plain(one), plain(two)]), null, "the video is rejected, not one of three");
+  assert.equal(partlyRejected([plain(video), reject(one)]), null);
+  assert.deepEqual(withVideos([one, two, lone]), [], "a filter hides the video: its clips are no stack");
+  assert.deepEqual(withVideos([video, one]), [video, one]);
+  const away = (f) => f.path.startsWith("FoxCull Clips/");
+  assert.deepEqual(toMove([video, one, two], away), [video], "a move leaves the clips in their folder");
+  assert.deepEqual(toMove([one], away), [one], "unless it is the clip that is moved");
+  assert.deepEqual(toMove([video, one], () => false), [video, one], "in one folder, both chosen: both");
 }
 
 // ── bursts ─────────────────────────────────────────────────────────────────

@@ -104,6 +104,8 @@ pub struct MediaMeta {
     pub events: Vec<String>,
     /// Which camera took it (`library_db.rs`).
     pub camera: Option<crate::library_db::CameraRow>,
+    /// The video this clip was made of, and from where to where (`clips.rs`).
+    pub clip: Option<(String, f64, f64)>,
 }
 
 /// Every photo's Develop settings. One that can't be read (written by a later
@@ -1240,6 +1242,9 @@ impl Catalog {
                           WHERE m.rel = ?1 ORDER BY e.id",
                     ),
                     camera: crate::library_db::camera_of(&conn, rel),
+                    clip: conn
+                        .query_row("SELECT source, in_s, out_s FROM clips WHERE rel = ?1", params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .ok(),
                 }
             })
             .collect()
@@ -1254,7 +1259,7 @@ impl Catalog {
         {
             let t = now();
             for (rel, m) in rows {
-                for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "durations", "event_members", "missing", "cameras"] {
+                for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "durations", "event_members", "missing", "cameras", "clips"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
                 }
                 if let Some((rating, label, flag)) = &m.decision {
@@ -1294,6 +1299,9 @@ impl Catalog {
                 if let Some(c) = &m.camera {
                     crate::library_db::put_camera(&tx, rel, c)?;
                 }
+                if let Some((source, a, b)) = &m.clip {
+                    tx.execute("INSERT INTO clips(rel, source, in_s, out_s) VALUES(?1, ?2, ?3, ?4)", params![rel, source, a, b])?;
+                }
                 for name in &m.events {
                     tx.execute(
                         "INSERT OR IGNORE INTO events(name, created_at) VALUES(?1, ?2)",
@@ -1316,7 +1324,8 @@ impl Catalog {
     /// A copied file inherits its original's marks, tags, trims and events.
     pub fn copy_media_entries(&self, pairs: &[(String, String)]) -> rusqlite::Result<()> {
         let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
-        let metas = self.export_entries(&froms);
+        let mut metas = self.export_entries(&froms);
+        crate::clips::along(&mut metas, pairs);
         let rows: Vec<(String, MediaMeta)> = pairs.iter().map(|(_, to)| to.clone()).zip(metas).collect();
         self.import_entries(&rows)
     }

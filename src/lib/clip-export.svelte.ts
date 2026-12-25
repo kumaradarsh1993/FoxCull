@@ -4,7 +4,7 @@
 import { api } from "$lib/api";
 import { activity } from "$lib/activity.svelte";
 import { CENTRE, type Middle } from "$lib/crop-frame";
-import { kept } from "$lib/segments";
+import { allRejected, toUse } from "$lib/segments";
 import type { ClipShape, MediaItem, VideoSegment } from "$lib/types";
 
 export const SHAPES: { id: ClipShape; label: string; aspect: number | null; hint: string }[] = [
@@ -60,11 +60,13 @@ class ClipExport {
     return sum;
   });
 
-  /** `only`: this one part ticked, the others there to add. */
-  start(videos: MediaItem[], only: VideoSegment | null = null) {
+  /** `only`: this one part ticked, the others there to add. Answers how many
+   *  videos have nothing to export, because all their parts are rejected; when
+   *  that is all of them, no window opens. */
+  start(videos: MediaItem[], only: VideoSegment | null = null): number {
     this.rows = videos.flatMap((item): Row[] => {
-      const parts = kept(item.ranges);
-      if (!parts.length) return [{ key: item.path, item, seg: null, n: 0, stars: item.rating, on: true, frame: { ...CENTRE }, placed: false }];
+      const parts = toUse(item.ranges, only);
+      if (!parts) return [{ key: item.path, item, seg: null, n: 0, stars: item.rating, on: true, frame: { ...CENTRE }, placed: false }];
       return parts.map((seg) => ({
         key: `${item.path}#${seg.in_s}`,
         item,
@@ -76,7 +78,8 @@ class ClipExport {
         placed: false,
       }));
     });
-    if (!this.rows.length) return;
+    const nothing = only ? 0 : videos.filter((i) => allRejected(i.ranges)).length;
+    if (!this.rows.length) return nothing;
     this.min = 0;
     this.at = Math.max(0, this.rows.findIndex((r) => r.on));
     this.lengths = {};
@@ -87,6 +90,7 @@ class ClipExport {
         .then((p) => p.duration > 0 && (this.lengths[item.path] = p.duration))
         .catch(() => {});
     }
+    return nothing;
   }
   close() {
     this.open = false;

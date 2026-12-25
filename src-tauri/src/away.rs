@@ -86,7 +86,7 @@ pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<H
     let stamps = from.stamps();
     let (mine, theirs) = (from.export_entries(&rels), to.export_entries(&rels));
     let (mut rows, mut done) = (Vec::new(), Vec::new());
-    for ((rel, m), t) in rels.into_iter().zip(mine).zip(theirs) {
+    for ((rel, mut m), t) in rels.into_iter().zip(mine).zip(theirs) {
         let (at, size) = file_stamp(&root.join(&rel));
         if (at, size) == (0, 0) {
             continue; // not on this drive
@@ -104,6 +104,8 @@ pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<H
             }
         } else if sure || all {
             done.push(rel.clone());
+            // Exported while the drive was at another computer: still a clip.
+            m.clip = m.clip.or(t.clip);
             rows.push((rel, m));
         } else {
             home.unsure += 1;

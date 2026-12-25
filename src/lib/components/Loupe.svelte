@@ -35,6 +35,7 @@
     shorten,
     rateSeg,
     rejectSeg,
+    allRejected,
     kept,
     REACTION_S,
     markIn as ruleIn,
@@ -356,8 +357,9 @@
       }
     }, 500);
   }
+  const atEnd = (t: number) => t >= (dur || engine?.index.durationS || Infinity) - 0.05;
   function framesSkim(e: ScrubEngine) {
-    const from = cur >= (dur || e.index.durationS) - 0.05 ? 0 : cur;
+    const from = atEnd(cur) ? 0 : cur;
     endSkimmer();
     const mine = new Skimmer(item!.path, e.index, skim, from, {
       box: () => ({ w: stageW, h: stageH }),
@@ -799,9 +801,11 @@
       cannotPlay();
     } else skimOn();
   }
-  /** Skimming on into this clip, now that it's open. */
+  /** Skimming on into this clip, now that it's open or its decoder is there (or
+   *  never will be). Playing or not: with 5x asked for in the meantime, it is the
+   *  player that runs, at 2x. */
   function skimOn() {
-    if (skim && !skimmer && (!vid || vid.paused)) runSkim(skim);
+    if (skim && !skimmer) runSkim(skim);
   }
 
   /** The original can't be shown. A converted preview cached earlier takes its
@@ -857,7 +861,8 @@
     if (t < 0) t = 0;
     if (t > max) t = max;
     cur = t;
-    if (skimmer && engine) return framesSkim(engine); // and on from there
+    // And on from there: at the end, that is the next video.
+    if (skimmer && engine) return atEnd(t) ? skimEnded() : framesSkim(engine);
     seekTo(t / max);
     clearTimeout(seekIdleTimer);
     seekIdleTimer = setTimeout(() => seekTo(t / max, true), 240);
@@ -1368,7 +1373,10 @@
   // a segment's span takes just that segment.
   function dragClip(e: DragEvent, only: number | null) {
     if (!item || !e.dataTransfer) return;
-    const ranges = only == null ? kept(marks.segments).map((x) => ({ ...x })) : marks.segments[only] ? [{ ...marks.segments[only] }] : [];
+    // The rejected ones go along, marked: without them, a clip with nothing but
+    // rejected parts would look like one without parts. One taken by itself is
+    // wanted, rejected or not.
+    const ranges = (only == null ? marks.segments : marks.segments.slice(only, only + 1)).map((x) => ({ ...x, reject: only == null && x.reject }));
     const ref: ClipRef = { path: item.path, name: item.name, kind: item.kind, ext: item.ext, mtime: item.mtime, size: item.size, ranges };
     e.dataTransfer.effectAllowed = "copy";
     e.dataTransfer.setData("application/x-foxcull-clips", JSON.stringify([ref]));
@@ -1657,7 +1665,7 @@
               tabindex="-1"
               draggable="true"
               ondragstart={(e) => dragClip(e, null)}
-              title={kept(segments).length ? `Drag to the Edit window: its ${kept(segments).length} part${kept(segments).length === 1 ? "" : "s"}` : "Drag to the Edit window (the whole clip)"}
+              title={kept(segments).length ? `Drag to the Edit window: its ${kept(segments).length} part${kept(segments).length === 1 ? "" : "s"}` : allRejected(segments) ? "All its parts are rejected, so Edit would leave it out" : "Drag to the Edit window (the whole clip)"}
             >⠿ To Edit</span>
             <button class="miniToggle" class:on={infoVisible} onclick={() => (infoVisible = !infoVisible)} title="Show file information overlay">Info</button>
             <button

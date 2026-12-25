@@ -295,5 +295,26 @@ export function rejectSeg(st: MarkState, i: number, on?: boolean): MarkResult {
   return { state: withSegs(st, segs, i), note: s.reject ? `${part(i)} rejected. The video stays` : `${part(i)} is kept again`, changed: true };
 }
 
-/** The segments worth using: rejected ones are left out. */
+/** The segments worth using: rejected ones are left out. An empty answer doesn't
+ *  say why: `toUse` does. */
 export const kept = (segs: readonly Seg[] | undefined): Seg[] => (segs ?? []).filter((s) => !s.reject);
+
+/** What of a clip goes into a film, a merge or an export. null = nothing is
+ *  marked, so the whole clip; none = every part is rejected, so nothing of it.
+ *  `only`: that part, rejected or not, because it was chosen by itself. */
+export function toUse(segs: readonly Seg[] | undefined, only: Seg | null = null): Seg[] | null {
+  if (!segs?.length) return null;
+  return segs.filter((s) => !s.reject || (!!only && Math.abs(only.in_s - s.in_s) < 0.001));
+}
+export const allRejected = (segs: readonly Seg[] | undefined): boolean => toUse(segs)?.length === 0;
+
+/** Parts as they were at some time, with the frames their crops have now. A
+ *  frame is placed in the export window and is no step of its own, so a step
+ *  back must not take it away. */
+export function withFrames(segs: readonly Seg[], now: readonly Seg[]): Seg[] {
+  return segs.map((s) => {
+    const shared = (o: Seg) => Math.min(o.out_s, s.out_s) - Math.max(o.in_s, s.in_s);
+    const same = now.reduce<Seg | null>((best, o) => (shared(o) > (best ? shared(best) : 0) ? o : best), null);
+    return same?.frame ? { ...s, frame: { ...same.frame } } : { ...s };
+  });
+}

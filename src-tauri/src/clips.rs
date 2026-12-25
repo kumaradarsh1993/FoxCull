@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::catalog::{Catalog, CropFrame};
+use crate::catalog::{Catalog, CropFrame, MediaMeta};
 use crate::commands::{
     canonical_active_root, canonical_lib_dir, emit_job, ffmpeg_banner, fmt_bytes, job_finished, job_token, parse_banner_duration, parse_video_stream, reencode_pick_encoder, rel_under,
     run_ffmpeg_watched, uniquify, validate_active_media_file, Activity, AppState, EditExportRequest, ExportWatch, MediaItem, EXPORT_CANCELLED,
@@ -43,6 +43,17 @@ pub(crate) fn moved(conn: &Connection, from: &str, to: &str) -> rusqlite::Result
     conn.execute("UPDATE OR REPLACE clips SET rel = ?2 WHERE rel = ?1", params![from, to])?;
     conn.execute("UPDATE clips SET source = ?2 WHERE source = ?1", params![from, to])?;
     Ok(())
+}
+
+/// Files are copied, or go to another drive (`pairs`: from, to). A clip is linked
+/// to its video there when that goes along. Otherwise it isn't linked at all: the
+/// same path on another drive may be another film, and a copy of a clip would
+/// show beside the clip.
+pub(crate) fn along(metas: &mut [MediaMeta], pairs: &[(String, String)]) {
+    for m in metas {
+        let to = m.clip.as_ref().and_then(|c| pairs.iter().find(|p| p.0 == c.0)).map(|p| p.1.clone());
+        m.clip = m.clip.take().zip(to).map(|((_, a, b), to)| (to, a, b));
+    }
 }
 
 impl Catalog {
@@ -114,22 +125,40 @@ pub(crate) fn link(root: &Path, catalog: &Catalog, list: &mut Vec<MediaItem>) {
     if all.is_empty() {
         return;
     }
-    let mut at: HashMap<String, usize> = list.iter().enumerate().map(|(i, m)| (m.rel.to_lowercase(), i)).collect();
-    let mut away = Vec::new();
+    let listed: Vec<(String, bool)> = list.iter().map(|m| (m.rel.to_lowercase(), m.missing)).collect();
+    let (here, away) = pair(&listed, all);
+    for (clip, source) in here {
+        list[clip].clip_of = Some(list[source].path.clone());
+    }
+    list.extend(items(root, catalog, away));
+}
+
+/// Which clips go with the files listed (name in small letters, missing or not):
+/// the places of a clip and of its video, both listed; and the clips that lie
+/// somewhere else. A clip made of a clip that isn't listed itself stays out: what
+/// it was made of isn't here.
+#[allow(clippy::type_complexity)]
+fn pair(listed: &[(String, bool)], all: Vec<(String, String)>) -> (Vec<(usize, usize)>, Vec<(String, Option<String>)>) {
+    let at: HashMap<&str, usize> = listed.iter().enumerate().map(|(i, l)| (l.0.as_str(), i)).collect();
+    let mut added = HashSet::new();
+    let (mut here, mut away) = (Vec::new(), Vec::new());
     for (rel, source) in all {
-        let Some(&s) = at.get(&source.to_lowercase()) else { continue };
-        if list[s].missing {
+        let Some(&s) = at.get(source.to_lowercase().as_str()) else { continue };
+        if listed[s].1 {
             continue;
         }
-        match at.get(&rel.to_lowercase()) {
-            Some(&i) => list[i].clip_of = Some(list[s].path.clone()),
+        let small = rel.to_lowercase();
+        match at.get(small.as_str()) {
+            Some(&c) if c != s => here.push((c, s)),
+            Some(_) => {}
             None => {
-                at.insert(rel.to_lowercase(), usize::MAX);
-                away.push((rel, Some(source)));
+                if added.insert(small) {
+                    away.push((rel, Some(source)));
+                }
             }
         }
     }
-    list.extend(items(root, catalog, away));
+    (here, away)
 }
 
 /// Clips just made, for a library that is open: added to its list without
@@ -229,11 +258,26 @@ struct Source {
 /// One exports at a time, in the order they were asked for.
 static TURN: Mutex<()> = Mutex::new(());
 
+/// The drive that was open when an export was asked for. It may wait a long time
+/// for its turn, and by then another one can be open.
+struct Drive {
+    root: Option<PathBuf>,
+    lib_dir: PathBuf,
+    catalog: PathBuf,
+}
+
 /// Save parts of videos as files of their own. Runs as job `job`, with progress
 /// and Stop; each clip that is done is told with `clip-made`.
 #[tauri::command]
 pub async fn export_clips(app: AppHandle, clips: Vec<Wanted>, shape: String, job: String) -> Result<Made, String> {
     let stop = job_token(&job);
+    let drive = {
+        let state = app.state::<AppState>();
+        let root = state.root.lock().clone();
+        let lib_dir = state.lib_dir.lock().clone();
+        let catalog = state.catalog_path.lock().clone();
+        Drive { root, lib_dir, catalog }
+    };
     let out = tauri::async_runtime::spawn_blocking(move || {
         let n = clips.len();
         let label = format!("Exporting {}", many(n));
@@ -266,7 +310,7 @@ pub async fn export_clips(app: AppHandle, clips: Vec<Wanted>, shape: String, job
                 }
             }
         };
-        end(run(&app, clips, &shape, &job, &label, &stop))
+        end(run(&app, &drive, clips, &shape, &job, &label, &stop))
     });
     out.await.map_err(|e| e.to_string())?
 }
@@ -315,7 +359,7 @@ impl Report {
     }
 }
 
-fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str, stop: &Arc<AtomicBool>) -> Result<Report, String> {
+fn run(app: &AppHandle, drive: &Drive, clips: Vec<Wanted>, shape: &str, job: &str, label: &str, stop: &Arc<AtomicBool>) -> Result<Report, String> {
     let mut report = Report::default();
     if stop.load(Ordering::SeqCst) || clips.is_empty() {
         return Ok(report);
@@ -323,10 +367,9 @@ fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str,
     let state = app.state::<AppState>();
     let catalog = app.state::<Catalog>();
     let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let shown_root = state.root.lock().clone().unwrap_or_else(|| root.clone());
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let own_catalog = state.catalog_path.lock().clone();
+    let root = canonical_active_root(&drive.root)?;
+    let shown_root = drive.root.clone().unwrap_or_else(|| root.clone());
+    let lib = canonical_lib_dir(&drive.lib_dir);
     let out_size = size_of(shape);
 
     let mut sources: HashMap<String, Result<Source, String>> = HashMap::new();
@@ -432,8 +475,8 @@ fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str,
                 let keep = |cat: &Catalog| cat.set_clip(&rel, &src.rel, a, b).and_then(|()| if c.stars > 0 { cat.set_rating(&rel, c.stars.min(5) as i64) } else { Ok(()) });
                 // This can take minutes. Is it still the catalog of this drive
                 // that is open?
-                let still = *state.catalog_path.lock() == own_catalog;
-                if let Err(e) = if still { keep(&catalog) } else { Catalog::open(&own_catalog).and_then(|cat| keep(&cat)) } {
+                let still = *state.catalog_path.lock() == drive.catalog;
+                if let Err(e) = if still { keep(&catalog) } else { Catalog::open(&drive.catalog).and_then(|cat| keep(&cat)) } {
                     crate::log::line(&format!("CLIPS not linked: {e}"));
                 }
                 report.made += 1;
@@ -526,6 +569,39 @@ mod tests {
         assert_eq!(edit_crop(CropFrame { x: 0.05, ..mid }, (3840, 2160), (1080, 1920)).0, 0.0);
         // Nothing to choose sideways in an upright clip.
         assert_eq!(edit_crop(left, (1080, 1920), (1080, 1920)).0, 0.5);
+    }
+
+    #[test]
+    fn a_clip_goes_with_the_video_it_was_made_of() {
+        let listed = |names: &[&str]| names.iter().map(|n| (n.to_lowercase(), false)).collect::<Vec<_>>();
+        let all = || {
+            let c = |rel: &str, source: &str| (rel.to_string(), source.to_string());
+            // As the catalog may give them: the clip of a clip before and after.
+            vec![c("Clips/a 1 1.mp4", "Clips/a 1.mp4"), c("Clips/a 1.mp4", "Trip/A.MP4"), c("Clips/a 1 2.mp4", "Clips/a 1.mp4")]
+        };
+        let (here, away) = pair(&listed(&["Trip/A.MP4", "Trip/B.MP4"]), all());
+        assert!(here.is_empty());
+        assert_eq!(away, [("Clips/a 1.mp4".to_string(), Some("Trip/A.MP4".to_string()))]);
+        // Their own folder: a clip goes with the clip it was made of.
+        let (here, away) = pair(&listed(&["Clips/a 1.mp4", "Clips/a 1 1.mp4", "Clips/a 1 2.mp4"]), all());
+        assert_eq!((here, away.len()), (vec![(1, 0), (2, 0)], 0));
+        // Gone from the disk, or its own source: nothing.
+        assert_eq!(pair(&[("trip/a.mp4".into(), true)], all()), (vec![], vec![]));
+        assert_eq!(pair(&listed(&["x.mp4"]), vec![("x.mp4".into(), "X.mp4".into())]), (vec![], vec![]));
+        // One file under two spellings is added once.
+        let twice = vec![("Clips/c.mp4".to_string(), "Trip/A.MP4".to_string()), ("clips/C.mp4".into(), "Trip/A.MP4".into())];
+        assert_eq!(pair(&listed(&["Trip/A.MP4"]), twice).1.len(), 1);
+    }
+
+    #[test]
+    fn a_copied_clip_keeps_to_a_copied_video() {
+        let clip = || MediaMeta { clip: Some(("Trip/A.MP4".into(), 1.0, 5.0)), ..Default::default() };
+        let mut alone = [clip()];
+        along(&mut alone, &[("Clips/a 1.mp4".into(), "Phone/a 1.mp4".into())]);
+        assert_eq!(alone[0].clip, None);
+        let mut both = [MediaMeta::default(), clip()];
+        along(&mut both, &[("Trip/A.MP4".into(), "B/A.MP4".into()), ("Clips/a 1.mp4".into(), "B/a 1.mp4".into())]);
+        assert_eq!((both[0].clip.clone(), both[1].clip.clone()), (None, Some(("B/A.MP4".into(), 1.0, 5.0))));
     }
 
     #[test]

@@ -4,7 +4,7 @@ import { api } from "$lib/api";
 import { saves } from "$lib/saves.svelte";
 import { origins } from "$lib/origins.svelte";
 import { settings } from "$lib/settings.svelte";
-import { coverOf, expandTargets, findStacks, partlyRejected, theRest, twins, unitsOf, type Stack, type StackEntry } from "$lib/stacks";
+import { coverOf, expandTargets, findStacks, ownFiles, partlyRejected, theRest, twins, unitsOf, withVideos, type Stack, type StackEntry } from "$lib/stacks";
 import type { MediaItem } from "$lib/types";
 
 /** A stack as far as the filters let it through: two files or more. */
@@ -98,8 +98,9 @@ class StackView {
     }
     const out: Shown[] = [];
     for (const [stack, rows] of by) {
-      if (rows.length < 2) continue; // the filters hide the others
-      out.push({ stack, items: rows.sort((a, b) => a.at - b.at).map((r) => r.it), burst: stack.kinds[0] === "Burst" });
+      const shown = withVideos(rows.sort((a, b) => a.at - b.at).map((r) => r.it));
+      if (shown.length < 2) continue; // the filters hide the others
+      out.push({ stack, items: shown, burst: stack.kinds[0] === "Burst" });
     }
     return out;
   });
@@ -178,13 +179,19 @@ class StackView {
     return s?.stack.entries[s.at];
   }
 
-  /** THE rule: a folded stack is one thing, so an action on it means all of it. */
+  /** THE rule: a folded stack is one thing, so an action on it means all of it,
+   *  except the clips made of its video. */
   expand(chosen: readonly MediaItem[]): MediaItem[] {
-    return expandTargets(chosen, (p) => {
-      const s = this.byPath.get(p);
-      return s && { folded: this.folded(s), items: s.items };
-    });
+    return expandTargets(chosen, this.stateOf);
   }
+  /** Every file behind these tiles, clips too. Not for actions: for a selection. */
+  behind(tiles: readonly MediaItem[]): MediaItem[] {
+    return expandTargets(tiles, this.stateOf, true);
+  }
+  private stateOf = (path: string) => {
+    const s = this.byPath.get(path);
+    return s && { folded: this.folded(s), items: s.items };
+  };
 
   // ── folding ───────────────────────────────────────────────────────────────
 
@@ -206,19 +213,21 @@ class StackView {
 
   // ── the rest of a burst; taken apart for good ─────────────────────────────
 
-  /** The shown files to reject when `path` is the one to keep. */
-  /** The same for an export: each photo once, not its RAW and its JPEG. */
+  /** The files for an export: each photo once, not its RAW and its JPEG. */
   once(files: readonly MediaItem[]): MediaItem[] {
     const out = new Set<string>();
     for (const s of new Set(files.map((i) => this.byPath.get(i.path)))) if (s && this.folded(s)) for (const p of twins(s.stack, s.items)) out.add(p);
     return files.filter((i) => !out.has(i.path));
   }
 
+  /** The shown files to reject when `path` is the one to keep. Never clips made
+   *  of a video, and none at all when `path` is such a clip. */
   rest(path: string): MediaItem[] {
     const s = this.byPath.get(path);
-    if (!s) return [];
+    const own = s ? ownFiles(s.items) : [];
+    if (!s || !own.some((i) => i.path === path)) return [];
     const out = new Set(theRest(s.stack, path));
-    return s.items.filter((i) => out.has(i.path));
+    return own.filter((i) => out.has(i.path));
   }
 
   isApart(path: string): boolean {

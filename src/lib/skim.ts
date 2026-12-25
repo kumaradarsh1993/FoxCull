@@ -174,9 +174,10 @@ export class Skimmer {
   }
 
   private open() {
-    const { codec, codedWidth, codedHeight, description } = this.index;
+    const { codec, codedWidth, codedHeight, description, hardware } = this.index;
     this.decoder = new VideoDecoder({ output: (f) => this.got(f), error: () => this.fail() });
-    this.decoder.configure({ codec, codedWidth, codedHeight, description, hardwareAcceleration: "prefer-hardware", optimizeForLatency: true });
+    // As the clip was opened: asked for hardware it can't have, it gives up.
+    this.decoder.configure({ codec, codedWidth, codedHeight, description, hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference", optimizeForLatency: true });
     this.decoder.ondequeue = () => this.stir();
   }
   private stir() {

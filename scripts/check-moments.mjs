@@ -1,17 +1,19 @@
 // Moments: grabbing a part in passing, its stars, which frames Skim shows, where
-// a crop lies, and Ctrl+Z after files were moved.
+// a crop lies, Ctrl+Z after files were moved, and a few places in the interface
+// that have to keep up with others.
 //   node scripts/check-moments.mjs
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import ts from "typescript";
 
 const load = async (f, stub = "") => {
-  const src = readFileSync(new URL(`../src/lib/${f}`, import.meta.url), "utf8").replace(/^import .* from "\$lib\/.*;$/gm, "");
+  const src = readFileSync(new URL(`../src/lib/${f}`, import.meta.url), "utf8").replace(/^import .* from ".*";$/gm, "");
   const js = ts.transpileModule(stub + src, { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
   return import(`data:text/javascript,${encodeURIComponent(js)}`);
 };
-const { grab, shorten, rateSeg, rejectSeg, kept, emptyMarks, normalize, markIn, MIN_LEN } = await load("segments.ts");
-const { nextSpeed, picturesPer, disposable, spread } = await load("skim.ts", "const api = {}, paintFrame = () => {};");
+const { grab, shorten, rateSeg, rejectSeg, kept, toUse, allRejected, withFrames, emptyMarks, normalize, markIn, MIN_LEN } = await load("segments.ts");
+const { nextSpeed, picturesPer, disposable, spread, Skimmer } = await load("skim.ts", "const api = { readFileRange: async () => new ArrayBuffer(0) }, paintFrame = () => {};");
+const { canLetGo } = await load("second-screen.ts");
 const { cropOf, middleOf, rectOf, hasRoom, CENTRE } = await load("crop-frame.ts");
 const { followed, renamer, wayBack, filesOf, bareMoves } = await load("undo-follow.ts");
 const near = (a, b, e = 1e-6) => assert.ok(Math.abs(a - b) <= e, `${a} is not ${b}`);
@@ -94,6 +96,29 @@ assert.equal(again.stars, 4);
   const [n] = normalize([{ in_s: 1, out_s: 3, stars: 2, frame }], 100);
   assert.deepEqual([n.stars, n.frame], [2, frame], "what a part has besides survives");
 }
+{
+  // Nothing marked is the whole clip; everything rejected is nothing of it.
+  const a = { in_s: 1, out_s: 3 };
+  const no = { in_s: 5, out_s: 8, reject: true };
+  assert.deepEqual([toUse(undefined), toUse([])], [null, null]);
+  assert.deepEqual(toUse([a, no]), [a]);
+  assert.deepEqual(toUse([no]), []);
+  assert.deepEqual(toUse([a, no], no), [a, no], "a rejected part that was asked for itself");
+  assert.deepEqual([[], [a], [a, no], [no], [no, no]].map(allRejected), [false, false, false, true, true]);
+}
+{
+  // Frames placed after a step stay when that step is undone.
+  const [left, right] = [{ x: 0.2, y: 0.5, zoom: 1 }, { x: 0.8, y: 0.5, zoom: 1 }];
+  const present = [{ in_s: 10, out_s: 16, stars: 4, frame: left }, { in_s: 20, out_s: 24, frame: right }, { in_s: 40, out_s: 44 }];
+  const before = [{ in_s: 10, out_s: 14 }, { in_s: 15, out_s: 23 }, { in_s: 30, out_s: 34, frame: left }, { in_s: 40, out_s: 44, frame: left }];
+  assert.deepEqual(withFrames(before, present), [
+    { in_s: 10, out_s: 14, frame: left },
+    { in_s: 15, out_s: 23, frame: right }, // shares more with the second one
+    { in_s: 30, out_s: 34, frame: left }, // removed since: as it was
+    { in_s: 40, out_s: 44, frame: left },
+  ]);
+  assert.equal(before[0].frame, undefined, "the step itself isn't changed");
+}
 // Whatever is pressed, in any order: parts in order, apart, within the clip.
 let seed = 7;
 const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
@@ -128,6 +153,21 @@ assert.equal(disposable("hvc1.2.4.L153", nal(1 << 1, 1, 9, 9)), false, "TRAIL_R"
 assert.equal(disposable("avc1.64", nal(0x01, 9, 9, 9)), true);
 assert.equal(disposable("avc1.64", nal(0x61, 9, 9, 9)), false);
 assert.equal(disposable("vp09", nal(0x01, 9, 9, 9)), false);
+
+{
+  // The decoder is asked for what worked when the clip was opened.
+  const asked = [];
+  Object.assign(globalThis, {
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    VideoDecoder: class { configure(c) { asked.push(c.hardwareAcceleration); } close() {} async flush() {} },
+  });
+  const index = { codec: "hvc1", codedWidth: 1920, codedHeight: 1080, rotation: 0, durationS: 1, samples: [{ offset: 0, size: 4, cts: 0, isSync: true }], syncIdx: [0] };
+  for (const hardware of [true, false]) new Skimmer("a.mp4", { ...index, hardware }, 5, 0, {}).close();
+  assert.deepEqual(asked, ["prefer-hardware", "no-preference"]);
+}
+// Esc on the second screen ends what goes on in the player first, then full screen.
+assert.deepEqual([null, {}, { picked: true }, { part: true }, { skim: 5 }, { skim: 0 }].map((s) => canLetGo(s && { picked: false, part: false, skim: 0, ...s })), [false, false, true, true, true, false]);
 
 // ── the crop ───────────────────────────────────────────────────────────────
 const wide = { w: 3840, h: 2160 };
@@ -183,4 +223,32 @@ assert.deepEqual(bareMoves(moved), [{ from: "E:\\Trip\\a.jpg", to: "E:\\Best\\a 
   assert.deepEqual(filesOf(on), ["E:\\C\\x (2).jpg"]);
 }
 assert.deepEqual([filesOf(star), filesOf({ kind: "delete" }), filesOf(undefined)], [["E:\\Trip\\a.jpg"], [], []]);
+
+// ── places that have to keep up ────────────────────────────────────────────
+const read = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
+{
+  // Every filter that is put aside to show a hidden file comes back with it, and
+  // "Clear filters" and the number on the button know all of them.
+  const page = read("routes/+page.svelte");
+  const [, kept] = page.match(/const s = \{ (type: settings\.s\.typeFilter,.*) \};/);
+  const [, back] = page.match(/restore: \(\) => \{([\s\S]*?)\n {10}\},/);
+  const names = [...kept.matchAll(/(?:^|, )(\w+): /g)].map((m) => m[1]);
+  assert.ok(names.length >= 12, names.join());
+  for (const n of names) assert.ok(back.includes(`s.${n}`), `"${n}" is put aside but never comes back`);
+  const [, clear] = page.match(/function clearAllFilters\(\) \{([\s\S]*?)\n {2}\}/);
+  const [, count] = page.match(/let activeFilterCount = \$derived\(([\s\S]*?)\n {2}\);/);
+  for (const g of ["moments", "origins", "people"]) {
+    assert.ok(clear.includes(`${g}.clear()`), g);
+    assert.ok(count.includes(`${g}.active`), g);
+    assert.ok(new RegExp(`${g}\\.`).test(kept), g);
+  }
+}
+{
+  // A job can be paused by its id, so a new kind of id has to be named there.
+  const [, ids] = read("lib/components/ActivityBar.svelte").match(/const canPause = .*? (\/\^.*\$?\/)\.test\(j\.id\)/);
+  const [, id] = read("lib/clip-export.svelte.ts").match(/const job = `(\w+-)\$/);
+  const can = new RegExp(ids.slice(1, -1));
+  for (const j of [`${id}1790000000000-1`, "move-1", "copy-2", "export-photos-3", "merge"]) assert.ok(can.test(j), `${j} can't be paused`);
+  assert.ok(!can.test("strip:a.mp4"));
+}
 console.log("ok: moments, skim, crop and undo after a move");

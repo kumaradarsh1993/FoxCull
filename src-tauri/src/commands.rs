@@ -4530,7 +4530,8 @@ pub fn get_video_segments(
 /// the catalog of the drive the clip is on, whichever drive the library is
 /// showing now. For the Merge and Reel windows, which outlive the library's
 /// folder: "nothing marked" must mean nothing is marked, not "another drive".
-/// Without the rejected parts: nothing is made from those.
+/// With the rejected parts, marked as such: a video that has only those is not a
+/// video without any.
 #[tauri::command]
 pub fn video_ranges(
     state: State<'_, AppState>,
@@ -4545,7 +4546,7 @@ pub fn video_ranges(
         let droot = drive_root(&p);
         // Same drive, not just "under the root": the Mac's own disk is "/",
         // which every /Volumes path is under too.
-        let mut ranges = match &root {
+        let ranges = match &root {
             Some(r) if r.to_string_lossy().trim_end_matches(['/', '\\']).eq_ignore_ascii_case(droot.to_string_lossy().trim_end_matches(['/', '\\'])) => {
                 let rel = rel_under(r, path);
                 catalog.ranges_under(&rel).remove(&rel).unwrap_or_default()
@@ -4563,7 +4564,6 @@ pub fn video_ranges(
                 cat.as_ref().map(|c| c.ranges_under(&rel).remove(&rel).unwrap_or_default()).unwrap_or_default()
             }
         };
-        ranges.retain(|s| !s.more.reject);
         out.insert(p, ranges);
     }
     out
@@ -6572,7 +6572,8 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
     }
     let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
     crate::faces::cmds::carried(&resolve_library(data_root, &plan.dest_root).dir, &plan.dest_root, pairs);
-    let metas = catalog.export_entries(&froms);
+    let mut metas = catalog.export_entries(&froms);
+    crate::clips::along(&mut metas, pairs);
     let dest_lib = resolve_library(data_root, &plan.dest_root);
     if dest_lib.look.is_some() {
         return Err(format!("the catalog of {} can't be written to", crate::away::drive_name(&plan.dest_root)));

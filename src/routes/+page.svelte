@@ -48,21 +48,21 @@
   import { follow } from "$lib/place";
   import { glide } from "$lib/glide";
   import { partlyRejected, stacks, type Shown, type StackTile } from "$lib/stack-view.svelte";
-  import { ownFiles } from "$lib/stacks";
+  import { ownFiles, toMove } from "$lib/stacks";
   import { sum, tallies } from "$lib/tally.svelte";
   import { moments } from "$lib/moments.svelte";
   import MomentsFilter from "$lib/components/MomentsFilter.svelte";
   import DeleteRejected from "$lib/components/DeleteRejected.svelte";
   import ExportClips from "$lib/components/ExportClips.svelte";
   import { clipExport } from "$lib/clip-export.svelte";
-  import { kept, type Cuts, type CutStep } from "$lib/segments";
+  import { withFrames, type Cuts, type CutStep } from "$lib/segments";
   import { bareMoves, filesOf, followed, plainPath, renamer, wayBack, type Moved } from "$lib/undo-follow";
-  import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
+  import { commonFolder, deletedAs, folderRange, liesElsewhere, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { openFilm } from "$lib/edit/open-film.svelte";
   import FilmChip from "$lib/components/edit/FilmChip.svelte";
   import FilmSaid from "$lib/components/edit/FilmSaid.svelte";
-  import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
+  import { canLetGo, hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
   import { develop, isPhoto, type DevelopUndo } from "$lib/develop-session.svelte";
   import DevelopPanel from "$lib/components/develop/DevelopPanel.svelte";
   import DevelopStage from "$lib/components/develop/DevelopStage.svelte";
@@ -886,7 +886,8 @@
     return !!s && stacks.folded(s) && s.items.some((i) => selected.has(i.path));
   };
   /** The files every action means: marks, tags, events, moving, deleting, Edit,
-   *  exporting. A folded stack is all its files (`stacks.expand`). */
+   *  exporting. A folded stack is all its files, but not the clips made of its
+   *  video (`stacks.expand`). */
   let actionTargets = $derived.by(() => {
     if (selected.size > 1) return stacks.expand(items.filter((i) => selected.has(i.path)));
     return active ? stacks.expand([active]) : [];
@@ -895,7 +896,7 @@
   // "?" entries are excluded from the counts that drive the delete sweep — a
   // rejected mark on a file that is already gone is not something to dispose of.
   // Counted in groups: this runs on every pick and reject.
-  let tallyParts = $derived(tallies(items));
+  let tallyParts = $derived(tallies(items, openDirs, settings.s.includeSub));
   let tally = $derived(sum(tallyParts));
   let rejectedCount = $derived(tally.reject);
   let pickCount = $derived(tally.pick);
@@ -1394,7 +1395,7 @@
   function selectSection(start: number, n: number, on: boolean) {
     const next = selected.size < 2 ? new Set<string>() : new Set(selected);
     const tiles = view.slice(start, start + n);
-    for (const it of on ? tiles : stacks.expand(tiles)) {
+    for (const it of on ? tiles : stacks.behind(tiles)) {
       if (on) next.add(it.path);
       else next.delete(it.path);
     }
@@ -1692,6 +1693,7 @@
             eventFilter = s.event;
             labelFilters = s.labels;
             labelNone = s.none;
+            moments.min = s.moments;
             origins.cameras = s.cameras;
             origins.google = s.google;
             s.people();
@@ -1736,7 +1738,7 @@
       return true;
     },
     letGo: () => {
-      if (!viewerPlayer || !(viewerPlayer.picked || viewerPlayer.part || viewerPlayer.skim)) return false;
+      if (!canLetGo(viewerPlayer)) return false;
       tell("viewer", "viewer-cmd", { cmd: "letGo" });
       return true;
     },
@@ -1776,9 +1778,10 @@
   }
 
   /** The library's clips as the Edit window takes them: path, kind, and the
-   *  parts marked in Focus (each becomes its own segment there; not the rejected). */
+   *  parts marked in Focus (each becomes its own segment there). The rejected ones
+   *  go along as such: all rejected isn't the same as none marked. */
   function clipRefs(ts: MediaItem[]): ClipRef[] {
-    return ownFiles(ts).map((i) => ({ path: i.path, name: i.name, kind: i.kind, ext: i.ext, mtime: i.mtime, size: i.size, ranges: kept(i.ranges), missing: i.missing }));
+    return ownFiles(ts).map((i) => ({ path: i.path, name: i.name, kind: i.kind, ext: i.ext, mtime: i.mtime, size: i.size, ranges: i.ranges ?? [], missing: i.missing }));
   }
 
   const editFailed = (e: unknown) => openAsk({ title: "Couldn't open the Edit window", body: String(e) });
@@ -1892,7 +1895,9 @@
   function openClips(vids: MediaItem[], only: VideoSegment | null = null) {
     if (!vids.length) return;
     closeAllPopovers();
-    clipExport.start(vids, only);
+    const nothing = clipExport.start(vids, only);
+    if (nothing) showUndoToast(nothing > 1 ? `${nothing} videos left out: all their parts are rejected` : vids.length > 1 ? "1 video left out: all its parts are rejected" : "All parts of this video are rejected, so there is nothing to export");
+    if (nothing === vids.length) return;
     // The day they were filmed goes in the name.
     void api
       .captureDates(scopeDir, vids.map((i) => i.path))
@@ -1908,6 +1913,16 @@
     const was = $state.snapshot(it.ranges);
     const next = was.map((s) => ({ ...s, frame: frames.find((f) => Math.abs(f.in_s - s.in_s) < 0.001)?.frame ?? s.frame }));
     putCuts(path, { segments: next, open: openIn(path) }, { segments: was, open: null });
+    // Not a step itself, so the steps there are have to know: going back to one
+    // of them would drop the frames.
+    const framed = (l: UndoEntry[]) =>
+      l.map((e): UndoEntry => {
+        if (e.kind !== "cuts" || !samePath(e.path, path)) return e;
+        const at = (c: Cuts): Cuts => ({ ...c, segments: withFrames(c.segments, next) });
+        return { ...e, before: at(e.before), after: at(e.after) };
+      });
+    undoStack = framed(undoStack);
+    redoStack = framed(redoStack);
   }
   async function afterExport(o: Outcome) {
     if (currentDir && (o.made.length || o.rejected.length)) await refreshAfterMediaOutput(active?.path ?? null);
@@ -1980,10 +1995,11 @@
   function pathsForDrag(item: MediaItem): string[] {
     // Never hand a "?" entry to a move — there is no file to move, and the
     // catalog row it stands for is resolved by relinking, not by dragging.
-    if (selected.size > 1 && chosen(item))
-      return targets().filter((i) => !i.missing).map((i) => i.path);
-    return item.missing ? [] : stacks.expand([item]).map((i) => i.path);
+    const ts = selected.size > 1 && chosen(item) ? targets() : stacks.expand([item]);
+    return toMove(ts, elsewhere).filter((i) => !i.missing).map((i) => i.path);
   }
+  /** A clip that is listed with its video, but not in a folder that is open. */
+  const elsewhere = (i: MediaItem) => liesElsewhere(i, openDirs, settings.s.includeSub);
 
   function beginMediaDrag(e: DragEvent, item: MediaItem, i: number) {
     if (!(selected.size > 1 && chosen(item))) setActiveTo(i);
@@ -2174,7 +2190,7 @@
   }
 
   function cutSelection() {
-    const paths = ownFiles(targets()).map((i) => i.path);
+    const paths = toMove(targets(), elsewhere).map((i) => i.path);
     if (!paths.length) return;
     cutPaths = paths;
     showUndoToast(`${paths.length} file${paths.length === 1 ? "" : "s"} cut. Open a folder and press ${MOD}V to put ${paths.length === 1 ? "it" : "them"} there`);
@@ -2259,7 +2275,8 @@
     if (stacks.folded(s) && !s.burst) return showUndoToast("Open the stack first (O), then choose the file to keep");
     if (noMarks()) return;
     const rest = new Set(stacks.rest(it.path));
-    const mine = s.items.filter((i) => !rest.has(i) && i.flag === "reject"); // it was out, now it is the one
+    if (!rest.size) return showUndoToast(it.clip_of ? "This is a clip of its own: nothing goes with it" : "The others are clips you exported. They stay");
+    const mine = ownFiles(s.items).filter((i) => !rest.has(i) && i.flag === "reject"); // it was out, now it is the one
     const before = snapMarks([...new Set([it, ...rest, ...mine])]); // with the kept one, so undo stays on it
     for (const i of rest) i.flag = "reject";
     for (const i of mine) i.flag = null;
@@ -2277,13 +2294,15 @@
     const folded = stacks.folded(s);
     return [
       { label: folded ? `Open the stack of ${s.items.length}` : "Fold the stack", icon: folded ? "⊞" : "⊟", keys: "O", action: () => toggleStack(ctx.path) },
-      ...(s.burst || !folded ? [{ label: "Keep this one, reject the rest", icon: "✓", keys: `${isMac ? "⇧" : "Shift+"}X`, action: () => keepOnly(ctx) } as MenuEntry] : []),
+      ...((s.burst || !folded) && stacks.rest(ctx.path).length ? [{ label: "Keep this one, reject the rest", icon: "✓", keys: `${isMac ? "⇧" : "Shift+"}X`, action: () => keepOnly(ctx) } as MenuEntry] : []),
       { label: "Take this stack apart for good", icon: "✂", action: () => void setApart(ctx.path, true) },
     ];
   }
   /** What a stack is, in words. */
   function stackSays(t: StackTile): string {
     const { stack, items: files, burst } = t.shown;
+    const clips = files.length - ownFiles(files).length;
+    if (clips && clips === files.length - 1) return `A video and ${clips === 1 ? "the clip" : `${clips} clips`} made of it. ${t.folded ? "Marks are for the video alone. Open it (O)" : "Fold it (O)"}`;
     const what = burst
       ? `Burst of ${new Set(files.map((f) => stacks.entry(f.path)?.shot)).size}`
       : stack.kinds.includes("RAW+JPEG")
@@ -2813,7 +2832,7 @@
     if (tagsTouched) void saved.then(refreshTags);
     // An undo you can't see is a guess: go to the photo it changed.
     if (byPath.size && !(here && byPath.has(here))) {
-      const i = view.findIndex((x) => stacks.expand([x]).some((f) => byPath.has(f.path)));
+      const i = view.findIndex((x) => stacks.behind([x]).some((f) => byPath.has(f.path)));
       if (i >= 0) {
         setActiveTo(i);
         spot = { view, index: i, follows: true, flags: flagFilter }; // chosen in the new list, which the photo may just have joined
@@ -3447,7 +3466,7 @@
       setActiveTo(i, { extend: true });
     } else if (e.ctrlKey || e.metaKey) {
       const next = new Set(selected);
-      if (chosen(it)) for (const x of stacks.expand([it])) next.delete(x.path);
+      if (chosen(it)) for (const x of stacks.behind([it])) next.delete(x.path);
       else next.add(it.path);
       selected = next;
       activeIndex = i;
@@ -3820,7 +3839,8 @@
     // Exactly the ones the button counts: the rejects of the folder being viewed.
     // It used to ask the catalog, which answers for the whole drive, so rejects
     // left in other folders went along unseen.
-    const paths = items.filter((i) => i.flag === "reject" && !i.missing && (i.kind === "video") === (what === "videos")).map((i) => i.path);
+    // Nor clips that are only listed here because their video is.
+    const paths = items.filter((i) => deletedAs(i, openDirs, settings.s.includeSub) === what).map((i) => i.path);
     if (!paths.length || deleting || !writable) return;
     const run = ++deleteRuns;
     let over: (r: TrashOutcome | null) => void = () => {};
@@ -5662,7 +5682,7 @@
         <span class="counts"><span class="pickCount">✓ {pickCount}</span><span class="rejectCount">✕ {rejectedCount}</span></span>
         <!-- Deleting the rejects sits beside their count, as a quiet button
              you hold. Photos only; videos have a button of their own. -->
-        <DeleteRejected photos={rejectedCount - tally.rejectVideos} videos={tally.rejectVideos} videoBytes={tally.rejectVideoBytes} {writable} filtered={filterChips.length > 0} ondelete={executeDelete} />
+        <DeleteRejected photos={tally.photos} videos={tally.videos} videoBytes={tally.videoBytes} elsewhere={tally.reject - tally.photos - tally.videos} {writable} filtered={filterChips.length > 0} ondelete={executeDelete} />
       </div>
     {/if}
 

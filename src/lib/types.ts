@@ -62,7 +62,8 @@ export interface ClipRef {
   ext: string;
   mtime: number;
   size: number;
-  /** In/out ranges marked in the library; empty = the whole clip. */
+  /** In/out ranges marked in the library, the rejected ones too; empty = the
+   *  whole clip (`toUse` in segments.ts). */
   ranges: VideoSegment[];
   missing?: boolean;
 }

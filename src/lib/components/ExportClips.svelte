@@ -47,9 +47,10 @@
   });
   let room = $derived(!!size && x.aspect != null && hasRoom(size, x.aspect));
 
-  // Another video: its file, or the copy made of it that can be played here.
+  // Another video: its file, or the copy made of it that can be played here. Not
+  // another part of the same one: the file stays, so nothing would tell its size.
+  let path = $derived(row?.item.path);
   $effect(() => {
-    const path = row?.item.path;
     if (!path) return;
     size = null;
     failed = false;
@@ -76,10 +77,10 @@
     go(part.in_s + pos);
   }
   function onfail() {
-    const path = row?.item.path;
-    if (!path) return;
-    void api.videoProxyCached(path).then((copy) => {
-      if (row?.item.path !== path) return;
+    const mine = path;
+    if (!mine) return;
+    void api.videoProxyCached(mine).then((copy) => {
+      if (path !== mine) return;
       if (copy && src !== api.fileSrc(copy)) src = api.fileSrc(copy);
       else failed = true;
     });

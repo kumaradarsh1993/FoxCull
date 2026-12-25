@@ -51,6 +51,8 @@ export interface ScrubIndex {
    *  sideways. */
   rotation: number;
   durationS: number;
+  /** The graphics card decodes it. */
+  hardware?: boolean;
   /** All samples, decode order. */
   samples: ScrubSample[];
   /** Indices into `samples` that are keyframes, ascending by cts. */
@@ -195,8 +197,9 @@ export class ScrubEngine {
         .supported;
     if (!supported) throw new Error(`codec unsupported: ${index.codec}`);
 
+    index.hardware = !!hw.supported;
     const engine = new ScrubEngine(path, index);
-    engine.configure(cfg, !!hw.supported);
+    engine.configure(cfg, index.hardware);
     return engine;
   }
 

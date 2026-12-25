@@ -334,7 +334,8 @@ export const api = {
     invoke<void>("set_trim", { path, inS, outS }),
   clearTrim: (path: string) => invoke<void>("clear_trim", { path }).catch(() => {}),
   /** Each clip's marked ranges (segments, else trim) from its own drive's
-   *  catalog, whatever drive the library is showing. */
+   *  catalog, whatever drive the library is showing. The rejected ones too, with
+   *  `reject`: an empty list means that nothing is marked (`toUse` tells). */
   videoRanges: (paths: string[]) => invoke<Record<string, VideoSegment[]>>("video_ranges", { paths }),
   getVideoSegments: (path: string) =>
     invoke<VideoSegment[]>("get_video_segments", { path }),

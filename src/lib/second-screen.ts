@@ -79,6 +79,9 @@ export interface PlayerState {
   skim: number;
 }
 
+/** Something is going on in that player that Esc ends first. */
+export const canLetGo = (s: PlayerState | null) => !!s && (s.picked || s.part || s.skim > 0);
+
 /** Viewer → library: a key pressed over there. */
 export interface ViewerKey {
   key: string;

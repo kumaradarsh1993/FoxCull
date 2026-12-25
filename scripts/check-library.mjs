@@ -121,7 +121,24 @@ assert.ok(ms < 1500, `matching 20,000 files took ${ms} ms`);
 console.log(`ok: names, ${n} copy cases, 20,000 files matched in ${ms.toFixed(0)} ms`);
 
 // ── several folders at once ────────────────────────────────────────────────
-const { topmost, toggleFolder, folderRange, commonFolder, shownIn } = await load("folder-set.ts");
+const { topmost, toggleFolder, folderRange, commonFolder, shownIn, liesElsewhere, deletedAs } = await load("folder-set.ts");
+{
+  // What "Delete rejected" takes: rejects in the open folders, videos apart.
+  const f = (path, kind = "video", more = {}) => ({ path, kind, flag: "reject", ...more });
+  const as = (x, open = ["E:\\Trip"], sub = false) => deletedAs(x, open, sub);
+  assert.equal(as(f("E:\\Trip\\a.MP4")), "videos");
+  assert.equal(as(f("E:\\Trip\\a.jpg", "image")), "photos");
+  assert.equal(as(f("E:\\Trip\\a.NEF", "raw")), "photos");
+  assert.equal(as(f("E:\\Trip\\a.MP4", "video", { flag: null })), null);
+  assert.equal(as(f("E:\\Trip\\a.MP4", "video", { missing: true })), null, "gone already");
+  const clip = f("E:\\FoxCull Clips\\2026-10-12 a 1.mp4", "video", { clip_of: "E:\\Trip\\a.MP4" });
+  assert.equal(as(clip), null, "a clip that is only listed with its video is never deleted from there");
+  assert.equal(as(clip, ["E:\\Trip"], true), null);
+  assert.equal(as(clip, ["E:\\Trip", "e:/foxcull clips"]), "videos", "its own folder is open too");
+  assert.equal(as(clip, ["E:\\"], true), "videos");
+  assert.equal(as(clip, ["E:\\"], false), null);
+  assert.equal(liesElsewhere({ path: "/v/x/Trip/a 1.mp4", clip_of: "/v/x/Trip/a.mp4" }, ["/v/x/Trip"], false), false, "moved beside its video");
+}
 const W = (s) => `P:\\Pics\\${s}`;
 assert.deepEqual(toggleFolder([W("a")], W("b")), [W("a"), W("b")]);
 assert.deepEqual(toggleFolder([W("a"), W("b")], W("A") + "\\"), [W("b")], "capitals and a last slash don't matter");

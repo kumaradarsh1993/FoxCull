@@ -17,7 +17,7 @@
   import { onDestroy, onMount } from "svelte";
   import { api } from "$lib/api";
   import type { BeatInfo, ClipRef, MediaItem, MergeClip, ReelInbox } from "$lib/types";
-  import { normalize } from "$lib/segments";
+  import { allRejected, kept, normalize } from "$lib/segments";
   import { defaultSection, fmtS, pieceLen, piecesFor, snapToMajor, type Piece } from "$lib/reel";
   import Thumb from "./Thumb.svelte";
   import ReelBoard from "./ReelBoard.svelte";
@@ -57,8 +57,8 @@
   }
 
   // ── pieces ────────────────────────────────────────────────────────────────
-  const segsOf = (c: ClipRef) => normalize(c.ranges ?? [], meta[c.path]?.duration || Infinity);
-  const usable = (c: ClipRef) => !meta[c.path] || (meta[c.path].kind === "video" && !meta[c.path].error);
+  const segsOf = (c: ClipRef) => normalize(kept(c.ranges), meta[c.path]?.duration || Infinity);
+  const usable = (c: ClipRef) => !allRejected(c.ranges) && (!meta[c.path] || (meta[c.path].kind === "video" && !meta[c.path].error));
   let byKey = $derived.by(() => {
     const m: Record<string, Piece> = {};
     for (const c of clips) {
@@ -110,8 +110,10 @@
 
   // ── bringing clips in ─────────────────────────────────────────────────────
   async function addClips(refs: ClipRef[]) {
-    const vids = refs.filter((r) => r.kind === "video" && !r.missing);
-    const left = refs.length - vids.length;
+    const there = refs.filter((r) => r.kind === "video" && !r.missing);
+    const vids = there.filter((r) => !allRejected(r.ranges));
+    const left = refs.length - there.length;
+    const nothing = there.length - vids.length;
     const fresh = vids.filter((r) => !clips.some((c) => c.path === r.path));
     // Already here: take the segments as they're marked now.
     clips = clips.map((c) => vids.find((r) => r.path === c.path) ?? c);
@@ -124,6 +126,7 @@
     if (fresh.length) notify(`Added ${fresh.length} clip${fresh.length === 1 ? "" : "s"}.`);
     else if (vids.length) notify("Those clips are already in the reel (their segments are updated).");
     if (left) notify(`${left} item${left === 1 ? "" : "s"} left out: a reel takes videos.`, true);
+    if (nothing) notify(`${nothing} video${nothing === 1 ? "" : "s"} left out: all ${nothing === 1 ? "its" : "their"} parts are rejected.`, true);
   }
 
   async function probe(paths: string[]) {

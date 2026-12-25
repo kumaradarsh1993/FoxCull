@@ -8,6 +8,7 @@
     photos,
     videos,
     videoBytes,
+    elsewhere,
     writable,
     filtered,
     ondelete,
@@ -15,6 +16,8 @@
     photos: number;
     videos: number;
     videoBytes: number;
+    /** Rejected clips that are listed with their video but lie in another folder. */
+    elsewhere: number;
     writable: boolean;
     /** A filter hides some of what is here. */
     filtered: boolean;
@@ -44,6 +47,7 @@
   }
   const many = (n: number, one: string) => `${n.toLocaleString()} rejected ${one}${n === 1 ? "" : "s"}`;
   let also = $derived(filtered ? ", also those your filters hide" : "");
+  let stay = $derived(elsewhere ? ` ${many(elsewhere, "clip")} ${elsewhere === 1 ? "is" : "are"} in FoxCull Clips: open that folder to delete ${elsewhere === 1 ? "it" : "them"}.` : "");
 </script>
 
 {#snippet button(what: "photos" | "videos", off: boolean, title: string, label: string)}
@@ -56,9 +60,9 @@
   </button>
 {/snippet}
 
-{@render button("photos", !writable || !photos, photos ? `Hold to delete the ${many(photos, "photo")} here${also}. Videos stay, and so do rejects in other folders.` : videos ? "No photo is rejected here" : "Nothing rejected here", "Delete rejected")}
+{@render button("photos", !writable || !photos, photos ? `Hold to delete the ${many(photos, "photo")} here${also}. Videos stay, and so do rejects in other folders.` : (videos ? "No photo is rejected here." : "Nothing rejected here.") + stay, "Delete rejected")}
 {#if videos}
-  {@render button("videos", !writable, `Hold to delete the ${many(videos, "video")} here${also}: ${fmtBytes(videoBytes)}`, `Also ${many(videos, "video")} · ${fmtBytes(videoBytes)}`)}
+  {@render button("videos", !writable, `Hold to delete the ${many(videos, "video")} here${also}: ${fmtBytes(videoBytes)}.${stay}`, `Also ${many(videos, "video")} · ${fmtBytes(videoBytes)}`)}
 {/if}
 
 <style>

@@ -26,6 +26,11 @@ for the phone or a reel. Nothing here cuts or deletes a source.
 - **Moments** in the sidebar's Review list: only videos with grabbed parts, or parts from so many stars.
 - **Delete rejected** deletes photos only. Rejected videos have a button of their own with their
   number and size.
+- **A clip is a file of its own.** Folded, a video and its clips are one tile, but a mark, a move or a
+  delete there means the video. Its clips keep their marks and stay in `FoxCull Clips`, and "Delete
+  rejected" never takes one from a folder that isn't open.
+- **A video with only rejected parts** is left out of exports, Merge, Reel and Edit, and a line says so.
+  It used to go in whole, as if nothing were marked.
 - **Ctrl+Z takes back parts and moves.** A move goes back as one step, each file to the folder and the
   name it had, as a job with Stop. The other steps follow moved files.
 
@@ -42,7 +47,9 @@ for the phone or a reel. Nothing here cuts or deletes a source.
 | `src-tauri/src/catalog.rs` | table | `video_segments.more`: stars, reject and crop of a part |
 | `src/lib/undo-follow.ts` | new | Undo steps follow moved files |
 | `src/lib/moments.svelte.ts`, `components/MomentsFilter.svelte`, `DeleteRejected.svelte` | new | The filter, the two buttons |
-| `src/lib/stacks.ts` | rules | A clip stacks with its video through `clip_of`; `ownFiles` |
+| `src/lib/stacks.ts`, `stack-view.svelte.ts` | rules | A clip stacks with its video through `clip_of`; actions on the stack leave it out (`ownFiles`) |
+| `src/lib/folder-set.ts`, `tally.svelte.ts` | rules | `deletedAs`: which rejects "Delete rejected" counts and takes |
+| `MergeDialog`, `ReelWindow`, `EditStudio`, `EditWindow` | rules | Leave out a video with only rejected parts |
 | `src-tauri/src/commands.rs`, `src/routes/+page.svelte` | hooks | As little as possible |
 | `scripts/check-moments.mjs` | checks | Runs in CI |
 
@@ -56,5 +63,12 @@ for the phone or a reel. Nothing here cuts or deletes a source.
   being watched from its beginning.
 - **Undo waits for files on their way.** A mark written during a move lands on the old path.
 - **A clip can finish after another drive was opened**: it is linked in the catalog of its own drive.
-- `video_ranges` leaves out rejected parts; `MediaItem.ranges` has them all. New users take the first,
-  or `kept()`.
+- **An empty list of parts means "nothing is marked", never "nothing is wanted".** `video_ranges`,
+  `MediaItem.ranges` and `ClipRef.ranges` have the rejected parts too, with `reject`. Whoever makes
+  something of them asks `toUse()`: null = the whole clip, [] = nothing of it.
+- **`stacks.expand` for what an action means, `stacks.behind` for a selection.** The second has the clips.
+- **What a button counts and what it deletes is one rule** (`deletedAs`).
+- **A frame placed in the export window is no step to undo**, so it is written into the steps there are.
+- **A job that waits its turn keeps the drive it was asked on.** Another one may be open by then.
+- A clip in the Trash remembers its video (`MediaMeta.clip`). A copy of a clip is linked only when its
+  video is copied with it.

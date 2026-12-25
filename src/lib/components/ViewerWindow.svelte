@@ -7,7 +7,7 @@
   import { api } from "$lib/api";
   import { display } from "$lib/display.svelte";
   import { prefetchLoupe } from "$lib/thumbnail-loader";
-  import { hear, tell, type PlayerState, type ViewerCmd, type ViewerLive, type ViewerShow } from "$lib/second-screen";
+  import { canLetGo, hear, tell, type PlayerState, type ViewerCmd, type ViewerLive, type ViewerShow } from "$lib/second-screen";
   import { LABEL_VAR, type MediaItem } from "$lib/types";
   import Loupe from "./Loupe.svelte";
   import CompareGrid from "./CompareGrid.svelte";
@@ -144,7 +144,7 @@
       void toggleFullscreen();
       return;
     }
-    if (e.key === "Escape" && !compare && !now?.picked) {
+    if (e.key === "Escape" && !compare && !canLetGo(now)) {
       if (fullscreen) void toggleFullscreen(false);
       return;
     }
