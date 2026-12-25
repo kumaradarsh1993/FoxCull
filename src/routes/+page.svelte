@@ -4623,7 +4623,7 @@
       {@render viewModes()}
 
       {#if several}
-        <button class="chip on foldersChip" onclick={openFoldersMenu} title={`${openDirs.join("\n")}\n\n${MOD}click a folder to add it or leave it out`} aria-haspopup="menu">
+        <button class="chip foldersChip" onclick={openFoldersMenu} title={`${openDirs.join("\n")}\n\n${MOD}click a folder to add it or leave it out`} aria-haspopup="menu">
           {@html glyphSvg("📁", 14)}<span>{openLabel}</span>
         </button>
       {/if}
@@ -6432,7 +6432,7 @@
 
   /* ── 2026-10 redesign: library pieces (audit L1, L3, L5) ─────────────── */
   /* Active filters as removable chips beside Filters. */
-  .foldersChip {
+  .chip.foldersChip {
     display: inline-flex;
     align-items: center;
     gap: 6px;
