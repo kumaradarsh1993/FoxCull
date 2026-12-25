@@ -167,6 +167,7 @@ function storeWrite(v: Record<string, unknown>) {
 let callbackId = 1;
 
 /** Missing entries the user removed from the (fake) catalog. */
+const deleted = new Set<string>();
 const forgotten = new Set<string>();
 /** Jobs stopped through cancel_job. */
 const stopped = new Set<string>();
@@ -289,7 +290,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     }
     return [a.dir, ...((a.also as string[] | undefined) ?? [])]
       .flatMap(folderItems)
-      .filter((i) => !(i.missing && forgotten.has(i.path)))
+      .filter((i) => !(i.missing && forgotten.has(i.path)) && !deleted.has(i.path))
       .map(({ seed: _s, aspect: _a, ...rest }) => rest);
   },
   folder_writable: () => true,
@@ -492,10 +493,16 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   ],
   list_rejected: () => [],
   list_trash: () => trashFor(SD),
+  // Just deleted: gone from the folder, and back with Ctrl+Z (not in the Trash's list).
+  dispose_rejected: (a) => {
+    for (const p of a.paths as string[]) deleted.add(p);
+    return { deleted: a.paths.length, failed: [], errors: [], trashed: a.paths };
+  },
   restore_trash: (a) => {
     const n = trashFor(SD).length;
     trashRows = trashFor(SD).filter((r) => !(a.stored as string[]).includes(r.stored));
-    return { restored: n - trashRows.length, failed: [] };
+    const back = (a.stored as string[]).filter((p) => deleted.delete(p)).length;
+    return { restored: n - trashRows.length + back, failed: [] };
   },
   purge_trash: (a) => {
     const n = trashFor(SD).length;
