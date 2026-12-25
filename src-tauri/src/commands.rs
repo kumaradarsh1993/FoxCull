@@ -3893,6 +3893,14 @@ mod transfer_tests {
         d
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_is_the_same_in_the_long_form() {
+        for p in [r"\\?\P:\Trip\a.jpg", r"P:\Trip", "P:/Trip"] {
+            assert_eq!(super::drive_root(p), std::path::PathBuf::from(r"P:\"), "{p}");
+        }
+    }
+
     fn files(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         (0..3)
             .map(|i| {
@@ -6626,7 +6634,11 @@ pub async fn move_media_files(
     // Which catalog the destination belongs to. On a Mac the boot volume's
     // catalog covers everything under `/` except `/Volumes/*`, so this — not
     // `within(dest, root)` — is the test: `/Volumes/SSD` IS under `/`.
-    let dest_root = canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone());
+    let dest_root = if cfg!(windows) && within(&dest_dir, &root) {
+        root.clone()
+    } else {
+        canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone())
+    };
     let cross_drive = dest_root != root;
     let cache_dir = state.cache_dir.lock().clone();
     let cancel = job_token(&job);
@@ -7154,7 +7166,8 @@ fn remove_cache_path(p: &Path) {
 fn drive_root(path: &str) -> PathBuf {
     #[cfg(windows)]
     {
-        let b = path.as_bytes();
+        // `canonicalize` writes `\\?\P:\…`: the same drive.
+        let b = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
         if b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
             return PathBuf::from(format!("{}:\\", b[0] as char));
         }
