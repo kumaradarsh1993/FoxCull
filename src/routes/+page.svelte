@@ -38,6 +38,8 @@
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
   import { origins } from "$lib/origins.svelte";
+  import { follow } from "$lib/place";
+  import { sum, tallies } from "$lib/tally.svelte";
   import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { openFilm } from "$lib/edit/open-film.svelte";
@@ -1183,17 +1185,9 @@
   let allTargetsRejected = $derived(actionTargets.length > 0 && actionTargets.every((i) => i.flag === "reject"));
   // "?" entries are excluded from the counts that drive the delete sweep — a
   // rejected mark on a file that is already gone is not something to dispose of.
-  // One pass for all of them: this runs on every pick and reject.
-  let tally = $derived.by(() => {
-    const n = { reject: 0, pick: 0, undecided: 0, missing: 0 };
-    for (const i of items) {
-      if (i.missing) n.missing++;
-      else if (i.flag === "reject") n.reject++;
-      else if (i.flag === "pick") n.pick++;
-      else if (!i.flag) n.undecided++;
-    }
-    return n;
-  });
+  // Counted in groups: this runs on every pick and reject.
+  let tallyParts = $derived(tallies(items));
+  let tally = $derived(sum(tallyParts));
   let rejectedCount = $derived(tally.reject);
   let pickCount = $derived(tally.pick);
   let undecidedCount = $derived(tally.undecided);
@@ -1213,6 +1207,43 @@
     if (settings.ready) untrack(() => settings.useScreen(key, width));
   });
 
+  // ── keep your place (place.ts) ──────────────────────────────────────────
+  // The list changes under the active photo: it stays the active one, or the
+  // next that is left. `follows` = somebody chose it; in a folder just opened
+  // the top stays the top while capture times come in and sort it again.
+  let spot = { view: [] as MediaItem[], index: 0, follows: false, flags: "all" as FlagFilter };
+  /** Where the culling was when a review of the rejects or picks began. */
+  let beforeReview: { view: MediaItem[]; index: number } | null = null;
+  $effect.pre(() => {
+    const now = view;
+    const at = activeIndex;
+    const flags = flagFilter;
+    untrack(() => {
+      const was = spot.view;
+      if (flags !== "all" && spot.flags === "all") beforeReview = { view: was, index: spot.index };
+      spot.flags = flags;
+      if (!now.length) return; // nothing to be on; the old place is still good
+      if (at !== spot.index) spot.follows = true;
+      else if (now !== was && spot.follows) {
+        let to = displayIndexForPath(was[at]?.path);
+        if (to < 0) to = follow(was, at, now);
+        if (to < 0 && beforeReview) to = follow(beforeReview.view, beforeReview.index, now);
+        if (to >= 0) {
+          activeIndex = to;
+          if (selected.size <= 1) {
+            selected = new Set([now[to].path]);
+            selectionAnchor = now[to].path;
+          }
+          // Not when only the order changed: capture times come in while you
+          // are looking somewhere else.
+          if (now.length !== was.length) requestAnimationFrame(scrollActive);
+        }
+      }
+      if (flags === "all") beforeReview = null;
+      spot.view = now;
+      spot.index = activeIndex;
+    });
+  });
   $effect(() => {
     if (activeIndex > view.length - 1) activeIndex = Math.max(0, view.length - 1);
   });
@@ -1463,6 +1494,8 @@
     selected = new Set();
     selectionAnchor = null;
     capturesDir = null; // look again: files may have come or gone
+    let wasView = view;
+    let wasIndex = activeIndex;
     try {
       libInfo = await api.setLibraryRoot(rootForDir(dir));
       const found = await api.listFolderMedia(dir, settings.s.includeSub, several ? dirs.filter((d) => d !== dir) : undefined);
@@ -1471,6 +1504,8 @@
       // folder being left all over again. A re-read (after a delete) keeps them,
       // or everything would fall back to file dates until they came in again.
       if (!keep) captureMap = {};
+      wasView = view;
+      wasIndex = activeIndex;
       items = found;
       void origins.open(scopeDir, found, keep);
       folderRefreshKey++;
@@ -1482,17 +1517,14 @@
       console.error(e);
     }
     if (gen !== openGen) return;
-    // Land on the requested photo (restore on launch) or index (stay put after a
-    // delete), else the top.
-    let idx = 0;
-    if (opts.selectPath) {
-      const found = displayIndexForPath(opts.selectPath);
-      if (found >= 0) idx = found;
-      else if (opts.selectIndex != null) idx = Math.max(0, Math.min(opts.selectIndex, view.length - 1));
-    } else if (opts.selectIndex != null) {
-      idx = Math.max(0, Math.min(opts.selectIndex, view.length - 1));
-    }
+    // Land on the requested photo (restore on launch); after a re-read on the
+    // photo you were on, or the next one left; else at the given number or the top.
+    const asked = displayIndexForPath(opts.selectPath);
+    let idx = asked;
+    if (idx < 0 && same && opts.selectIndex != null) idx = follow(wasView, wasIndex, view);
+    if (idx < 0) idx = Math.max(0, Math.min(opts.selectIndex ?? 0, view.length - 1));
     activeIndex = idx;
+    if (view.length) spot = { view, index: idx, follows: asked >= 0 || (same && spot.follows), flags: flagFilter };
     if (view.length) {
       selected = new Set([view[idx].path]);
       selectionAnchor = view[idx].path;
@@ -2398,6 +2430,20 @@
   function isCollapsedRepresentative(it: MediaItem, meta = relatedFor(it)): boolean {
     return relatedCollapsed(meta) && meta?.group.representative.path === it.path;
   }
+  /** A mark on a folded stack goes to the file on top only, so when some of its
+   *  files are rejected and some aren't, its count says so ("✕ 1 of 2"). */
+  function stackCount(meta: RelatedMeta): { text: string; title: string; part: boolean } {
+    const n = meta.group.items.filter((i) => i.flag === "reject").length;
+    if (!n || n === meta.count) return { text: `${meta.count}`, title: `${meta.count} files in this stack`, part: false };
+    return { text: `✕ ${n} of ${meta.count}`, title: `${n} of the ${meta.count} files in this stack ${n === 1 ? "is" : "are"} rejected. Right-click to reject ${meta.count === 2 ? "both" : "them all"}.`, part: true };
+  }
+  function rejectStack(meta: RelatedMeta) {
+    const ts = meta.group.items.filter((i) => i.flag !== "reject" && !i.missing);
+    const before = snapMarks(ts);
+    for (const i of ts) i.flag = "reject";
+    api.setFlagMany(ts.map((i) => i.path), "reject").catch(() => {});
+    commitUndo("Reject", before);
+  }
 
   // Clicking the golden stack line on a tile toggles its group between the
   // single-line (expanded) and double-line (collapsed) states. Stops the click
@@ -2706,13 +2752,23 @@
     redoStack = [];
   }
   /** Re-apply a snapshot: reconcile each item's marks to it and persist only the
-   *  fields that actually differ. Items gone from the open folder are skipped. */
-  async function applySnaps(snaps: MarkSnap[]) {
+   *  fields that actually differ (`from` = how the marks were until now). Files
+   *  gone from the open folder are skipped; for those of other folders only the
+   *  catalog changes. Answers how many there were, and shows them. */
+  async function applySnaps(snaps: MarkSnap[], from: MarkSnap[]): Promise<{ done: number; away: string | null }> {
     const byPath = itemsByPath(snaps.map((s) => s.path));
+    const here = active?.path;
     let tagsTouched = false;
-    for (const s of snaps) {
-      const it = byPath.get(s.path);
+    let done = 0;
+    let away: string | null = null;
+    for (const [n, s] of snaps.entries()) {
+      let it: MarkSnap | undefined = byPath.get(s.path);
+      if (!it && !shownIn(openDirs, parentOf(s.path), settings.s.includeSub) && currentDir && samePath(rootForDir(s.path), rootForDir(currentDir))) {
+        it = from[n]?.path === s.path ? { ...from[n] } : undefined;
+        if (it) away = parentOf(s.path);
+      }
       if (!it) continue;
+      done++;
       if (it.rating !== s.rating) {
         it.rating = s.rating;
         api.setRating(s.path, s.rating).catch(() => {});
@@ -2735,7 +2791,19 @@
       }
     }
     if (tagsTouched) refreshTags();
+    // An undo you can't see is a guess: go to the photo it changed.
+    if (byPath.size && !(here && byPath.has(here))) {
+      const i = Math.min(...[...byPath.keys()].map(displayIndexForPath).filter((i) => i >= 0));
+      if (Number.isFinite(i)) {
+        setActiveTo(i);
+        spot = { view, index: i, follows: true, flags: flagFilter }; // chosen in the new list, which the photo may just have joined
+        requestAnimationFrame(scrollActive);
+      }
+    }
+    return { done, away };
   }
+  const saidOf = (what: string, label: string, r: { done: number; away: string | null }) =>
+    r.done ? `${what}: ${label}${r.away ? `, in ${basename(r.away)}` : ""}` : `${label}: the file isn't here any more`;
   async function undoLast() {
     develop.save(); // a slider moved a moment ago is the last thing done
     const e = undoStack.at(-1);
@@ -2756,7 +2824,7 @@
         confirmLabel: `Restore ${n}`,
         onconfirm: async () => {
           undoStack = undoStack.slice(0, -1);
-          const out = await api.restoreTrash(e.stored);
+          const out = await api.restoreTrash(e.stored, true);
           showUndoToast(
             out.failed.length
               ? `Restored ${out.restored} · ${out.failed.length} couldn't be restored`
@@ -2772,8 +2840,7 @@
     undoStack = undoStack.slice(0, -1);
     redoStack = [...redoStack, e];
     if (e.kind === "develop") await develop.write(e.before);
-    else await applySnaps(e.before);
-    showUndoToast(`Undid: ${e.label}`);
+    showUndoToast(e.kind === "develop" ? `Undid: ${e.label}` : saidOf("Undid", e.label, await applySnaps(e.before, e.after)));
     api.logEvent(`UNDO ${e.label}`);
   }
   async function redoLast() {
@@ -2786,8 +2853,7 @@
     if (e.kind === "delete") return; // never re-delete from history (see DeleteEntry)
     undoStack = [...undoStack, e];
     if (e.kind === "develop") await develop.write(e.after);
-    else await applySnaps(e.after);
-    showUndoToast(`Redid: ${e.label}`);
+    showUndoToast(e.kind === "develop" ? `Redid: ${e.label}` : saidOf("Redid", e.label, await applySnaps(e.after, e.before)));
     api.logEvent(`REDO ${e.label}`);
   }
 
@@ -3512,6 +3578,9 @@
       { colour: same((i) => i.label), set: label },
       { label: "Pick", icon: "✓", keys: "P", on: allPick, action: () => flag("pick") },
       { label: "Reject", icon: "✕", keys: "X", on: allReject, action: () => flag("reject") },
+      ...(rel && ts.length === 1 && relatedCollapsed(rel) && rel.group.items.some((i) => i.flag !== "reject")
+        ? [{ label: rel.count === 2 ? "Reject both files" : `Reject all ${rel.count} files of the stack`, icon: "✕", action: () => rejectStack(rel) } as MenuEntry]
+        : []),
       { separator: true },
       ...(videos
         ? [
@@ -3759,8 +3828,12 @@
       });
     }
     void refreshTrashCount();
-    // Stay where we were — after the rejected shots vanish, the same index lands
-    // on the next surviving photo, not back at the top of the folder.
+    // They leave at once. You stay on your photo, or on the next one left; after
+    // a review of the rejects, back where the culling was.
+    const failed = new Set(out.failed);
+    const gone = new Set(paths.filter((p) => !failed.has(p)));
+    items = items.filter((i) => !gone.has(i.path));
+    if (flagFilter === "reject" && !items.some((i) => i.flag === "reject")) flagFilter = "all";
     if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
   }
 
@@ -4501,7 +4574,7 @@
           {#if item.tags.length}
             <span class="chp tagdot" title={item.tags.join(", ")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.2V4.5a1 1 0 0 1 1-1h6.7a2 2 0 0 1 1.4.6l7.3 7.3a2 2 0 0 1 0 2.8l-5.7 5.7a2 2 0 0 1-2.8 0l-7.3-7.3a2 2 0 0 1-.6-1.4z"/><circle cx="8" cy="8" r="1.4"/></svg></span>
           {/if}
-          {#if isCollapsedRepresentative(item, rel)}<span class="chp rel-count" title="{rel?.count} files in this stack">{rel?.count}</span>{/if}
+          {#if rel && isCollapsedRepresentative(item, rel)}{@const c = stackCount(rel)}<span class="chp rel-count" class:part={c.part} title={c.title}>{c.text}</span>{/if}
           {#if len != null}<span class="chp dur">{fmtDur(len)}</span>{/if}
         </span></span>
       </span>
@@ -4546,7 +4619,7 @@
       <Thumb {item} size={stripThumbTier} armed={i === activeIndex} badge={false} />
       {#if rel}
         {#if stackBadges(item, rel).length}<span class="s-rel">{shortRelatedBadge(rel)}</span>{/if}
-        {#if isCollapsedRepresentative(item, rel)}<span class="s-count">{rel.count}</span>{/if}
+        {#if isCollapsedRepresentative(item, rel)}{@const c = stackCount(rel)}<span class="s-count" class:part={c.part}>{c.text}</span>{/if}
       {/if}
       {#if item.label}<span class="s-lbl" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
       {#if openFilm.has(item.path)}<span class="chp filmdot s-film" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
@@ -5527,7 +5600,7 @@
           onpointerup={endHold}
           onpointerleave={endHold}
           onpointercancel={endHold}
-          title={rejectedCount ? `Hold to delete the ${rejectedCount} rejected here. Rejects in other folders stay.` : "Nothing rejected here"}
+          title={rejectedCount ? `Hold to delete the ${rejectedCount} rejected here${filterChips.length ? ", also those your filters hide" : ""}. Rejects in other folders stay.` : "Nothing rejected here"}
         >
           <span class="hold-fill" style="width:{(holdMs / HOLD_MS) * 100}%"></span>
           <span class="hold-lbl">
@@ -6296,6 +6369,7 @@
   .s-dev { position: absolute; right: 3px; bottom: 3px; padding: 1px 2px; border-radius: 4px; background: rgba(12, 13, 14, 0.62); color: #fff; }
   .chp.dur { font-variant-numeric: tabular-nums; }
   .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
+  .chp.rel-count.part, .s-count.part { background: color-mix(in srgb, var(--reject) 78%, #000); color: #fff; }
   .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }
   .chp.deriv { background: color-mix(in srgb, var(--accent) 88%, #000); color: var(--accent-on); letter-spacing: 0.03em; }
   .chp.gcopy { padding: 0 4px; opacity: 0.85; }

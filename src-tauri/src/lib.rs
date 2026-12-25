@@ -18,6 +18,7 @@ mod folders;
 mod icc;
 mod library;
 mod library_db;
+mod removed;
 mod log;
 mod looks;
 mod media;
@@ -201,6 +202,8 @@ pub fn run() {
             commands::capture_dates,
             library::media_cameras,
             library::google_sidecars,
+            library::removed_count,
+            library::save_removed_list,
             commands::set_rating,
             commands::set_label,
             commands::set_flag,

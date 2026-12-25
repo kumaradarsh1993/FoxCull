@@ -148,3 +148,19 @@ assert.equal(shownIn([W("2023")], W("2023\\S23"), false), false);
 assert.equal(shownIn([W("2023")], W("2023 trip"), true), false);
 assert.equal(shownIn(["P:\\"], "P:\\x", true), true);
 console.log("ok: several folders");
+
+// ── your place when the list changes ───────────────────────────────────────
+const { follow } = await load("place.ts");
+const L = (s) => [...s].map((path) => ({ path }));
+for (const [was, at, now, want, why] of [
+  ["abcdef", 3, "abcdef", 3, "nothing changed"],
+  ["abcdef", 3, "bdf", 1, "a filter goes on: the same photo"],
+  ["bdf", 1, "abcdef", 3, "and off again"],
+  ["abcdef", 3, "acef", 2, "deleted: the next one left, whatever went before it"],
+  ["abcdef", 5, "abc", 2, "nothing after it: the last one"],
+  ["abcdef", 3, "fedcba", 2, "another order: the same photo"],
+  ["abc", 1, "xyz", -1, "another folder"],
+  ["abc", 1, "", -1, "an empty list"],
+  ["", 0, "abc", -1, "from an empty list"],
+]) assert.equal(follow(L(was), at, L(now)), want, why);
+console.log("ok: your place");

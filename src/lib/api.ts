@@ -1,7 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ViewerInfo } from "$lib/second-screen";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   TreeDir,
   ScanExcludes,
@@ -36,6 +36,15 @@ import type {
   MergeStatus,
   BeatInfo,
 } from "./types";
+
+export interface SavedList {
+  path: string;
+  items: number;
+  /** Left out: the photo is still on the drive. */
+  kept: number;
+  /** Left out: gone before the bytes could be read. */
+  unread: number;
+}
 
 /** `develop_preview` answers with width, height and a JPEG. */
 async function preview(b: ArrayBuffer): Promise<DevelopPreview> {
@@ -344,9 +353,14 @@ export const api = {
     invoke<TrashOutcome>("dispose_rejected", { paths, mode }),
   /** In-app, per-drive Trash (folder-mode deletes). */
   listTrash: () => invoke<TrashItem[]>("list_trash"),
-  restoreTrash: (stored: string[]) =>
-    invoke<{ restored: number; failed: string[] }>("restore_trash", { stored }),
+  /** `undo`: rejected files come back as rejects, for Ctrl+Z after a delete. */
+  restoreTrash: (stored: string[], undo = false) =>
+    invoke<{ restored: number; failed: string[] }>("restore_trash", { stored, undo }),
   purgeTrash: (stored: string[]) => invoke<number>("purge_trash", { stored }),
+  /** Files deleted on this drive so far, and their list for Google Photos. */
+  removedCount: () => invoke<number>("removed_count"),
+  saveRemovedList: (path: string) => invoke<SavedList>("save_removed_list", { path }),
+  pickSaveJson: (name: string) => saveDialog({ defaultPath: name, filters: [{ name: "JSON", extensions: ["json"] }] }),
   libraryInfo: () => invoke<LibraryInfo>("library_info"),
   /** Size of the active drive's preview cache (Settings → Speed & storage). */
   cacheUsage: () => invoke<{ dir: string; bytes: number; files: number }>("cache_usage").catch(() => null),

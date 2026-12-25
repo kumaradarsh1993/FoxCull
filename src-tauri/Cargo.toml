@@ -57,6 +57,12 @@ filetime = "0.2"
 rayon = "1"
 
 parking_lot = "0.12"
+# Fingerprints of deleted files, the way Google Photos names a photo's bytes
+# (src/removed.rs). Both were in the build already, or are built from what was.
+sha1 = "0.10"
+base64 = "0.22"
+# This computer's time zone, for the capture times of clips in that list.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Free space on the merge destination (statvfs / GetDiskFreeSpaceExW). Pure
 # Rust (rustix + windows-sys), so it keeps the C-toolchain-free rule above.
 fs4 = "0.13"
