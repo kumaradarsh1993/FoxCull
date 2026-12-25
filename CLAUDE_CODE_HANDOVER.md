@@ -1,5 +1,11 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (afternoon, 2) — fast deletes, complete undo, the list for Google Photos
+
+Nightly .31. Ledgers `docs/changes/2026-12-25-google-reject-list.md` and `-keep-your-place.md`; tables and file format in
+`STORAGE.md`. Checked in the merged app: reject, delete, undo with stars back, and a list that leaves out every photo
+still on the drive. **Next:** stacks as one thing (in work), then the tool that takes the list to Google Photos.
+
 ## 2026-12-25 (afternoon) — Develop: RAW conversion, Auto, 24 looks, photo export
 
 Nightly .30. Engine contract in `docs/design/develop.md`, ledgers `docs/changes/2026-12-25-develop-engine.md` and

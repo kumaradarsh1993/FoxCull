@@ -47,6 +47,8 @@ export interface MediaItem {
   /** A video's marked in/out ranges (Focus → Mark range, else its trim).
    *  Absent = the whole clip. Each becomes a segment on the Edit timeline. */
   ranges?: VideoSegment[];
+  /** Taken out of its stack for good. */
+  apart?: boolean;
 }
 
 /** A clip handed from the library to the Edit window (drag, paste, E). */

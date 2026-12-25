@@ -28,6 +28,7 @@ On writable drives, FoxCull creates one library folder at the drive root:
   - `cameras`: which camera took each file and when, read once from its header.
     A cache: it can be dropped and is read again.
   - `removed`: every file deleted through FoxCull, for the list described below.
+  - `apart`: files taken out of their stack for good. A moved file stays out.
   - `trash_marks`: the stars, labels, tags, events and cuts of files that are in
     the Trash, so that a restored file comes back as it was.
 - `thumbs/` stores generated thumbnails, Focus previews, video posters, and

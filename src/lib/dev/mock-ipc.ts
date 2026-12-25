@@ -85,6 +85,9 @@ interface Item {
   ranges?: { in_s: number; out_s: number }[];
   seed: number;
   aspect: [number, number];
+  /** Milliseconds of the shot's second, for bursts. */
+  ms?: number;
+  apart?: boolean;
 }
 
 const byPath = new Map<string, Item>();
@@ -131,6 +134,24 @@ function folderItems(dir: string): Item[] {
     byPath.set(path, it);
     out.push(it);
   }
+  // Stacks: some RAWs with their JPEG, one also with an edited copy, a burst.
+  const extra = (o: Item, name: string, change: Partial<Item>) => {
+    const path = o.path.replace(o.name, name);
+    if (byPath.has(path) && out.some((x) => x.path === path)) return;
+    const it: Item = { ...o, name, path, rel: o.rel.replace(o.name, name), kind: "image", ext: "jpg", rating: 0, label: null, flag: null, tags: [], events: o.events, ...change };
+    byPath.set(path, it);
+    out.push(it);
+  };
+  out
+    .filter((x) => x.kind === "raw" && !x.missing)
+    .slice(0, 9)
+    .forEach((o, k) => {
+      const stem = o.name.replace(/\.[^.]*$/, "");
+      extra(o, `${stem}.JPG`, { size: Math.round(o.size / 4) });
+      if (k % 3 === 2) extra(o, `${stem}_crop.jpg`, { size: 2_100_000, rating: 4, aspect: [1, 1], seed: o.seed + 1 });
+    });
+  if (out.length) for (let k = 0; k < 8; k++) extra(out[0], `20260914_1659${String(40 + (k >> 2))}${k % 4 ? `(${k % 4})` : ""}.jpg`, { mtime: base - 20 + (k >> 2), ms: (k % 4) * 240, seed: 900 + k, size: 4_200_000 + k * 9000, aspect: [4, 3] });
+  for (const o of out) o.apart = apart.has(o.path) || undefined;
   // Google's smaller copies of a few of them, for "Show the original".
   for (const o of out.filter((x) => x.kind === "image" && !x.missing).slice(0, 3)) {
     const path = o.path.replace(o.name, `Takeout/${o.name}`);
@@ -167,6 +188,8 @@ function storeWrite(v: Record<string, unknown>) {
 
 let callbackId = 1;
 
+/** Files taken out of their stack. */
+const apart = new Set<string>();
 /** Missing entries the user removed from the (fake) catalog. */
 const deleted = new Set<string>();
 const forgotten = new Set<string>();
@@ -277,6 +300,9 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     on_drive: true,
     writable: true,
   }),
+  set_apart: (a) => {
+    for (const p of a.paths as string[]) a.apart ? apart.add(p) : apart.delete(p);
+  },
   removed_count: () => 1240,
   save_removed_list: (a) => ({ path: a.path, items: 1201, kept: 37, unread: 2 }),
   library_info: () => HANDLERS.set_library_root({ root: SD }),
@@ -313,8 +339,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
       const it = byPath.get(path);
       const seed = it?.seed ?? 0;
       const [make, model] =
-        it?.kind === "video" ? ["DJI", "PP-101"] : it?.kind === "raw" ? ["NIKON CORPORATION", "NIKON D5200"] : seed % 7 === 0 ? ["", ""] : ["samsung", seed % 3 ? "SM-S918B" : "SM-S911B"];
-      return { path, make, model, taken: it?.mtime ?? null, taken_ms: 0 };
+        it?.kind === "video" ? ["DJI", "PP-101"] : it?.kind === "raw" ? ["NIKON CORPORATION", "NIKON D5200"] : seed % 7 === 0 && seed < 900 ? ["", ""] : ["samsung", seed % 3 || seed >= 900 ? "SM-S918B" : "SM-S911B"];
+      return { path, make, model, taken: it?.mtime ?? null, taken_ms: it?.ms ?? 0 };
     }),
   google_sidecars: (a) => (a.paths as string[]).filter((p) => (byPath.get(p)?.seed ?? 1) % 9 === 0),
   capture_dates: (a) => (a.paths as string[]).map((path) => ({ path, captured: byPath.get(path)?.mtime ?? 0 })),

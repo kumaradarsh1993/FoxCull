@@ -30,6 +30,7 @@ export type PadActionId =
   | "pick"
   | "reject"
   | "clearMarks"
+  | "stack"
   | "rate1"
   | "rate2"
   | "rate3"
@@ -69,6 +70,7 @@ export const PAD_ACTIONS: PadActionDef[] = [
   { id: "pick", label: "Pick ⚑", group: "Mark" },
   { id: "reject", label: "Reject ✕", group: "Mark" },
   { id: "clearMarks", label: "Clear all marks", group: "Mark" },
+  { id: "stack", label: "Fold / open the stack", group: "Mark" },
   { id: "rate1", label: "Rate ★", group: "Mark" },
   { id: "rate2", label: "Rate ★★", group: "Mark" },
   { id: "rate3", label: "Rate ★★★", group: "Mark" },
@@ -197,6 +199,7 @@ export const DEFAULT_BINDINGS: Record<PadActionId, number> = {
   gridView: -1,
   focusView: -1,
   info: -1,
+  stack: -1,
 };
 
 // Hold-to-repeat pacing: navigation steps at a readable clip after a short

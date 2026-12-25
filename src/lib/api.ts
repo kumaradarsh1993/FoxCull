@@ -361,6 +361,8 @@ export const api = {
   restoreTrash: (stored: string[], undo = false) =>
     invoke<{ restored: number; failed: string[] }>("restore_trash", { stored, undo }),
   purgeTrash: (stored: string[]) => invoke<number>("purge_trash", { stored }),
+  /** Take files out of their stack for good, or let them stack again. */
+  setApart: (paths: string[], apart: boolean) => invoke<void>("set_apart", { paths, apart }),
   /** Files deleted on this drive so far, and their list for Google Photos. */
   removedCount: () => invoke<number>("removed_count"),
   saveRemovedList: (path: string) => invoke<SavedList>("save_removed_list", { path }),

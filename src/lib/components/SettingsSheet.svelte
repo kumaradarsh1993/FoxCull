@@ -99,7 +99,7 @@
     { id: "tileLength", section: "appearance", card: "Layout", label: "Video length on tiles", desc: "A small badge with each video's length.", keys: "duration badge tile" },
     { id: "tileName", section: "appearance", card: "Layout", label: "File names on tiles", desc: "The file name under every tile.", keys: "caption filename tile" },
     { id: "tileBadges", section: "appearance", card: "Layout", label: "Marks on tiles", desc: "Minimal shows the flag, stars and colour. Standard adds length and stacks, and shows segments, events and tags when you point at a tile. Everything shows all of it, always.", keys: "badges icons overlay tile marks clutter" },
-    { id: "stacks", section: "appearance", card: "Layout", label: "Stacks", desc: "RAW+JPEG pairs, and a shot with its edits and exports. Folded shows one tile per stack.", keys: "related raw jpeg fold collapse expand group" },
+    { id: "stacks", section: "appearance", card: "Layout", label: "Stacks", desc: "RAW with its JPEG, bursts, and a shot with its edits and exports. Folded, a stack is one tile and a mark goes to all its files.", keys: "related raw jpeg fold collapse expand group" },
 
     { id: "autoplay", section: "playback", card: "Videos", label: "Play videos when opened", desc: "A clip starts playing as soon as it opens in Focus.", keys: "autoplay auto play" },
     { id: "minimalBar", section: "playback", card: "Videos", label: "Minimal video bar", desc: "The controls shrink to a thin line until you hover, so the picture stays edge to edge.", keys: "transport controls hover player" },

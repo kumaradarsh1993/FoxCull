@@ -203,6 +203,7 @@ pub fn run() {
             commands::capture_dates,
             library::media_cameras,
             library::google_sidecars,
+            library::set_apart,
             library::removed_count,
             library::save_removed_list,
             commands::set_rating,

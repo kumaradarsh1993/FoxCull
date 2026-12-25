@@ -128,6 +128,9 @@ disappears from every menu and filter, exactly as an unused tag does. There is n
 
 ### Inside FoxCull — the safe path
 
+A folded stack moves, and joins an event, with all its files (2026-12-25); open,
+each file goes on its own.
+
 Drag a selection from the grid onto any folder in the left pane. FoxCull moves
 the files **and rewrites every catalog key in the same transaction**: ratings,
 labels, flags, tags, events, trims, subclips, capture dates and the event cover

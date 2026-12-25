@@ -159,6 +159,18 @@ fn reads_like_takeout(p: &Path) -> bool {
         .is_ok_and(|_| cameras::is_takeout_json(&String::from_utf8_lossy(&head)))
 }
 
+/// Take files out of their stack for good, or let them stack again.
+#[tauri::command]
+pub async fn set_apart(app: AppHandle, paths: Vec<String>, apart: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = app.state::<AppState>().root.lock().clone();
+        let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
+        app.state::<Catalog>().set_apart(&rels, apart);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 // ── the list of deleted files, for Google Photos (`removed.rs`) ─────────────
 
 /// The drive in use, with a catalog connection of its own: a long job must go on
