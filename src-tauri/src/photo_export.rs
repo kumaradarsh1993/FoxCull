@@ -310,7 +310,7 @@ fn picture(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn(
         }
     }
     let size = o.max_edge.map_or(Size::Full, |e| Size::Edge(e as usize));
-    let opened = photo::open(src, size)?;
+    let opened = photo::open_framed(src, size, d.and_then(Develop::frame))?;
     if stopped() {
         return Ok(None);
     }
@@ -502,9 +502,14 @@ fn outlook(src: &Path, o: &ExportOptions) -> Option<(f64, Option<u64>)> {
         Kind::Raw => raw::preview_size(src)?,
         _ => image::image_dimensions(src).unwrap_or((4000, 3000)),
     };
+    let d = crate::developed::of(src);
+    let (w, h) = match d.as_ref().and_then(|d| d.frame()) {
+        Some(f) => photo::shape(src).map_or_else(|| f.size(w as usize, h as usize), |(w, h)| f.size(w, h)),
+        None => (w as usize, h as usize),
+    };
     let long = w.max(h) as f64;
     let k = o.max_edge.map_or(1.0, |m| (m as f64 / long).min(1.0));
-    let copy = stays(src, o) && crate::developed::of(src).is_none() && k >= 1.0;
+    let copy = stays(src, o) && d.is_none() && k >= 1.0;
     let bytes = if copy { Some(std::fs::metadata(src).ok()?.len()) } else { None };
     Some((w as f64 * h as f64 * k * k, bytes))
 }

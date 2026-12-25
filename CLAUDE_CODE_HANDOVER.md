@@ -1,5 +1,12 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (afternoon, 5) — quick leafing, crop and turn
+
+Nightly .34. Ledger `docs/changes/2026-12-25-develop-engine.md`, contract `docs/design/develop.md`. Two RAWs are read at a
+time, photos passed by are never started, and look thumbnails are made one set at a time. The crop is part of a photo's
+settings (`frame.rs`, `frame.ts`, `CropBox.svelte`). The looks for videos are worked out (design document, section 7), not built.
+**Next:** marks that can't be saved, People, video moments, then the job centre.
+
 ## 2026-12-25 (afternoon, 4) — moves on Windows keep their marks
 
 Nightly .33, one fix. `drive_root` didn't know the `\\?\P:\` form that `canonicalize` returns, answered `C:\`, and a move or

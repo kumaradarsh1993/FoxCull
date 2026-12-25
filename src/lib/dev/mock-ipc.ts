@@ -13,6 +13,8 @@
 // survives a reload. Nothing here is a spec of backend behaviour.
 import { developHandlers } from "./mock-develop";
 
+import { mockFaces } from "./mock-faces";
+
 type Args = Record<string, any>;
 
 const HOME = "/Users/demo";
@@ -652,6 +654,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   // resizing the viewport to (width / zoom, height / zoom) instead.
   "plugin:webview|set_webview_zoom": () => null,
 };
+
+Object.assign(HANDLERS, mockFaces((dirs) => dirs.flatMap(folderItems), mockEmit));
 
 export function installMockIpc() {
   const w = window as unknown as Record<string, unknown>;

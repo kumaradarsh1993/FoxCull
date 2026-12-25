@@ -28,7 +28,7 @@ const mac = process.platform === "darwin";
 const lists = {
   encoders: ["libx264", "libx265", "aac", "mjpeg", ...(mac ? ["hevc_videotoolbox"] : ["h264_nvenc", "hevc_nvenc"])],
   decoders: ["h264", "hevc", "mjpeg", "mpeg4", "aac", "pcm_s16le", "mp3", "flac"],
-  filters: "scale crop zscale tonemap format eq curves colorchannelmixer unsharp fps tpad trim setpts setsar pad tile concat amix adelay alimiter afade volume atrim aresample aformat anullsrc".split(" "),
+  filters: "scale crop zscale tonemap lut3d format eq curves colorchannelmixer unsharp fps tpad trim setpts setsar pad tile concat amix adelay alimiter afade volume atrim aresample aformat anullsrc".split(" "),
 };
 for (const [kind, names] of Object.entries(lists)) {
   const have = run(`-${kind}`).out;

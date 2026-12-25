@@ -451,6 +451,7 @@ pub(crate) fn note_trashed(db: &Catalog, rows: &[(String, String, String, i64)])
     let marks: Vec<_> = names.iter().cloned().zip(db.export_entries(&rels)).collect();
     let _ = db.keep_trash_marks(&marks);
     db.forget(&rels);
+    crate::faces::cmds::forgotten(&rels);
 }
 
 /// After a job that wrote through its own connection: what the open catalog keeps

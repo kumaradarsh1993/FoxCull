@@ -227,19 +227,23 @@ export const api = {
   /** Auto, saved photo by photo. Progress under `job`; stop with `cancelJob`. */
   developAuto: (paths: string[], job: string) =>
     invoke<{ done: number; failed: FailedPhoto[]; cancelled: boolean }>("develop_auto", { paths, job }),
-  /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel. */
-  developOpen: (path: string, edge: number) => invoke<DevelopOpened>("develop_open", { path, edge }),
+  /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel.
+   *  `develop` is what it will be shown with: a cropped photo is read larger. The
+   *  sizes in the answer are the whole photo's. */
+  developOpen: (path: string, edge: number, develop: Develop | null = null, lane = "main") => invoke<DevelopOpened>("develop_open", { path, edge, develop, lane }),
   /** The photo with these settings, or null when a newer request in the same
-   *  `lane` overtook this one. */
-  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main"): Promise<DevelopPreview | null> =>
-    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane }).then(preview, (e) => {
+   *  `lane` overtook this one. `draft`: about half the size, for a slider on the
+   *  move. `onanswer` is called when the engine is done with it, before the picture
+   *  is unpacked: time to ask for the next one. */
+  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main", draft = false, onanswer = () => {}): Promise<DevelopPreview | null> =>
+    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane, draft }).finally(onanswer).then(preview, (e) => {
       if (e === "stale") return null;
       throw e;
     }),
   looksList: () => invoke<LookInfo[]>("looks_list"),
   /** This photo once with each look, in the order of `looksList`. */
-  lookStrip: async (path: string, edge: number, develop: Develop | null = null): Promise<DevelopPicture[]> => {
-    const b = await invoke<ArrayBuffer>("look_strip", { path, edge, develop });
+  lookStrip: async (path: string, edge: number, develop: Develop | null = null, lane = "panel"): Promise<DevelopPicture[]> => {
+    const b = await invoke<ArrayBuffer>("look_strip", { path, edge, develop, lane });
     const v = new DataView(b);
     const [n, width, height] = [0, 4, 8].map((i) => v.getUint32(i, true));
     const size = width * height * 4;
