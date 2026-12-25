@@ -49,11 +49,6 @@
   function clear(defs: SliderDef[]) {
     for (const d of defs) develop.slide(d, 0);
   }
-  /** Straightening shows the box and its lines by itself. */
-  function straighten(v: number) {
-    if (!develop.cropping) develop.startCrop(true);
-    develop.straighten(v);
-  }
   const hold = (e: PointerEvent) => {
     if (e.button !== 0) return;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -123,21 +118,16 @@
       <section>{@render group("Light", LIGHT)}</section>
       <section>{@render group("Colour", COLOUR)}</section>
       <section>
-        <div class="head">
-          <span>Crop</span>
-          {#if develop.d.frame}
-            <button class="clear push" onclick={() => develop.copy(undefined, true)} title="Copy this photo's settings together with its crop">Copy with crop</button>
-            <button class="clear" onclick={() => develop.uncrop()} title="Back to the whole photo, the way up it came">Reset</button>
-          {/if}
-        </div>
-        <div class="crop">
+        <!-- One line until it is used: the looks above need the room. -->
+        <div class="head crop">
+          <span>Crop</span>{#if develop.d.frame}<i title="This photo is turned or cropped"></i>{/if}
           <button class="tool" disabled={off} onclick={() => develop.turn(false)} title="Turn left" aria-label="Turn left">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 4.5v5h5" /><path d="M5 9.2A7.5 7.5 0 1 1 4.6 14" /></svg>
           </button>
           <button class="tool" disabled={off} onclick={() => develop.turn(true)} title="Turn right" aria-label="Turn right">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 4.5v5h-5" /><path d="M19 9.2A7.5 7.5 0 1 0 19.4 14" /></svg>
           </button>
-          <button class="tool wide" class:on={develop.cropping} disabled={off} aria-pressed={develop.cropping} onclick={() => develop.startCrop()} title={develop.cropping ? "Keep this crop (Enter)" : "Choose what to keep of the photo (Shift+C)"}>
+          <button class="tool wide" class:on={develop.cropping} disabled={off} aria-pressed={develop.cropping} onclick={() => develop.startCrop()} title={develop.cropping ? "Keep this crop (Enter)" : "Choose what to keep of the photo, and straighten it (Shift+C)"}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 2.5v15h15" /><path d="M2.5 6.5h15v15" /></svg>{develop.cropping ? "Done" : "Crop"}
           </button>
         </div>
@@ -147,8 +137,12 @@
               <button class:on={develop.shape === r.id} aria-pressed={develop.shape === r.id} onclick={() => develop.setShape(r.id)} title={r.hint}>{r.label}</button>
             {/each}
           </div>
+          <DevSlider def={STRAIGHTEN} value={develop.d.frame?.angle ?? 0} disabled={off} format={(v) => `${v > 0 ? "+" : ""}${v.toFixed(1)}°`} oninput={(v) => develop.straighten(v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
+          <div class="ends">
+            <button class="clear" disabled={!develop.d.frame} onclick={() => develop.copy(undefined, true)} title="Copy this photo's settings together with its crop. The Copy button below leaves the crop out">Copy with crop</button>
+            <button class="clear" disabled={!develop.d.frame} onclick={() => develop.uncrop()} title="Back to the whole photo, the way up it came">Whole photo</button>
+          </div>
         {/if}
-        <DevSlider def={STRAIGHTEN} value={develop.d.frame?.angle ?? 0} disabled={off} format={(v) => `${v > 0 ? "+" : ""}${v.toFixed(1)}°`} oninput={straighten} onhold={() => develop.hold()} onrelease={() => develop.release()} />
       </section>
       <section class="last">
         <button class="head fold" aria-expanded={detail} onclick={() => (detail = !detail)}>
@@ -237,14 +231,20 @@
   .head { display: flex; align-items: center; justify-content: space-between; height: 26px; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--text); }
   .clear { padding: 2px 6px; margin-right: -4px; border-radius: 5px; color: var(--text-faint); font-size: var(--fs-xs); font-weight: var(--fw-regular); }
   .clear:hover { background: var(--bg-hover); color: var(--text); }
-  .push { margin: 0 2px 0 auto; }
-  .crop { display: grid; grid-template-columns: 34px 34px 1fr; gap: 6px; margin: 2px 0 6px; }
-  .tool { display: flex; align-items: center; justify-content: center; gap: 7px; height: 28px; border: 1px solid var(--border-strong); border-radius: var(--radius-xs); background: var(--bg-elev); font-size: var(--fs-sm); }
+  .crop { justify-content: flex-start; gap: 6px; height: 30px; }
+  .crop span { margin-right: auto; }
+  .crop:has(i) span { margin-right: 1px; }
+  .crop i { width: 6px; height: 6px; margin-right: auto; border-radius: 50%; background: var(--accent); }
+  .tool { display: flex; align-items: center; justify-content: center; gap: 6px; width: 30px; height: 26px; border: 1px solid var(--border-strong); border-radius: var(--radius-xs); background: var(--bg-elev); font-size: var(--fs-sm); }
+  .tool.wide { width: 84px; font-weight: var(--fw-medium); }
   .tool:hover:not(:disabled) { background: var(--bg-hover); }
   .tool:disabled { opacity: 0.42; }
   .tool.on { border-color: var(--accent); background: var(--accent); color: var(--accent-on); }
   .tool svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .shapes { display: grid; grid-template-columns: repeat(6, auto); gap: 2px; margin: 0 -4px 5px; }
+  .shapes { display: grid; grid-template-columns: repeat(6, auto); gap: 2px; margin: 4px -4px 3px; }
+  .ends { display: flex; justify-content: space-between; margin: 0 -4px 2px; }
+  .ends .clear { margin: 0; }
+  .ends .clear:disabled { opacity: 0.4; }
   .shapes button { padding: 4px 2px; border-radius: var(--radius-xs); color: var(--text-dim); font-size: var(--fs-xs); white-space: nowrap; }
   .shapes button:hover { background: var(--bg-hover); color: var(--text); }
   .shapes .on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
