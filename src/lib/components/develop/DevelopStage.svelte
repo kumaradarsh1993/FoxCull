@@ -130,9 +130,20 @@
   // ── drawing ───────────────────────────────────────────────────────────────
 
   /** The one place a picture reaches the screen. It is used up by it. */
-  function draw(g: CanvasRenderingContext2D, pic: DevelopPreview) {
-    g.drawImage(pic.image, 0, 0);
+  function draw(g: CanvasRenderingContext2D, pic: DevelopPreview, w = pic.width, h = pic.height) {
+    g.drawImage(pic.image, 0, 0, w, h);
     pic.image.close();
+  }
+  /** A picture of about half the size, over the sharp one it will be replaced by:
+   *  nothing moves or changes size. False when there is nothing it fits on. */
+  function sketch(path: string, pic: DevelopPreview): boolean {
+    const c = canvas;
+    if (!c || on?.path !== path || Math.abs(on.w / on.h / (pic.width / pic.height) - 1) > 0.02) return false;
+    const g = c.getContext("2d", { alpha: false })!;
+    g.imageSmoothingQuality = "high";
+    draw(g, pic, c.width, c.height);
+    onpainted(path);
+    return true;
   }
   function paint(path: string, edge: number, pic: DevelopPreview) {
     const c = canvas;
@@ -151,9 +162,13 @@
   // One picture at a time is asked for, and always the newest settings next: asking
   // on every step of a drag would cancel each before it was done, and nothing would
   // move until the hand stood still.
-  let want: { path: string; edge: number; develop: Develop | null } | null = null;
+  let want: { path: string; edge: number; develop: Develop | null; draft?: boolean } | null = null;
   let busy = false;
   let lastSlide = 0; // when a slider last asked for a picture
+  // While the settings keep changing, half the size will do: it comes twice as fast,
+  // and the sharp one follows as soon as they stand still.
+  const REST = 140;
+  let rest: ReturnType<typeof setTimeout> | undefined;
   async function pump() {
     if (busy) return;
     busy = true;
@@ -162,9 +177,12 @@
         const r = want;
         want = null;
         try {
-          const pic = await api.developPreview(r.path, r.develop, r.edge, lane);
+          const pic = await api.developPreview(r.path, r.develop, r.edge, lane, !!r.draft);
           if (!alive) return pic?.image.close();
-          if (pic && r.path === item.path && (r.edge === 0) === zoomed) paint(r.path, r.edge, pic);
+          if (pic && r.path === item.path && (r.edge === 0) === zoomed) {
+            if (!r.draft) paint(r.path, r.edge, pic);
+            else if (!sketch(r.path, pic)) pic.image.close();
+          }
           else pic?.image.close();
         } catch (e) {
           if (alive && r.path === item.path) onfail(r.path, String(e));
@@ -183,6 +201,7 @@
     alive = false;
     visit++;
     want = null;
+    clearTimeout(rest);
     for (const p of [...ready.keys()]) drop(p);
   });
   let lastTurn = 0;
@@ -211,6 +230,7 @@
 
   async function turnTo(path: string) {
     const mine = ++visit;
+    clearTimeout(rest);
     const now = performance.now();
     const quick = now - lastTurn < 160;
     lastTurn = now;
@@ -268,8 +288,19 @@
     const [d, z] = [develop, zoomed];
     untrack(() => {
       if (opened?.path !== item.path) return; // the visit asks for the first one
-      want = { path: item.path, edge: z ? 0 : edgeFor(item.path), develop: d };
-      lastSlide = performance.now();
+      const now = performance.now();
+      const sharp = { path: item.path, edge: z ? 0 : edgeFor(item.path), develop: d };
+      // One click gets the sharp picture straight away. (At 100 % a smaller one
+      // would hide what is being looked at.)
+      const moving = !z && !!on && Math.max(on.w, on.h) > 1200 && now - lastSlide < 300;
+      lastSlide = now;
+      want = { ...sharp, draft: moving };
+      clearTimeout(rest);
+      if (moving)
+        rest = setTimeout(() => {
+          want = sharp;
+          void pump();
+        }, REST);
       void pump();
     });
   });

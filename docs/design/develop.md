@@ -89,7 +89,7 @@ usual `activity` events (`done`/`total` photos, `detail` = file name), and
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
 | `developOpen(path, edge)` | `develop_open` | `{ path, edge: number }` | `{ width, height, fullEdge, raw, note }`. Reads the photo so that the first preview is instant. Call it for the photo being opened, then for the next one |
-| `developPreview(path, develop, edge, lane?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string }` | bytes: width and height (u32, low byte first), then a JPEG. The wrapper gives `{ width, height, image: ImageBitmap }`: `ctx.drawImage(p.image, 0, 0)`, then `p.image.close()`. Or `null` when a newer request overtook this one |
+| `developPreview(path, develop, edge, lane?, draft?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string, draft?: boolean }` | bytes: width and height (u32, low byte first), then a JPEG. The wrapper gives `{ width, height, image: ImageBitmap }`: `ctx.drawImage(p.image, 0, 0)`, then `p.image.close()`. Or `null` when a newer request overtook this one |
 
 - `edge` is the long side in pixels, `0` for every pixel (the 100 % view). The picture can
   come back smaller: never larger than the photo, and from a RAW at most half the sensor's
@@ -97,12 +97,17 @@ usual `activity` events (`done`/`total` photos, `detail` = file name), and
 - **Newest wins.** Send a request on every slider move without waiting; the older ones answer
   `"stale"` (`null` from the wrapper) at their next step. Each `lane` is separate: use
   `"main"` for the picture and another name for a before/after beside it.
+- **`draft: true` while a slider is moving**: the same picture at about half the size (never
+  under 1,000 px), from the photo that is already open. Stretch it over the sharp picture on
+  screen and ask for the sharp one again when the settings have stood still for a moment
+  (`DevelopStage.svelte`: 140 ms). One click should ask for the sharp one straight away.
 - `develop: null` is the photo as it came: the "before".
 - `note` says in words why a RAW is shown from the camera's JPEG (its format can't be read).
   Highlights can't come back then. `raw: false` for a JPEG.
 
 **Kept in memory:** the last 4 photos opened, of which at most one at `edge` 0 (24 MP: 145 MB;
-a 1600 px one: 10 MB), and for each the version with its noise removed. A changed file is
+a 1600 px one: 10 MB), and for each up to three pictures made from it: half
+the size for a drag, and with its noise removed. A changed file is
 read again.
 
 ### Looks

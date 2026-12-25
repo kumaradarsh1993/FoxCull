@@ -164,8 +164,61 @@ struct Source {
     size: Size,
     /// Filled by the first who needs it; the others wait for that one.
     opened: Mutex<Option<Arc<Opened>>>,
-    /// The same with its noise taken out, and by how much.
-    quiet: Mutex<Option<(f32, Arc<Picture>)>>,
+    /// What was made of it lately, newest first (see [`ready`]).
+    made: Mutex<Vec<(Want, Arc<Picture>)>>,
+}
+
+/// A step between the open photo and the engine that no slider changes: smaller,
+/// and with its noise taken out.
+#[derive(Clone, PartialEq)]
+struct Want {
+    /// Long side at most.
+    edge: usize,
+    noise: f32,
+}
+/// The picture on screen, the half-size one a drag uses, and one more.
+const MADE: usize = 3;
+
+/// An open photo or something made of it.
+enum Ready {
+    AsOpened(Arc<Opened>),
+    Made(Arc<Picture>),
+}
+impl std::ops::Deref for Ready {
+    type Target = Picture;
+    fn deref(&self) -> &Picture {
+        match self {
+            Ready::AsOpened(o) => &o.picture,
+            Ready::Made(p) => p,
+        }
+    }
+}
+
+/// The picture to run the engine on. `current` stops it when a newer request came
+/// while it waited for another one.
+fn ready(s: &Source, o: Arc<Opened>, want: Want, current: &impl Fn() -> Result<(), String>) -> Result<Ready, String> {
+    if o.picture.w.max(o.picture.h) <= want.edge && want.noise == 0.0 {
+        return Ok(Ready::AsOpened(o));
+    }
+    let mut made = s.made.lock();
+    current()?;
+    if let Some(i) = made.iter().position(|(w, _)| *w == want) {
+        let hit = made.remove(i);
+        made.insert(0, hit);
+        return Ok(Ready::Made(made[0].1.clone()));
+    }
+    let small = (o.picture.w.max(o.picture.h) > want.edge).then(|| o.picture.shrunk(want.edge));
+    let p = small.as_ref().unwrap_or(&o.picture);
+    let quiet = (want.noise > 0.0).then(|| develop::denoise(p, want.noise / 100.0));
+    let p = Arc::new(quiet.or(small).unwrap_or_else(|| unreachable!("one of the two was asked for")));
+    made.insert(0, (want, p.clone()));
+    made.truncate(MADE);
+    Ok(Ready::Made(p))
+}
+
+/// Long side of the picture a drag is answered with.
+fn draft_edge(long: usize) -> usize {
+    (long / 2).max(1000)
 }
 
 /// The photo on screen, the one before and after it, and one more.
@@ -187,7 +240,7 @@ fn source(path: &Path, edge: u32) -> Result<(Arc<Source>, Arc<Opened>), String> 
         let at = all.iter().position(|s| s.path == path && s.stamp == stamp && s.size == size);
         let s = match at {
             Some(i) => all.remove(i),
-            None => Arc::new(Source { path: path.into(), stamp, size, opened: Mutex::default(), quiet: Mutex::default() }),
+            None => Arc::new(Source { path: path.into(), stamp, size, opened: Mutex::default(), made: Mutex::default() }),
         };
         // One full-size photo is as heavy as eight previews: keep no other beside it.
         if size == Size::Full {
@@ -257,9 +310,10 @@ const STALE: &str = "stale";
 /// webview takes in about 50 MB a second.) It keeps colour at every pixel, so that
 /// reds and soft gradients look as they will in the export. Asking again before the answer came
 /// makes the older request fail with "stale", so a dragged slider never queues up.
-/// `lane` keeps two pictures on screen at once (before and after) apart.
+/// `lane` keeps two pictures on screen at once (before and after) apart. `draft` is
+/// for a slider on the move: the same picture at about half the size.
 #[tauri::command]
-pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, lane: Option<String>) -> Result<Response, String> {
+pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, lane: Option<String>, draft: Option<bool>) -> Result<Response, String> {
     let newest = NEWEST.lock().entry(lane.unwrap_or_default()).or_default().clone();
     let mine = newest.fetch_add(1, Ordering::SeqCst) + 1;
     let current = move || if newest.load(Ordering::SeqCst) == mine { Ok(()) } else { Err(STALE.to_string()) };
@@ -268,25 +322,11 @@ pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, 
         let d = develop.unwrap_or_default().clean();
         let (s, o) = source(Path::new(&path), edge)?;
         current()?;
-        let p = &o.picture;
-        let px = if d.noise > 0.0 {
-            let quiet = {
-                let mut slot = s.quiet.lock();
-                current()?;
-                match &*slot {
-                    Some((n, q)) if *n == d.noise => q.clone(),
-                    _ => {
-                        let q = Arc::new(develop::denoise(p, d.noise / 100.0));
-                        *slot = Some((d.noise, q.clone()));
-                        q
-                    }
-                }
-            };
-            current()?;
-            develop::render_quiet(&quiet, &d, Channels::Rgb, 0.0)
-        } else {
-            develop::render(p, &d, Channels::Rgb)
-        };
+        let long = o.picture.w.max(o.picture.h);
+        let want = Want { edge: if draft == Some(true) { draft_edge(long) } else { long }, noise: d.noise };
+        let p = ready(&s, o, want, &current)?;
+        current()?;
+        let px = develop::render_quiet(&p, &d, Channels::Rgb, 0.0);
         current()?;
         let jpeg = crate::photo_export::encode(&px, p.w, p.h, (93, true), false)?;
         current()?;

@@ -216,9 +216,10 @@ export const api = {
   /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel. */
   developOpen: (path: string, edge: number) => invoke<DevelopOpened>("develop_open", { path, edge }),
   /** The photo with these settings, or null when a newer request in the same
-   *  `lane` overtook this one. */
-  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main"): Promise<DevelopPreview | null> =>
-    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane }).then(preview, (e) => {
+   *  `lane` overtook this one. `draft`: about half the size, for a slider on the
+   *  move. */
+  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main", draft = false): Promise<DevelopPreview | null> =>
+    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane, draft }).then(preview, (e) => {
       if (e === "stale") return null;
       throw e;
     }),
