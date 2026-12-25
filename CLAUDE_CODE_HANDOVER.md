@@ -1,5 +1,11 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (morning) — several folders at once (nightly.28)
+
+Ledger: `docs/changes/2026-12-25-several-folders.md`. `openDirs` beside `currentDir` in
+`+page.svelte`: anything new that asks "is this file in view" must use `shownIn(openDirs, …)`,
+never compare with `currentDir`.
+
 ## 2026-12-25 (morning) — cameras and Google copies (nightly.27)
 
 Ledger: `docs/changes/2026-12-25-cameras-and-google-copies.md`. Filter, sort and group by camera;
