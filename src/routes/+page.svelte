@@ -2044,7 +2044,8 @@
     if (!developing) return [];
     const i = activeIndex;
     const dir = untrack(() => developTurn) < 0 ? -1 : 1;
-    return [view[i + dir], view[i - dir]].filter((it) => isPhoto(it) && !it.missing).map((it) => ({ item: it, develop: develop.saved.get(it.path) ?? null }));
+    // Four photos are kept open by the engine: this one, two ahead, one back.
+    return [view[i + dir], view[i + 2 * dir], view[i - dir]].filter((it) => isPhoto(it) && !it.missing).map((it) => ({ item: it, develop: develop.saved.get(it.path) ?? null }));
   });
   $effect.pre(() => {
     const it = develop.open && !inTrashFolder ? active : null;

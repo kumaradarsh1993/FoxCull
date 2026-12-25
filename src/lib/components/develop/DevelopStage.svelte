@@ -153,7 +153,7 @@
   // move until the hand stood still.
   let want: { path: string; edge: number; develop: Develop | null } | null = null;
   let busy = false;
-  let lastAsk = 0;
+  let lastSlide = 0; // when a slider last asked for a picture
   async function pump() {
     if (busy) return;
     busy = true;
@@ -161,7 +161,6 @@
       while (want) {
         const r = want;
         want = null;
-        lastAsk = performance.now();
         try {
           const pic = await api.developPreview(r.path, r.develop, r.edge, lane);
           if (!alive) return pic?.image.close();
@@ -270,6 +269,7 @@
     untrack(() => {
       if (opened?.path !== item.path) return; // the visit asks for the first one
       want = { path: item.path, edge: z ? 0 : edgeFor(item.path), develop: d };
+      lastSlide = performance.now();
       void pump();
     });
   });
@@ -280,9 +280,9 @@
     for (const p of [...ready.keys()]) if (!keep.has(p)) drop(p);
     for (const n of near) {
       do {
-        await pause(120);
+        await pause(20);
         if (mine !== visit) return;
-      } while (busy || performance.now() - lastAsk < 400);
+      } while (busy || performance.now() - lastSlide < 400);
       const path = n.item.path;
       try {
         if (!ratios.has(path)) await small(path);

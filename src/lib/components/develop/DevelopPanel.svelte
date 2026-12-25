@@ -55,6 +55,9 @@
   };
   const letGo = () => (develop.before = false);
 
+  /** The engine's reason without its technical tail. */
+  const plain = (s: string) => s.replace(/\s*\(.*$/s, "").replace(/[.\s]+$/, "");
+
   let trouble = $derived(
     develop.failed
       ? `This photo can't be opened: ${develop.failed}`
@@ -98,7 +101,7 @@
       </button>
       <button class="act" class:on={develop.before} disabled={off || !develop.changed} onpointerdown={hold} onpointerup={letGo} onpointercancel={letGo} title="Hold to see the photo as it came (\)">Before</button>
     </div>
-    {#if trouble}<p class="note bad">{trouble}</p>{:else if develop.info?.note}<p class="note">{develop.info.note}</p>{/if}
+    {#if trouble}<p class="note bad">{trouble}</p>{:else if develop.info?.note}<p class="note">This is the camera's own JPEG: {plain(develop.info.note)}. Blown highlights can't come back.</p>{/if}
 
     <div class="scroll" data-scrolls onscroll={(e) => (e.currentTarget.dataset.scrolledAt = String(performance.now()))}>
       <section class="lookbox">
