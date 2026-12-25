@@ -38,6 +38,7 @@
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
   import { origins } from "$lib/origins.svelte";
+  import { sum, tallies } from "$lib/tally.svelte";
   import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
@@ -1173,17 +1174,9 @@
   let allTargetsRejected = $derived(actionTargets.length > 0 && actionTargets.every((i) => i.flag === "reject"));
   // "?" entries are excluded from the counts that drive the delete sweep — a
   // rejected mark on a file that is already gone is not something to dispose of.
-  // One pass for all of them: this runs on every pick and reject.
-  let tally = $derived.by(() => {
-    const n = { reject: 0, pick: 0, undecided: 0, missing: 0 };
-    for (const i of items) {
-      if (i.missing) n.missing++;
-      else if (i.flag === "reject") n.reject++;
-      else if (i.flag === "pick") n.pick++;
-      else if (!i.flag) n.undecided++;
-    }
-    return n;
-  });
+  // Counted in groups: this runs on every pick and reject.
+  let tallyParts = $derived(tallies(items));
+  let tally = $derived(sum(tallyParts));
   let rejectedCount = $derived(tally.reject);
   let pickCount = $derived(tally.pick);
   let undecidedCount = $derived(tally.undecided);
@@ -2634,7 +2627,7 @@
         confirmLabel: `Restore ${n}`,
         onconfirm: async () => {
           undoStack = undoStack.slice(0, -1);
-          const out = await api.restoreTrash(e.stored);
+          const out = await api.restoreTrash(e.stored, true);
           showUndoToast(
             out.failed.length
               ? `Restored ${out.restored} · ${out.failed.length} couldn't be restored`

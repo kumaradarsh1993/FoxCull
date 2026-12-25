@@ -271,6 +271,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     on_drive: true,
     writable: true,
   }),
+  removed_count: () => 1240,
+  save_removed_list: (a) => ({ path: a.path, items: 1201, kept: 37, unread: 2 }),
   library_info: () => HANDLERS.set_library_root({ root: SD }),
   // Slow enough that Settings' Prepare progress and Stop can be seen.
   warm_thumbnails: async (a) => {
@@ -604,6 +606,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   },
   "plugin:event|emit": (a) => mockEmit(a.event, a.payload),
   "plugin:event|emit_to": (a) => mockEmit(a.event, a.payload, a.target?.label ?? null),
+  "plugin:dialog|save": (a) => `/Users/demo/Desktop/${a.options?.defaultPath ?? "list.json"}`,
   "plugin:dialog|open": () => `${SD}/DCIM`,
   "plugin:window|set_fullscreen": () => null,
   // Native page zoom can't be reproduced from page JS; audit a zoomed size by

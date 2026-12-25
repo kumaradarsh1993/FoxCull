@@ -31,6 +31,7 @@
   import type { LibraryInfo } from "$lib/types";
   import ControllerPanel from "./ControllerPanel.svelte";
   import ExcludePanel from "./ExcludePanel.svelte";
+  import RemovedList from "./RemovedList.svelte";
   import UpdatePanel from "./UpdatePanel.svelte";
 
   let {
@@ -111,6 +112,7 @@
 
     { id: "deleteMode", section: "files", card: "Deleting", label: "When you delete", desc: "The in-app Trash keeps files on the same drive, to preview and restore. The system Trash is Finder's or Windows' bin.", keys: "delete recycle bin trash remove" },
     { id: "trash", section: "files", card: "Deleting", label: "Trash", desc: "Preview, play and restore anything before it's gone for good.", keys: "recycle restore deleted" },
+    { id: "removedList", section: "files", card: "Deleting", label: "List of deleted files", desc: "FoxCull remembers what you delete, so the same photos can be taken out of Google Photos later. Photos you still have another copy of are left out of the list.", keys: "google photos export json deleted rejected removed takeout", wide: true },
     { id: "scanOnLaunch", section: "files", card: "Catalog", label: "Check the catalog at launch", desc: "Finds rated and tagged files that moved or were renamed outside FoxCull, and reconnects them.", keys: "scan integrity missing moved relink startup" },
     { id: "checkNow", section: "files", card: "Catalog", label: "Check for moved files now", desc: "The same check, on this drive, right away.", keys: "scan integrity missing moved relink" },
     { id: "excludes", section: "files", card: "Catalog", label: "Excluded folders", desc: "Folders FoxCull never scans, counts or shows.", keys: "ignore skip hide system folders", link: true },
@@ -482,6 +484,8 @@
       {#if trashCount}<span class="val">{trashCount.toLocaleString()} item{trashCount === 1 ? "" : "s"}</span>{/if}
       <button class="btn sm" disabled={!libInfo} onclick={onopentrash}>Open Trash</button>
     </span>
+  {:else if id === "removedList"}
+    <RemovedList {driveLabel} ready={!!libInfo} />
   {:else if id === "scanOnLaunch"}
     {@render toggle(settings.s.scanOnLaunch, (v) => settings.set({ scanOnLaunch: v }), "Check the catalog at launch")}
   {:else if id === "checkNow"}

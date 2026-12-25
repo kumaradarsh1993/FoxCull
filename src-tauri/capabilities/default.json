@@ -17,6 +17,7 @@
     "core:event:allow-emit",
     "core:event:allow-unlisten",
     "dialog:allow-open",
+    "dialog:allow-save",
     "store:default",
     "opener:default",
     "core:window:allow-close",

@@ -120,7 +120,7 @@ pub const TRASH_DIRNAME: &str = "FoxCull Trash";
 /// Sidecar that survives the catalog: `stored filename -> original rel-path`.
 const TRASH_INDEX: &str = "_trash-index.json";
 
-fn is_trash_dirname(name: &str) -> bool {
+pub(crate) fn is_trash_dirname(name: &str) -> bool {
     name.eq_ignore_ascii_case(TRASH_DIRNAME)
 }
 
@@ -336,7 +336,7 @@ fn emit_activity(app: &AppHandle, id: &str, label: &str, done: u64, total: u64, 
     );
 }
 
-fn emit_job(app: &AppHandle, a: Activity) {
+pub(crate) fn emit_job(app: &AppHandle, a: Activity) {
     let _ = app.emit("activity", a);
 }
 
@@ -387,7 +387,7 @@ pub fn cancel_job(state: State<'_, AppState>, id: String) -> bool {
 }
 
 /// Seconds since the Unix epoch.
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -599,7 +599,7 @@ fn is_audio_file(path: &Path) -> bool {
     )
 }
 
-fn rel_under(root: &Path, path: &Path) -> String {
+pub(crate) fn rel_under(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
@@ -749,6 +749,9 @@ pub fn set_library_root(
 
     *state.root.lock() = Some(drive.clone());
     let _ = app.asset_protocol_scope().allow_directory(&drive, true);
+    // Files deleted earlier whose bytes weren't read before the app closed. Not
+    // now: the folder being opened comes first.
+    crate::library::read_removed_soon(&app, 20);
 
     Ok(LibraryInfo {
         root: drive.to_string_lossy().to_string(),
@@ -896,6 +899,12 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// count what the scan skips promise photos that never appear.
 fn skip_dir(parent: &Path, name: &str) -> bool {
     skip_dir_with(parent, name, &scan_excludes().read())
+}
+
+/// `skip_dir` without the owner's own excluded folders and names: for work that
+/// must see every photo there is.
+pub(crate) fn skip_built_in(parent: &Path, name: &str) -> bool {
+    skip_dir_with(parent, name, &ScanExcludes { developer: false, games: false, ..ScanExcludes::default() })
 }
 
 /// Why this is not one flat name list: the names that matter are only
@@ -7367,40 +7376,41 @@ fn describe_move_failure(src: &Path, e: &std::io::Error) -> String {
 /// copy-fallback grind for minutes, the whole window went "not responding".
 /// Async keeps the UI alive no matter how slow a dispose turns out to be.
 #[tauri::command]
-pub async fn dispose_rejected(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    paths: Vec<String>,
-    mode: String,
-) -> Result<TrashOutcome, String> {
-    let root = state.root.lock().clone();
-    let root_canon = match canonical_active_root(&root) {
-        Ok(r) => r,
-        Err(e) => {
-            return Ok(TrashOutcome {
-                deleted: 0,
-                failed: paths,
-                errors: vec![e],
-                trashed: Vec::new(),
-            })
-        }
+pub async fn dispose_rejected(app: AppHandle, paths: Vec<String>, mode: String) -> Result<TrashOutcome, String> {
+    let handle = app.clone();
+    let out = tauri::async_runtime::spawn_blocking(move || dispose(&handle, paths, &mode)).await.map_err(|e| e.to_string());
+    crate::library::read_removed_soon(&app, 1);
+    out
+}
+
+fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
+    let state = app.state::<AppState>();
+    let drive = crate::library::drive(app);
+    let (drive, root_canon) = match drive.and_then(|d| Ok((canonical_active_root(&Some(d.root.clone()))?, d))) {
+        Ok((canon, d)) => (d, canon),
+        Err(e) => return TrashOutcome { deleted: 0, failed: paths, errors: vec![e], trashed: Vec::new() },
     };
     let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
     let cache_dir = state.cache_dir.lock().clone();
-    let recycle = state.recycle_dir.lock().clone();
     let folder = mode == "folder";
     let at = now();
-    let mut deleted = 0usize;
-    let mut failed = Vec::new();
-    let mut errors = Vec::new();
-    let mut forget = Vec::new();
-    let mut trash_rows: Vec<(String, String, String, i64)> = Vec::new();
+    let many = format!("{} file{}", paths.len(), if paths.len() == 1 { "" } else { "s" });
+    // Into the Recycle Bin nothing can be followed, so those are read first.
+    let total: u64 = if folder {
+        paths.len() as u64
+    } else {
+        paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    };
+    let progress = crate::library::Progress::new(app, "trash-delete", format!("Deleting {many}"), if folder { None } else { Some("bytes") }, 500);
+    let mut done = 0u64;
+    let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new() };
+    let mut batch: Vec<(String, String, String, i64)> = Vec::new();
     for p in &paths {
         let src = match validate_active_media_file(&root_canon, lib.as_ref(), p) {
             Ok(src) => src,
             Err(e) => {
-                failed.push(p.clone());
-                errors.push(e);
+                out.failed.push(p.clone());
+                out.errors.push(e);
                 continue;
             }
         };
@@ -7408,43 +7418,49 @@ pub async fn dispose_rejected(
         // Compute the cache files NOW, while the original still exists (the keys
         // hash its metadata) — we remove them only after a successful dispose.
         let caches = cache_files_for(&cache_dir, &src_s);
-        let result: Result<Option<(String, String)>, String> = if folder {
-            move_into_recycle(&root_canon, &recycle, &src).map(Some)
+        let result = if folder {
+            done += 1;
+            progress.at(done, total);
+            move_into_recycle(&root_canon, &drive.recycle, &src).map(|(stored, orig)| {
+                let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                out.trashed.push(stored.clone());
+                batch.push((stored, orig, name, at));
+            })
         } else {
-            trash::delete(&src).map(|_| None).map_err(|e| e.to_string())
+            let rel = rel_under(&root_canon, &src);
+            let row = crate::removed::note(&src, rel.clone(), at, &mut |n| {
+                done += n;
+                progress.at(done, total);
+            });
+            trash::delete(&src).map_err(|e| e.to_string()).map(|_| {
+                let _ = drive.db.add_removed(&[row]);
+                drive.db.forget(&[rel]);
+            })
         };
         match result {
-            Ok(stored) => {
-                deleted += 1;
-                forget.push(rel_under(&root_canon, &src));
+            Ok(()) => {
+                out.deleted += 1;
                 for c in caches {
                     remove_cache_path(&c);
                 }
-                if let Some((stored, orig)) = stored {
-                    let name = src
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    trash_rows.push((stored, orig, name, at));
-                }
             }
             Err(e) => {
-                failed.push(p.clone());
-                errors.push(e);
+                out.failed.push(p.clone());
+                out.errors.push(e);
             }
         }
+        // Little by little, so that whatever happens to the app or the drive, at
+        // most a few files are in the Trash without a note of where they were.
+        if batch.len() == 25 {
+            crate::library::note_trashed(&drive.db, &std::mem::take(&mut batch));
+        }
     }
-    catalog.forget(&forget);
-    if !trash_rows.is_empty() {
-        let _ = catalog.add_trash_many(&trash_rows);
-        write_trash_index(&recycle, &catalog);
+    crate::library::note_trashed(&drive.db, &batch);
+    if !out.trashed.is_empty() {
+        write_trash_index(&drive.recycle, &drive.db);
     }
-    Ok(TrashOutcome {
-        deleted,
-        failed,
-        errors,
-        trashed: trash_rows.iter().map(|r| r.0.clone()).collect(),
-    })
+    progress.end();
+    out
 }
 
 // ── in-app Trash (per-drive recycle folder) ─────────────────────────────────
@@ -7553,6 +7569,7 @@ pub async fn list_trash(
         .collect();
     if !stale.is_empty() {
         catalog.remove_trash(&stale);
+        crate::library::trash_lost(&catalog, &stale);
     }
     Ok(items)
 }
@@ -7565,31 +7582,30 @@ pub struct RestoreOutcome {
 
 /// Move trashed files back to their original location on the drive. Uniquifies
 /// if something now occupies the original path. Removes restored trash rows.
+///
+/// Their stars, tags, events and cuts come back with them; the reject only with
+/// `undo` (Ctrl+Z after a delete), which puts everything back as it was.
 #[tauri::command]
-pub fn restore_trash(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    stored: Vec<String>,
-) -> RestoreOutcome {
-    let recycle = state.recycle_dir.lock().clone();
-    let drive = match state.root.lock().clone() {
-        Some(r) => r,
-        None => {
-            return RestoreOutcome {
-                restored: 0,
-                failed: stored,
-            }
-        }
+pub async fn restore_trash(app: AppHandle, stored: Vec<String>, undo: Option<bool>) -> Result<RestoreOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || restore(&app, stored, undo.unwrap_or(false))).await.map_err(|e| e.to_string())
+}
+
+fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
+    let Ok(crate::library::Drive { db: catalog, root: drive, recycle }) = crate::library::drive(app) else {
+        return RestoreOutcome { restored: 0, failed: stored };
     };
     let orig_of: HashMap<String, String> = catalog
         .list_trash()
         .into_iter()
         .map(|r| (r.stored, r.orig))
         .collect();
+    let progress = crate::library::Progress::new(app, "trash-restore", format!("Restoring {} files", stored.len()), None, 500);
     let mut restored = 0usize;
     let mut failed = Vec::new();
     let mut done = Vec::new();
-    for s in &stored {
+    let mut back = Vec::new();
+    for (i, s) in stored.iter().enumerate() {
+        progress.at(i as u64, stored.len() as u64);
         let Some(orig) = orig_of.get(s) else {
             failed.push(s.clone());
             continue;
@@ -7632,25 +7648,37 @@ pub fn restore_trash(
         if ok {
             restored += 1;
             done.push(s.clone());
+            back.push((s.clone(), canonical_dir(&drive).map(|root| rel_under(&root, &to)).unwrap_or_else(|_| orig.clone())));
         } else {
             failed.push(s.clone());
         }
     }
     catalog.remove_trash(&done);
+    catalog.removed_restored(&done);
+    let _ = catalog.return_trash_marks(&back, undo);
     write_trash_index(&recycle, &catalog);
+    progress.end();
     RestoreOutcome { restored, failed }
 }
 
 /// Permanently delete trashed files (and their cached thumbs/posters). Returns
 /// the number removed.
 #[tauri::command]
-pub fn purge_trash(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    stored: Vec<String>,
-) -> usize {
-    let recycle = state.recycle_dir.lock().clone();
-    let cache_dir = state.cache_dir.lock().clone();
+pub async fn purge_trash(app: AppHandle, stored: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || purge(&app, stored)).await.map_err(|e| e.to_string())
+}
+
+fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
+    let Ok(crate::library::Drive { db: catalog, recycle, .. }) = crate::library::drive(app) else {
+        return 0;
+    };
+    let cache_dir = app.state::<AppState>().cache_dir.lock().clone();
+    // Last chance to note what they were for the Google Photos list.
+    let progress = crate::library::Progress::new(app, "trash-purge", format!("Emptying {} files from the Trash", stored.len()), Some("bytes"), 500);
+    crate::removed::finish(&catalog, &recycle, Some(&stored.iter().cloned().collect()), &|done, total| {
+        progress.at(done, total);
+        false
+    });
     let known: HashSet<String> = catalog
         .list_trash()
         .into_iter()
@@ -7676,7 +7704,9 @@ pub fn purge_trash(
         }
     }
     catalog.remove_trash(&done);
+    crate::library::trash_lost(&catalog, &done);
     write_trash_index(&recycle, &catalog);
+    progress.end();
     n
 }
 

@@ -34,7 +34,8 @@ pub struct VideoSegment {
 /// One file's catalog record, detached from its rel-path: what travels when a
 /// file is copied, or moved to another drive (whose catalog is a different
 /// SQLite file).
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MediaMeta {
     /// (rating, label, flag)
     pub decision: Option<(i64, Option<String>, Option<String>)>,
@@ -907,7 +908,10 @@ impl Catalog {
     /// Drop catalog rows for rel-paths that no longer exist (e.g. after a
     /// successful trash sweep). Best-effort; ignores individual failures.
     pub fn forget(&self, rels: &[String]) {
-        let conn = self.conn.lock();
+        // One write to the disk for all of them. On its own, every row dropped
+        // waits for the disk: 300 files took 50 seconds on a hard drive.
+        let mut guard = self.conn.lock();
+        let Ok(conn) = guard.transaction() else { return };
         for rel in rels {
             let _ = conn.execute("DELETE FROM decisions WHERE rel = ?1", params![rel]);
             let _ = conn.execute("DELETE FROM tags WHERE rel = ?1", params![rel]);
@@ -922,6 +926,7 @@ impl Catalog {
             let _ = conn.execute("DELETE FROM missing WHERE rel = ?1", params![rel]);
             crate::library_db::forget_caches(&conn, rel);
         }
+        let _ = conn.commit();
     }
 
     /// Move per-file metadata after the original file is physically moved.
@@ -1243,10 +1248,7 @@ impl Catalog {
 
     /// Forget trash rows (after a successful restore or permanent purge).
     pub fn remove_trash(&self, stored: &[String]) {
-        let conn = self.conn.lock();
-        for s in stored {
-            let _ = conn.execute("DELETE FROM trash WHERE stored = ?1", params![s]);
-        }
+        self.for_each("DELETE FROM trash WHERE stored = ?1", stored);
     }
 }
 
