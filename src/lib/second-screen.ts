@@ -10,6 +10,7 @@
 // still loading is missed.
 
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { OriginInfo } from "$lib/origins.svelte";
 import type { MediaItem, VideoSegment } from "$lib/types";
 
 /** Where the viewer window is (Rust `ViewerInfo`). */
@@ -29,6 +30,8 @@ export interface ViewerShow {
   /** Photos to have ready: the way you're going first. */
   next: string[];
   showInfo: boolean;
+  /** Its camera and, for a Google Photos copy, the original. */
+  origin: OriginInfo | null;
   casting: boolean;
   castState: string | null;
   /** Two to four items side by side, or null for one at a time. */
@@ -76,6 +79,8 @@ interface Events {
   "viewer-player": PlayerState | null;
   "viewer-key": ViewerKey;
   "viewer-pick": string;
+  /** The info panel's "Show the original". */
+  "viewer-show-other": string;
   "viewer-ranges": { path: string; ranges: VideoSegment[] };
   "viewer-output": string | null;
   "viewer-closed": null;

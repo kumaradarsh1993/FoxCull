@@ -4,9 +4,11 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 
-const src = readFileSync(new URL("../src/lib/edit/model.ts", import.meta.url), "utf8");
-const js = ts.transpileModule(src, { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
-const M = await import(`data:text/javascript,${encodeURIComponent(js)}`);
+const compile = (file) => ts.transpileModule(readFileSync(new URL(`../src/lib/edit/${file}`, import.meta.url), "utf8"), { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
+const asModule = (js) => `data:text/javascript,${encodeURIComponent(js)}`;
+const model = asModule(compile("model.ts"));
+const M = await import(model);
+const F = await import(asModule(compile("film-file.ts").replaceAll('"./model"', JSON.stringify(model))));
 
 const rnd = (a, b) => a + Math.random() * (b - a);
 const int = (n) => Math.floor(Math.random() * n);
@@ -25,7 +27,9 @@ const FILES = [
   ["d.mp4", 4.2],
   ["e.mp4", 0.4],
 ];
+const photo = () => ({ id: M.newId(), path: "p.jpg", name: "p.jpg", inS: M.STILL_FILE / 2, outS: M.STILL_FILE / 2 + M.STILL_S, duration: M.STILL_FILE, cropX: 0.5, cropY: 0.5, zoom: 1, look: M.PLAIN, volume: 1, still: true, ...(Math.random() < 0.5 ? { drift: true } : {}) });
 const clip = () => {
+  if (Math.random() < 0.15) return photo();
   const [path, duration] = pick(FILES);
   const inS = Math.random() < 0.4 ? 0 : rnd(0, duration * 0.7);
   const outS = Math.random() < 0.4 ? duration : Math.min(duration, inS + Math.max(0.12, rnd(0, duration)));
@@ -64,15 +68,37 @@ function check(e) {
   for (const s of M.sounds(e)) {
     if (s.at < -1e-6 || s.at + s.outS - s.inS > film + 1e-3) fail("sound past the end of the film", e, s);
     if (s.inS < -1e-3) fail("sound outside its file", e, s);
+    if (s.path === "p.jpg") fail("a photo makes a sound", e, s);
   }
 }
-const film = (e) => JSON.stringify(M.pictures(e).map((p) => [p.clip.path, p.start.toFixed(3), p.end.toFixed(3), p.inS.toFixed(3)]));
+const film = (e) => JSON.stringify(M.pictures(e).map((p) => [p.clip.path, p.start.toFixed(3), p.end.toFixed(3), p.inS.toFixed(3), M.driftAt(p.clip, p.inS).toFixed(4)]));
 const heard = (e) => JSON.stringify(M.sounds(e).map((s) => [s.path, s.at.toFixed(3), s.inS.toFixed(3), s.outS.toFixed(3)]));
 /** Which moment of the film each cover sits on. */
 const moments = (e) => {
   const placed = M.placeClips(e);
   return new Map(M.placeCovers(e).map((c) => { const u = M.clipAt(placed, c.start); return [c.item.id, u && [u.item.path, (u.item.inS + c.start - u.start).toFixed(2)].join("@")]; }));
 };
+
+/** A film written and read again is the same film, to a hundredth of a
+ *  millisecond, with the same ids, and stays small. */
+let biggest = 0;
+function checkFile(e) {
+  const doc = { ...F.newFilm(e), name: "x", view: { t: 1.25, sel: e.clips.slice(0, 2).map((c) => c.id), zoom: 40, scroll: 12 }, files: { "a.mp4": { size: 5e9, mtime: 1.7e9, probe: { duration: 30.09, width: 3840, height: 2160, fps: 59.94, codec: "hevc", camera: null, captured: null, hdr: true, audio: true } } } };
+  const text = F.pack(doc);
+  const back = F.unpack(JSON.parse(text));
+  if (!back) fail("a film can't be opened again", e, text);
+  const flat = (x) => JSON.stringify([...x.clips, ...x.covers, ...x.songs].map((c) => [c.id, c.path, c.name, c.anchor ?? "", ...[c.inS, c.outS, c.start ?? 0, c.at ?? 0, c.cropX ?? 0, c.zoom ?? 0, c.volume, c.fadeOut ?? 0].map((n) => n.toFixed(3)), c.look ?? "", !!c.still, !!c.drift]).concat([x.shape, x.clipSound]));
+  // A length that rounds the other way at .0005 is the only difference allowed.
+  const [was, now] = [flat(e), flat(back.edit)];
+  if (was !== now && was.replace(/\d+\.\d+/g, "") !== now.replace(/\d+\.\d+/g, "")) fail("the file holds another film", e, { was, now });
+  const nums = (t) => (t.match(/\d+\.\d+/g) ?? []).map(Number);
+  nums(was).forEach((n, i) => near(n, nums(now)[i], 0.0011) || fail("the file moved something", e, { n, now: nums(now)[i] }));
+  if (!near(M.filmLength(back.edit), M.filmLength(e), 1e-3)) fail("the file changed the length", e);
+  if (JSON.stringify(back.view) !== JSON.stringify(doc.view)) fail("the file lost where you were", e, back.view);
+  if (e.clips.some((c) => c.path === "a.mp4") && back.files["a.mp4"].probe?.fps !== 59.94) fail("the file lost what is known about a clip", e);
+  if (F.pack(back) !== F.pack(F.unpack(JSON.parse(F.pack(back))))) fail("writing twice isn't the same", e);
+  biggest = Math.max(biggest, text.length);
+}
 
 let steps = 0;
 const sessions = 3000;
@@ -86,7 +112,7 @@ for (let s = 0; s < sessions; s++) {
     const any = [...e.clips, ...e.covers, ...e.songs];
     const some = new Set(e.clips.filter(() => Math.random() < 0.3).map((c) => c.id));
     const one = any.length ? pick(any) : null;
-    const op = pick(["insert", "insert", "cover", "song", "trim", "trim", "split", "split", "move", "lift", "drop", "remove", "moveCover", "moveSong", "slip", "dup", "patch", "short"]);
+    const op = pick(["insert", "insert", "cover", "song", "trim", "trim", "split", "split", "move", "lift", "drop", "remove", "moveCover", "moveSong", "slip", "dup", "paste", "paste", "patch", "short"]);
     trail.push(op);
     let next = e;
     if (op === "insert") {
@@ -114,7 +140,33 @@ for (let s = 0; s < sessions; s++) {
       const s = pick(e.songs);
       next = M.slipSong(e, s.id, rnd(-5, 200));
       if (next.songs.find((x) => x.id === s.id).start !== s.start) fail("choosing another part of a song moved it", next);
-    } else if (op === "dup" && one) next = M.duplicate(e, one.id);
+    } else if (op === "dup" && one) {
+      const d = M.duplicate(e, new Set([one.id]));
+      next = d.edit;
+      if (d.ids.length !== 1 || !next.clips.concat(next.covers, next.songs).some((x) => x.id === d.ids[0])) fail("duplicating lost the copy", next, d.ids);
+      if (e.clips.includes(one) && next.clips[e.clips.indexOf(one) + 1].id !== d.ids[0]) fail("the copy isn't right after the clip", next);
+    } else if (op === "paste") {
+      // Copied from this film or from another one, pasted at any cut.
+      const from = Math.random() < 0.3 && line.length > 3 ? pick(line) : e;
+      const ids = new Set([...from.clips, ...from.covers, ...from.songs].filter(() => Math.random() < 0.3).map((c) => c.id));
+      const p = M.copyOf(from, ids);
+      if (!p !== !ids.size) fail("copying nothing isn't null, or something is", from, [...ids]);
+      if (p) {
+        const cut = int(e.clips.length + 1);
+        const r = M.pasteInto(e, p, cut, rnd(0, T));
+        next = r.edit;
+        if (r.ids.length !== ids.size) fail("not everything copied was pasted", next, { ids: r.ids, p });
+        const got = next.clips.slice(cut, cut + p.clips.length);
+        const same = (a, b) => ["path", "inS", "outS", "cropX", "cropY", "zoom", "volume", "look"].every((k) => a[k] === b[k]);
+        if (got.some((c, i) => !same(c, p.clips[i]) || c.id !== r.ids[i])) fail("pasted clips aren't at the cut as they were", next, { cut, p });
+        if (next.clips.length !== e.clips.length + (e.clips.length || p.clips.length ? p.clips.length : p.covers.length)) fail("pasting changed the clips that were there", next);
+        const now = moments(next);
+        for (const c of p.covers) if (c.at.on != null && p.covers.length === 1 && !e.covers.length) {
+          const u = p.clips[c.at.on];
+          if (now.get(r.ids[p.clips.length]) !== [u.path, (u.inS + c.at.after).toFixed(2)].join("@")) fail("a copied cover left its clip", next, c);
+        }
+      }
+    }
     else if (op === "patch") next = M.patch(e, Math.random() < 0.5 ? "all" : some, { cropX: Math.random(), volume: pick([0, 0.5, 1]) });
     else if (op === "short" && Math.random() < 0.2) next = M.setDuration(e, "b.mp4", 36.5);
     check(next);
@@ -123,6 +175,7 @@ for (let s = 0; s < sessions; s++) {
     e = next;
     const back = M.load(JSON.parse(JSON.stringify({ v: 2, edit: e })));
     if (film(back) !== film(e) || heard(back) !== heard(e)) fail("saving and opening changed the film", e);
+    if (k % 5 === 4) checkFile(e);
   }
   // Undo walks back through exactly the same edits, redo forward again.
   for (let i = line.length - 2; i >= 0; i--) if (h.undo() !== line[i]) fail("undo went somewhere else", line[i]);
@@ -147,4 +200,23 @@ for (let s = 0; s < sessions; s++) {
     played += 0.01;
   }
 }
+// Sixty clips from thirty files, half of them reframed, with real-life paths.
+{
+  const clips = Array.from({ length: 60 }, (_, i) => {
+    const c = { ...clip(), still: undefined, drift: undefined };
+    return { ...c, path: `P:\\All media\\2025\\Osmo Pocket 3\\Trip to the hills\\DJI_20250412101${i >> 1}_0001_D.MP4`, name: `DJI_20250412101${i >> 1}_0001_D.MP4`, inS: 1.23456, outS: 7.98765, duration: 45.678, ...(i % 2 ? { cropX: 0.31234, zoom: 1.4321, look: { preset: "teal", amount: 0.8, adj: { ...M.NEUTRAL, contrast: 1.1, splitTone: 0.6 } } } : {}) };
+  });
+  const size = F.pack(F.newFilm(M.insertClips(M.EMPTY, clips))).length;
+  if (size > 14_000) fail(`sixty clips take ${size} bytes`, M.EMPTY);
+  console.log(`sixty clips: ${(size / 1024).toFixed(1)} KB`);
+}
+// Names come from a folder that says something, else from the day.
+for (const [path, when, taken, want] of [
+  ["Y:\\DCIM\\Goa 2025\\a.mp4", null, [], "Goa 2025"],
+  ["Y:/Goa 2025/100MEDIA/DJI_0001/a.mp4", null, ["goa 2025"], "Goa 2025 2"],
+  ["Y:\\DCIM\\100MEDIA\\a.mp4", new Date(2025, 11, 12, 9).getTime() / 1000, [], "12 December 2025"],
+  ["/Volumes/SSD/a.mp4", null, [], "SSD"],
+  ["a.mp4", null, ["New film"], "New film 2"],
+]) if (F.filmName(path, when, taken) !== want) fail(`the film of ${path} is called ${F.filmName(path, when, taken)}, not ${want}`, M.EMPTY);
+if (F.unpack({ v: 4 }) || F.unpack(null) || F.unpack({ v: 3 })) fail("something that isn't a film opened as one", M.EMPTY);
 console.log(`ok: ${sessions} sessions, ${steps} changes`);

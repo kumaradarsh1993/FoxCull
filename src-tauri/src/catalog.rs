@@ -6,7 +6,7 @@
 //! `/Volumes/...`). Nothing here is written next to the user's originals.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::develop::Develop;
 
 pub struct Catalog {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     /// The open library's catalog, whose developed photos `developed` knows. The
     /// catalog of another drive, opened for a moment to move files there, isn't.
     main: AtomicBool,
@@ -57,6 +57,8 @@ pub struct MediaMeta {
     pub duration: Option<(f64, i64, i64)>,
     /// Event names (ids differ between catalogs).
     pub events: Vec<String>,
+    /// Which camera took it (`library_db.rs`).
+    pub camera: Option<crate::library_db::CameraRow>,
 }
 
 /// Every photo's Develop settings. One that can't be read (written by a later
@@ -98,6 +100,57 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Open a catalog that isn't ours to touch. Even read-only, SQLite puts its
+/// `-wal` and `-shm` files beside a database it opens, so this reads a copy in
+/// the temp folder (a megabyte or two) and leaves the drive as it was.
+fn open_copy(db: &Path) -> Option<(Connection, PathBuf)> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("foxcull-look-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let copy = dir.join("catalog.sqlite");
+    let beside = |p: &Path| PathBuf::from(format!("{}-wal", p.to_string_lossy()));
+    let conn = std::fs::copy(db, &copy).ok().and_then(|_| {
+        // What a crash or an unplugged drive left out of the main file.
+        if beside(db).is_file() {
+            std::fs::copy(beside(db), beside(&copy)).ok()?;
+        }
+        Connection::open(&copy).ok()
+    });
+    match conn {
+        Some(c) => Some((c, dir)),
+        None => {
+            let _ = std::fs::remove_dir_all(&dir);
+            None
+        }
+    }
+}
+
+/// Files named like `names` in the catalog at `db`: the index in `names` and
+/// the path it knows. Any connected drive can be asked: nothing is written there.
+pub fn names_in(db: &Path, names: &[String]) -> Vec<(usize, String)> {
+    let Some((conn, dir)) = open_copy(db) else { return Vec::new() };
+    let out = names_from(&conn, names);
+    drop(conn);
+    let _ = std::fs::remove_dir_all(dir);
+    out
+}
+fn names_from(conn: &Connection, names: &[String]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    // Every video ever listed has a length or a shape here, marked or not.
+    for table in ["durations", "shapes", "captures", "decisions"] {
+        let Ok(mut q) = conn.prepare(&format!("SELECT rel FROM {table} WHERE rel = ?1 COLLATE NOCASE OR rel LIKE ?2 ESCAPE '\\'")) else { continue };
+        for (i, name) in names.iter().enumerate() {
+            let like = format!("%/{}", name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let rows = q.query_map([name, &like], |r| r.get::<_, String>(0));
+            out.extend(rows.into_iter().flatten().flatten().map(|rel| (i, rel)));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 impl Catalog {
@@ -296,6 +349,7 @@ impl Catalog {
             )",
             [],
         )?;
+        crate::library_db::create_tables(&conn)?;
         Ok(conn)
     }
 
@@ -984,6 +1038,7 @@ impl Catalog {
                 params![rel],
             );
             let _ = conn.execute("DELETE FROM missing WHERE rel = ?1", params![rel]);
+            crate::library_db::forget_caches(&conn, rel);
         }
         self.tell_developed(&conn);
     }
@@ -1039,6 +1094,7 @@ impl Catalog {
                     params![from, to],
                 )?;
                 tx.execute("DELETE FROM captures WHERE rel = ?1", params![from])?;
+                crate::library_db::move_caches(&tx, from, to)?;
 
                 // Event membership travels with the file, and an event whose
                 // cover was this file keeps its cover. Both are why a move made
@@ -1117,6 +1173,7 @@ impl Catalog {
                         "SELECT e.name FROM event_members m JOIN events e ON e.id = m.event_id
                           WHERE m.rel = ?1 ORDER BY e.id",
                     ),
+                    camera: crate::library_db::camera_of(&conn, rel),
                 }
             })
             .collect()
@@ -1131,7 +1188,7 @@ impl Catalog {
         {
             let t = now();
             for (rel, m) in rows {
-                for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "durations", "event_members", "missing"] {
+                for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "durations", "event_members", "missing", "cameras"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
                 }
                 if let Some((rating, label, flag)) = &m.decision {
@@ -1166,6 +1223,9 @@ impl Catalog {
                         "INSERT INTO durations(rel, duration, mtime, size) VALUES(?1, ?2, ?3, ?4)",
                         params![rel, d, mt, sz],
                     )?;
+                }
+                if let Some(c) = &m.camera {
+                    crate::library_db::put_camera(&tx, rel, c)?;
                 }
                 for name in &m.events {
                     tx.execute(
@@ -1418,5 +1478,38 @@ mod transfer_tests {
         drop((a, b));
         let _ = std::fs::remove_dir_all(da);
         let _ = std::fs::remove_dir_all(db);
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// Another drive's catalog can be asked without a trace: no new files, no
+    /// changed ones, and what is still in its log is found too.
+    #[test]
+    fn looking_leaves_nothing_behind() {
+        let root = std::env::temp_dir().join(format!("foxcull-look-test-{}", std::process::id()));
+        let (live, drive) = (root.join("live"), root.join("drive"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        let conn = Connection::open(live.join("catalog.sqlite")).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE durations(rel TEXT); INSERT INTO durations VALUES('Trip/a_1.mp4'); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO durations VALUES('Trip/b.mp4');").unwrap();
+        // As a drive that was pulled out: the last row is only in the log.
+        for f in ["catalog.sqlite", "catalog.sqlite-wal"] {
+            std::fs::copy(live.join(f), drive.join(f)).unwrap();
+        }
+        let state = || {
+            let mut v: Vec<_> = std::fs::read_dir(&drive).unwrap().flatten().map(|e| (e.file_name(), std::fs::read(e.path()).unwrap(), e.metadata().unwrap().modified().unwrap())).collect();
+            v.sort();
+            v
+        };
+        let before = state();
+        let names = ["b.mp4".to_string(), "aX1.mp4".into(), "a_1.mp4".into()];
+        assert_eq!(names_in(&drive.join("catalog.sqlite"), &names), [(0, "Trip/b.mp4".to_string()), (2, "Trip/a_1.mp4".into())]);
+        assert!(before == state());
+        assert!(names_in(&drive.join("none.sqlite"), &names).is_empty());
+        drop(conn);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -227,6 +227,7 @@ export function request(e: Edit, p: Plan, c: Choices, name: string, folder: stri
     sounds: soundUntouched(e) ? null : heard.map((s) => ({ path: s.path, in_s: s.inS, out_s: s.outS, at_s: s.at, volume: s.volume, fade_out_s: s.fadeOut })),
     destination: folder,
     basename: name,
+    friendly_name: true,
     normalize: render,
     cap_bitrate: c.purpose === "instagram",
     keep_hdr: render && p.hdr && c.keepHdr,

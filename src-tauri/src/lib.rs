@@ -1,15 +1,23 @@
 mod auto;
 mod beats;
+mod cameras;
 mod cast;
 mod catalog;
+mod clipboard;
 mod color;
 mod commands;
 mod config;
 mod develop;
 mod develop_cmds;
 mod developed;
+mod edit_screens;
 mod exif_write;
+mod exports;
+mod films;
+mod folders;
 mod icc;
+mod library;
+mod library_db;
 mod log;
 mod looks;
 mod media;
@@ -145,7 +153,6 @@ pub fn run() {
                 ffmpeg: video::ffmpeg_path(),
                 warm_gen: Arc::new(AtomicU64::new(0)),
                 scan_gen: Arc::new(AtomicU64::new(0)),
-                export_gen: Arc::new(AtomicU64::new(0)),
             });
 
             // Chromecast backend state: the media server + active cast
@@ -192,6 +199,8 @@ pub fn run() {
             commands::cancel_sprite,
             commands::cancel_all_sprites,
             commands::capture_dates,
+            library::media_cameras,
+            library::google_sidecars,
             commands::set_rating,
             commands::set_label,
             commands::set_flag,
@@ -240,7 +249,8 @@ pub fn run() {
             commands::video_range_strip,
             commands::export_video_segments,
             commands::edit_export,
-            commands::cancel_edit_export,
+            exports::exports_now,
+            exports::export_stop,
             commands::cancel_job,
             commands::merge_status,
             commands::merge_pause,
@@ -252,6 +262,19 @@ pub fn run() {
             tool_windows::quit_app,
             tool_windows::stash_set,
             tool_windows::stash_get,
+            clipboard::copied_files,
+            films::films_list,
+            films::film_now,
+            films::film_set_open,
+            films::film_load,
+            films::film_save,
+            films::film_before,
+            films::film_rename,
+            films::film_delete,
+            films::film_undelete,
+            films::film_picture,
+            films::film_files,
+            films::film_find,
             second_screen::viewer_open,
             second_screen::viewer_close,
             second_screen::viewer_swap,
@@ -320,7 +343,7 @@ pub fn run() {
         }
         tauri::RunEvent::WindowEvent { label, event, .. } => match (label.as_str(), event) {
             ("main", tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) => {
-                if !second_screen::moved_the_library() {
+                if !second_screen::moved_the_library() && !edit_screens::made_room(app) {
                     window_state::note(app);
                 }
             }
@@ -332,6 +355,14 @@ pub fn run() {
                 std::thread::spawn(move || app.state::<Catalog>().checkpoint());
             }
             (second_screen::LABEL, tauri::WindowEvent::Destroyed) => second_screen::ended(app),
+            (edit_screens::LABEL, tauri::WindowEvent::Focused(false) | tauri::WindowEvent::CloseRequested { .. }) => edit_screens::note(app),
+            (edit_screens::LABEL, tauri::WindowEvent::Destroyed) => edit_screens::ended(app),
+            // Back from Alt+Tab, perhaps after its screen was unplugged.
+            ("main" | edit_screens::LABEL, tauri::WindowEvent::Focused(true)) => {
+                if let Some(w) = app.get_webview_window(&label) {
+                    edit_screens::rescue(&w);
+                }
+            }
             _ => {}
         },
         tauri::RunEvent::Exit => {

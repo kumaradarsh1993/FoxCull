@@ -361,7 +361,7 @@
     if (p) destDir = p;
   }
   const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
-  const asItem = (c: ClipRef): MediaItem => ({ name: c.name, path: c.path, rel: "", kind: c.kind, ext: c.ext, mtime: c.mtime, size: c.size, rating: 0, label: null, flag: null, tags: [], events: [], missing: false });
+  const asItem = (c: ClipRef): MediaItem => ({ name: c.name, path: c.path, rel: "", kind: c.kind === "audio" ? "other" : c.kind, ext: c.ext, mtime: c.mtime, size: c.size, rating: 0, label: null, flag: null, tags: [], events: [], missing: false });
 
   function onkeydown(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null;
