@@ -300,7 +300,6 @@ export const api = {
   removeTag: (paths: string[], tag: string) =>
     invoke<void>("remove_tag", { paths, tag }),
   listTags: () => invoke<[string, number][]>("list_tags"),
-  listRejected: () => invoke<string[]>("list_rejected"),
   disposeRejected: (paths: string[], mode: string) =>
     invoke<TrashOutcome>("dispose_rejected", { paths, mode }),
   /** In-app, per-drive Trash (folder-mode deletes). */
