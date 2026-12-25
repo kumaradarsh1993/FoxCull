@@ -1819,13 +1819,39 @@
     const i = view.findIndex((x) => x.path === path);
     if (i >= 0) setActiveTo(i);
   }
+  let besideFilters: { path: string; restore: () => void } | null = null;
   /** Go to a file the info panel talks about, even when a filter hides it. */
   function showOther(path: string) {
+    const from = active?.path;
+    // Back to the copy the filters were cleared for: they return with it, so a
+    // look at the original doesn't cost the place in a filtered list.
+    if (besideFilters?.path === path && items.some((x) => x.path === path)) {
+      besideFilters.restore();
+      besideFilters = null;
+    }
     let i = displayIndexForPath(path);
     if (i < 0 && items.some((x) => x.path === path)) {
+      const s = { type: settings.s.typeFilter, flag: flagFilter, stars: minRating, op: ratingOp, tag: tagFilter, event: eventFilter, labels: labelFilters, none: labelNone, cameras: origins.cameras, google: origins.google };
+      if (from) {
+        besideFilters = {
+          path: from,
+          restore: () => {
+            settings.set({ typeFilter: s.type });
+            flagFilter = s.flag;
+            minRating = s.stars;
+            ratingOp = s.op;
+            tagFilter = s.tag;
+            eventFilter = s.event;
+            labelFilters = s.labels;
+            labelNone = s.none;
+            origins.cameras = s.cameras;
+            origins.google = s.google;
+          },
+        };
+      }
       clearAllFilters();
       i = displayIndexForPath(path);
-      showUndoToast("Filters cleared to show it");
+      showUndoToast("Filters are off to show it. Going back to the other one turns them on again");
     }
     if (i >= 0) setActiveTo(i);
   }

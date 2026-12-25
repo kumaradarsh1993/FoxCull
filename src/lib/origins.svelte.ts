@@ -37,7 +37,9 @@ const PUBLISH_MS = 900;
 
 const parentOf = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
 const folderAndName = (p: string) => p.split(/[\\/]/).slice(-2).join("/");
-const mb = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
+/** Counted the way the panel's own size line does (1 MB = 1024 KB). */
+const mb = (n: number) =>
+  n >= 2 ** 30 ? `${(n / 2 ** 30).toFixed(2)} GB` : n >= 2 ** 20 ? `${(n / 2 ** 20).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
 
 class Origins {
   /** The open files, as they were listed (not the page's reactive copies). */

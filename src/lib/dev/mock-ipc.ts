@@ -130,6 +130,13 @@ function folderItems(dir: string): Item[] {
     byPath.set(path, it);
     out.push(it);
   }
+  // Google's smaller copies of a few of them, for "Show the original".
+  for (const o of out.filter((x) => x.kind === "image" && !x.missing).slice(0, 3)) {
+    const path = o.path.replace(o.name, `Takeout/${o.name}`);
+    const it: Item = { ...o, path, rel: o.rel.replace(o.name, `Takeout/${o.name}`), size: Math.round(o.size / 3), rating: 0, label: null, flag: null, tags: [], events: [] };
+    byPath.set(path, it);
+    out.push(it);
+  }
   return out;
 }
 

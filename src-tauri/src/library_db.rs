@@ -1,9 +1,8 @@
-//! Two per-drive tables that sit beside the culling catalog: which camera took
-//! each file, and which files were deleted (the list for Google Photos). Same
-//! SQLite file, same keys (path relative to the drive, forward slashes) as
-//! `catalog.rs`.
+//! A per-drive table that sits beside the culling catalog: which camera took each
+//! file. Same SQLite file, same keys (path relative to the drive, forward
+//! slashes) as `catalog.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -22,23 +21,6 @@ pub struct CameraRow {
     pub size: i64,
 }
 
-/// One deleted file.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct RemovedRow {
-    pub id: i64,
-    /// Its name inside the FoxCull Trash while it is still there.
-    pub stored: Option<String>,
-    /// Where it was.
-    pub rel: String,
-    pub name: String,
-    pub size: i64,
-    pub shot: Shot,
-    /// Standard base64 of the SHA-1 of its bytes. Empty = still to be read from
-    /// the file in the Trash.
-    pub sha1: Option<String>,
-    pub removed_at: i64,
-}
-
 pub(crate) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS cameras (
@@ -50,22 +32,7 @@ pub(crate) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
             mtime    INTEGER NOT NULL,
             size     INTEGER NOT NULL,
             reader   INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_cameras_taken ON cameras(taken);
-        CREATE TABLE IF NOT EXISTS removed (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            stored     TEXT,
-            rel        TEXT NOT NULL,
-            name       TEXT NOT NULL,
-            size       INTEGER NOT NULL,
-            make       TEXT NOT NULL DEFAULT '',
-            model      TEXT NOT NULL DEFAULT '',
-            taken      INTEGER,
-            taken_ms   INTEGER,
-            sha1       TEXT,
-            removed_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_removed_stored ON removed(stored);",
+        );",
     )
 }
 
@@ -113,21 +80,6 @@ pub(crate) fn forget_caches(conn: &Connection, rel: &str) {
     }
 }
 
-const REMOVED: &str = "SELECT id, stored, rel, name, size, make, model, taken, taken_ms, sha1, removed_at FROM removed";
-
-fn removed_row(r: &Row<'_>) -> rusqlite::Result<RemovedRow> {
-    Ok(RemovedRow {
-        id: r.get(0)?,
-        stored: r.get(1)?,
-        rel: r.get(2)?,
-        name: r.get(3)?,
-        size: r.get(4)?,
-        shot: Shot { make: r.get(5)?, model: r.get(6)?, taken: r.get(7)?, taken_ms: r.get(8)? },
-        sha1: r.get(9)?,
-        removed_at: r.get(10)?,
-    })
-}
-
 impl Catalog {
     // ── cameras ─────────────────────────────────────────────────────────────
 
@@ -158,95 +110,6 @@ impl Catalog {
             put_camera(&tx, rel, c)?;
         }
         tx.commit()
-    }
-
-    /// Files of the drive that hold the same capture second, for "is another
-    /// copy of this shot still here?".
-    pub fn shots_at(&self, taken: i64) -> Vec<(String, CameraRow)> {
-        let conn = self.conn.lock();
-        let Ok(mut st) = conn.prepare_cached(
-            "SELECT rel, make, model, taken, taken_ms, mtime, size FROM cameras WHERE taken = ?1 AND reader = ?2",
-        ) else {
-            return Vec::new();
-        };
-        let rows = st.query_map(params![taken, READER], |r| Ok((r.get(0)?, camera_row(r, 1)?)));
-        rows.map(|it| it.flatten().collect()).unwrap_or_default()
-    }
-
-    // ── deleted files ───────────────────────────────────────────────────────
-
-    /// Note files as deleted. Rows with no SHA-1 yet are finished from the
-    /// Trash (`removed_pending`); returns the new ids in order.
-    pub fn add_removed(&self, rows: &[RemovedRow]) -> rusqlite::Result<Vec<i64>> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let mut ids = Vec::with_capacity(rows.len());
-        for r in rows {
-            tx.prepare_cached(
-                "INSERT INTO removed(stored, rel, name, size, make, model, taken, taken_ms, sha1, removed_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?
-            .execute(params![
-                r.stored, r.rel, r.name, r.size, r.shot.make, r.shot.model, r.shot.taken, r.shot.taken_ms, r.sha1, r.removed_at
-            ])?;
-            ids.push(tx.last_insert_rowid());
-        }
-        tx.commit()?;
-        Ok(ids)
-    }
-
-    pub fn set_removed_hash(&self, id: i64, sha1: &str, shot: &Shot) -> rusqlite::Result<()> {
-        self.conn.lock().execute(
-            "UPDATE removed SET sha1 = ?2, make = ?3, model = ?4, taken = ?5, taken_ms = ?6 WHERE id = ?1",
-            params![id, sha1, shot.make, shot.model, shot.taken, shot.taken_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Deleted files whose bytes haven't been read yet (they are in the Trash).
-    pub fn removed_pending(&self) -> Vec<RemovedRow> {
-        self.removed_where("WHERE sha1 IS NULL ORDER BY id")
-    }
-
-    pub fn list_removed(&self) -> Vec<RemovedRow> {
-        self.removed_where("ORDER BY id")
-    }
-
-    fn removed_where(&self, rest: &str) -> Vec<RemovedRow> {
-        let conn = self.conn.lock();
-        let Ok(mut st) = conn.prepare(&format!("{REMOVED} {rest}")) else { return Vec::new() };
-        let rows = st.query_map([], removed_row);
-        rows.map(|it| it.flatten().collect()).unwrap_or_default()
-    }
-
-    /// Which of these Trash names already have a row.
-    pub fn removed_known(&self, stored: &[String]) -> HashSet<String> {
-        let conn = self.conn.lock();
-        let Ok(mut st) = conn.prepare("SELECT 1 FROM removed WHERE stored = ?1") else { return HashSet::new() };
-        stored.iter().filter(|s| st.exists(params![s]).unwrap_or(false)).cloned().collect()
-    }
-
-    /// Back from the Trash: not deleted after all.
-    pub fn removed_restored(&self, stored: &[String]) {
-        let conn = self.conn.lock();
-        for s in stored {
-            let _ = conn.execute("DELETE FROM removed WHERE stored = ?1", params![s]);
-        }
-    }
-
-    /// Gone from the Trash for good. The row stays; its Trash name is free again.
-    pub fn removed_purged(&self, stored: &[String]) {
-        let conn = self.conn.lock();
-        for s in stored {
-            let _ = conn.execute("UPDATE removed SET stored = NULL WHERE stored = ?1", params![s]);
-        }
-    }
-
-    pub fn drop_removed(&self, ids: &[i64]) {
-        let conn = self.conn.lock();
-        for id in ids {
-            let _ = conn.execute("DELETE FROM removed WHERE id = ?1", params![id]);
-        }
     }
 }
 
@@ -279,7 +142,6 @@ mod tests {
         got.sort();
         assert_eq!(got, ["Pics/2023/a.jpg", "Pics/2023/sub/c.jpg"]);
         assert_eq!(c.cameras_under("").len(), 3);
-        assert_eq!(c.shots_at(100).len(), 2);
 
         c.move_media_entries(&[("Pics/2023/a.jpg".into(), "Keep/a.jpg".into())]).unwrap();
         assert_eq!(c.cameras_under("Keep")["Keep/a.jpg"], cam("SM-S918B", Some(100)));
@@ -292,35 +154,5 @@ mod tests {
         assert_eq!(other.cameras_under("x")["x/a.jpg"], cam("SM-S918B", Some(100)));
         c.forget(&["Keep/a.jpg".into()]);
         assert!(c.cameras_under("Keep").is_empty());
-    }
-
-    #[test]
-    fn deleted_files_are_finished_restored_and_purged() {
-        let c = temp("removed");
-        let row = |name: &str, sha1: Option<&str>| RemovedRow {
-            stored: Some(name.into()),
-            rel: format!("Pics/{name}"),
-            name: name.into(),
-            size: 3,
-            sha1: sha1.map(Into::into),
-            removed_at: 7,
-            ..RemovedRow::default()
-        };
-        let ids = c.add_removed(&[row("a.jpg", None), row("b.jpg", Some("qqq")), row("c.jpg", None)]).unwrap();
-        assert_eq!(c.removed_pending().iter().map(|r| r.id).collect::<Vec<_>>(), [ids[0], ids[2]]);
-        c.set_removed_hash(ids[0], "aaa", &cam("SM-S918B", Some(50)).shot).unwrap();
-        assert_eq!(c.removed_pending().len(), 1);
-        assert_eq!(c.removed_known(&["a.jpg".into(), "zz".into()]).len(), 1);
-
-        c.removed_restored(&["b.jpg".into()]);
-        c.removed_purged(&["a.jpg".into()]);
-        let left = c.list_removed();
-        assert_eq!(left.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["a.jpg", "c.jpg"]);
-        assert_eq!((left[0].stored.clone(), left[0].sha1.as_deref(), left[0].shot.taken), (None, Some("aaa"), Some(50)));
-        // A new file given the same Trash name later is another file.
-        c.removed_restored(&["a.jpg".into()]);
-        assert_eq!(c.list_removed().len(), 2);
-        c.drop_removed(&[ids[0], ids[2]]);
-        assert!(c.list_removed().is_empty());
     }
 }
