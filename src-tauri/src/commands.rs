@@ -192,7 +192,7 @@ fn is_writable(dir: &Path) -> bool {
 }
 
 /// Filesystem-safe id for a drive root, for the app-data fallback dir name.
-fn drive_id(root: &Path) -> String {
+pub(crate) fn drive_id(root: &Path) -> String {
     let id: String = root
         .to_string_lossy()
         .chars()
@@ -696,6 +696,9 @@ pub struct LibraryInfo {
     /// catalog, so they are kept on this computer; "none" = it can't be written
     /// to, and its own catalog is only looked at.
     pub marks: &'static str,
+    /// Files whose marks were kept on this computer while the drive couldn't be
+    /// written to, and that nobody can say for sure are the same files.
+    pub left_here: usize,
 }
 
 fn marks_go(on_drive: bool, catalog: &Path) -> &'static str {
@@ -739,15 +742,6 @@ pub fn set_library_root(
         } else {
             std::fs::create_dir_all(&lib.recycle).ok();
         }
-        // Marks an earlier FoxCull took on this computer for a drive that has a
-        // catalog of its own. Nothing is done with them, but it is worth knowing.
-        let here = state.data_root.join("libraries").join(drive_id(&drive)).join("catalog.sqlite");
-        if here != lib.catalog && here.is_file() {
-            if let Some(n) = crate::away::marks_in(&here).filter(|n| *n > 0) {
-                crate::log::line(&format!("CATALOG marks for {n} file(s) of {} are also on this computer: {}", drive.display(), here.display()));
-            }
-        }
-
         // Seed/adopt a fresh per-drive catalog without ever destroying the source.
         let mut legacy_to_remove: Option<PathBuf> = None;
         if !lib.catalog.exists() {
@@ -795,6 +789,9 @@ pub fn set_library_root(
         if lib.look.is_none() {
             migrate_recycle(&lib.dir.join("recycle"), &lib.recycle, &catalog);
         }
+        // Marks that this computer kept while the drive couldn't be written to.
+        let kept = state.data_root.join("libraries").join(drive_id(&drive)).join("catalog.sqlite");
+        crate::away::drive_takes_marks(&app, lib.on_drive.then_some(kept.as_path()), &drive, &catalog);
         let _ = app.asset_protocol_scope().allow_directory(&lib.cache, true);
         let _ = app.asset_protocol_scope().allow_directory(&lib.recycle, true);
 
@@ -829,6 +826,7 @@ pub fn set_library_root(
         on_drive: lib.on_drive,
         writable: is_writable(&drive),
         marks: marks_go(lib.on_drive, &lib.catalog),
+        left_here: crate::away::left_here(),
     })
 }
 
@@ -2639,7 +2637,7 @@ pub struct VideoLength {
 }
 
 /// (mtime secs, size) — the cache validity stamp used by `captures` too.
-fn file_stamp(p: &Path) -> (i64, i64) {
+pub(crate) fn file_stamp(p: &Path) -> (i64, i64) {
     match std::fs::metadata(p) {
         Ok(m) => (
             m.modified()
@@ -7859,6 +7857,7 @@ pub fn library_info(state: State<'_, AppState>) -> LibraryInfo {
         on_drive,
         writable,
         marks: marks_go(on_drive, &catalog),
+        left_here: crate::away::left_here(),
     }
 }
 

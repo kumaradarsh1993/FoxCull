@@ -43,7 +43,8 @@ the lines above, by what is so.
 - **The catalog decides whether a drive takes marks, not the top of the drive.** Nobody may write to `C:\` itself,
   and its folders take everything; the line is for folders that really can't be written to.
 - **`libraries/<drive>/catalog.sqlite` on this computer is never deleted.** An earlier FoxCull may have kept
-  marks there; the log says so when that drive is opened.
+  marks there, and a drive without a catalog that can't be written to has them there now. They go to the drive once
+  it takes marks (`2026-12-25-job-centre.md`).
 - `migrate_recycle` removed the old folder even when a file couldn't be moved out of it. It stays now.
 
 ## Tested in the real app (Windows, on copies, on its own desktop)

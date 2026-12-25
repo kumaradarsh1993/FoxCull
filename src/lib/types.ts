@@ -195,6 +195,9 @@ export interface LibraryInfo {
    *  to and has none, so this computer keeps them; "none" = it can't be written
    *  to, its own catalog is only looked at. */
   marks: "drive" | "here" | "none";
+  /** Files with marks that were kept on this computer while the drive couldn't be
+   *  written to, and that may or may not be the same files. */
+  left_here: number;
 }
 
 export interface TrashItem {

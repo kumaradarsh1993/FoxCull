@@ -551,6 +551,21 @@ impl Catalog {
         }
     }
 
+    /// When each file was changed and how large it was, in seconds and bytes, as
+    /// noted when its date, length or shape was read. Files never read aren't in it.
+    pub fn stamps(&self) -> HashMap<String, (i64, i64)> {
+        let conn = self.conn.lock();
+        let read = || -> rusqlite::Result<HashMap<String, (i64, i64)>> {
+            let mut st = conn.prepare(
+                "SELECT rel, mtime, size FROM shapes UNION ALL SELECT rel, mtime, size FROM durations
+                 UNION ALL SELECT rel, mtime, size FROM captures",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            rows.collect()
+        };
+        read().unwrap_or_default()
+    }
+
     /// Replace the whole missing set with `rels`, preserving the `since`
     /// timestamp of entries that were already flagged.
     pub fn set_missing(&self, rels: &[String]) -> rusqlite::Result<()> {

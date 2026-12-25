@@ -121,6 +121,8 @@ export const api = {
   /** Activate the per-drive library for `root` and return where it lives. */
   /** A save failed with this: what is wrong, in words ("Drive E: is full"). Opens
    *  the catalog again when its drive is back. */
+  /** Marks this computer kept for the open drive: take them across. How many came. */
+  bringMarksHome: () => invoke<number>("bring_marks_home"),
   catalogTrouble: (error: string) => invoke<string>("catalog_trouble", { error }),
   setLibraryRoot: (root: string) =>
     invoke<LibraryInfo>("set_library_root", { root }),

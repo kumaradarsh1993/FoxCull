@@ -6,6 +6,7 @@
   import { saves } from "$lib/saves.svelte";
   import { driveWatch } from "$lib/drive-watch.svelte";
   import type { LibraryInfo } from "$lib/types";
+  import { api } from "$lib/api";
 
   let {
     info,
@@ -28,6 +29,30 @@
   } = $props();
 
   let lost = $derived(saves.trouble);
+
+  // Marks kept on this computer for a drive that takes them now. "Leave them" is
+  // remembered per drive, until there are others.
+  const LEFT_KEY = "foxcull-marks-left-here-v1";
+  const leftBefore = (): Record<string, number> => {
+    try {
+      return JSON.parse(localStorage.getItem(LEFT_KEY) ?? "{}");
+    } catch {
+      return {};
+    }
+  };
+  let declined = $state(leftBefore());
+  let moving = $state(false);
+  let here = $derived(info && info.left_here > 0 && declined[info.root] !== info.left_here ? info.left_here : 0);
+  async function bring() {
+    moving = true;
+    await api.bringMarksHome().catch(() => 0); // what is left is asked about again
+    moving = false;
+    onreopen();
+  }
+  function leave() {
+    declined = { ...declined, [info!.root]: here };
+    localStorage.setItem(LEFT_KEY, JSON.stringify(declined));
+  }
   let text = $derived.by(() => {
     if (driveWatch.gone) return `${drive} isn't connected any more. Plug it in again to go on.`;
     if (failed) return `${drive} couldn't be opened: ${failed}.`;
@@ -37,6 +62,7 @@
     if (info?.marks === "none") return `${drive} can't be written to: you can look, but marks won't be saved.`;
     // (On the computer's own disk marks are always kept elsewhere: nothing to say.)
     if (info?.marks === "here" && !writable) return `${drive} can't be written to. Marks are kept on this computer, not on the drive.`;
+    if (here) return `This computer kept marks for ${here === 1 ? "1 file" : `${here.toLocaleString()} files`} on ${drive} while it couldn't be written to. Are these the same files?`;
     if (!writable) return "This folder can't be written to: nothing can be deleted from it.";
     return "";
   });
@@ -55,8 +81,11 @@
       {:else if lost}
         <button class="btn sm" disabled={lost.trying} onclick={() => void saves.tryAgain()}>Try again</button>
         <button class="btn sm" disabled={lost.trying} onclick={() => saves.forget()}>{lost.files === 1 ? "Leave it" : "Leave them"}</button>
-      {:else if info?.marks === "none"}
+      {:else if info?.marks === "none" || (info?.marks === "here" && !writable)}
         <button class="btn sm" onclick={onreopen}>Check again</button>
+      {:else if here}
+        <button class="btn sm" disabled={moving} onclick={bring}>Yes, bring the marks</button>
+        <button class="btn sm" disabled={moving} onclick={leave}>No, leave them</button>
       {/if}
     </div>
   {/key}

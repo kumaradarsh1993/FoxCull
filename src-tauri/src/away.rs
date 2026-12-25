@@ -11,13 +11,18 @@
 //! - **One save fails** (the catalog is in use, the drive went, it is full). The
 //!   library tries again for a few seconds; `catalog_trouble` opens the catalog
 //!   again when its drive is back, and says what is wrong in plain words.
+//!
+//! A drive that can't be written to and has no catalog yet does take marks: they
+//! are kept on this computer (`libraries/<drive>/catalog.sqlite`). Once the drive
+//! takes them, they go across (`bring_home`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
-use crate::catalog::Catalog;
-use crate::commands::AppState;
+use crate::catalog::{Catalog, MediaMeta};
+use crate::commands::{emit_job, file_stamp, now, Activity, AppState};
 
 /// The copy that is looked at. Never `catalog.sqlite`: a file of that name in
 /// the same folder can hold marks made there by an earlier FoxCull.
@@ -43,16 +48,126 @@ pub fn copy_to_look(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// How many files have marks in a catalog, without touching it. For a catalog
-/// on this computer that isn't the one in use.
-pub fn marks_in(db: &Path) -> Option<usize> {
-    let copy = std::env::temp_dir().join(format!("foxcull-count-{}.sqlite", std::process::id()));
-    copy_to_look(db, &copy).ok()?;
-    let n = Catalog::open(&copy).ok().map(|c| c.tracked_rels().len());
-    for end in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(beside(&copy, end));
+/// What became of marks that were kept on this computer for a drive.
+#[derive(Default, Debug, PartialEq)]
+pub struct Home {
+    /// Files whose marks are on the drive now.
+    pub came: usize,
+    /// Files of the same name, with nothing to tell whether they are the same.
+    pub unsure: usize,
+    /// Files the drive has other marks for. Those stay as they are.
+    pub differ: usize,
+}
+
+fn has_marks(m: &MediaMeta) -> bool {
+    m.decision.as_ref().is_some_and(|d| d.0 != 0 || d.1.is_some() || d.2.is_some())
+        || !(m.tags.is_empty() && m.segments.is_empty() && m.events.is_empty())
+        || m.trim.is_some()
+        || m.develop.is_some()
+}
+
+fn same_marks(a: &MediaMeta, b: &MediaMeta) -> bool {
+    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.events.clone());
+    of(a) == of(b)
+}
+
+/// Take the marks in the catalog `kept` across to `to`, the catalog of the drive
+/// at `root`. A drive letter says nothing about which card is in the slot, and
+/// cameras use the same names again and again: only files that are as they were
+/// when they were marked are taken, unless `all` says that somebody has agreed to
+/// the ones nothing is known about. `kept` as it was stays next to it.
+pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<Home, String> {
+    let mut home = Home::default();
+    let from = Catalog::open(kept).map_err(|e| e.to_string())?;
+    let rels = from.tracked_rels();
+    if rels.is_empty() {
+        return Ok(home);
     }
-    n
+    let stamps = from.stamps();
+    let (mine, theirs) = (from.export_entries(&rels), to.export_entries(&rels));
+    let (mut rows, mut done) = (Vec::new(), Vec::new());
+    for ((rel, m), t) in rels.into_iter().zip(mine).zip(theirs) {
+        let (at, size) = file_stamp(&root.join(&rel));
+        if (at, size) == (0, 0) {
+            continue; // not on this drive
+        }
+        let sure = match stamps.get(&rel) {
+            // Cards keep the time in steps of two seconds.
+            Some((was, len)) if *len != size || (was - at).abs() > 2 => continue, // another file of that name
+            seen => seen.is_some(),
+        };
+        if has_marks(&t) {
+            if same_marks(&m, &t) {
+                done.push(rel);
+            } else if sure {
+                home.differ += 1;
+            }
+        } else if sure || all {
+            done.push(rel.clone());
+            rows.push((rel, m));
+        } else {
+            home.unsure += 1;
+        }
+    }
+    if !done.is_empty() {
+        let before = kept.with_file_name(format!("kept-{}.sqlite", now()));
+        copy_to_look(kept, &before).map_err(|e| e.to_string())?;
+        to.import_entries(&rows).map_err(|e| e.to_string())?;
+        from.forget(&done);
+        home.came = rows.len();
+    }
+    Ok(home)
+}
+
+/// Marks of the open drive that are still on this computer, to be asked about.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn left_here() -> usize {
+    LEFT.load(Ordering::SeqCst)
+}
+
+/// A drive that takes marks was opened: bring what is kept for it, and say so.
+pub fn drive_takes_marks(app: &AppHandle, kept: Option<&Path>, root: &Path, to: &Catalog) {
+    LEFT.store(0, Ordering::SeqCst);
+    let Some(kept) = kept.filter(|k| k.is_file()) else { return };
+    match bring_home(kept, root, to, false) {
+        Ok(h) => {
+            if h != Home::default() {
+                crate::log::line(&format!("CATALOG marks kept here for {}: {h:?}", root.display()));
+            }
+            LEFT.store(h.unsure, Ordering::SeqCst);
+            tell(app, root, &h);
+        }
+        Err(e) => crate::log::line(&format!("CATALOG marks kept here for {} couldn't be read: {e}", root.display())),
+    }
+}
+
+fn tell(app: &AppHandle, root: &Path, h: &Home) {
+    if h.came == 0 {
+        return;
+    }
+    let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+    let mut detail = "They were kept on this computer while the drive couldn't be written to.".to_string();
+    if h.differ > 0 {
+        detail += &format!(" {} had other marks on the drive, and those stay.", files(h.differ));
+    }
+    let label = format!("The marks on {} are on {} now", files(h.came), drive_name(root).replacen("Drive ", "drive ", 1));
+    emit_job(app, Activity { id: "marks-home".into(), label, detail: Some(detail), done: 1, total: 1, state: "done".into(), ..Default::default() });
+}
+
+/// He agreed: bring the ones nothing is known about too. How many came.
+#[tauri::command(async)]
+pub fn bring_marks_home(app: AppHandle, state: State<'_, AppState>, catalog: State<'_, Catalog>) -> Result<usize, String> {
+    let root = state.root.lock().clone().ok_or("no drive is open")?;
+    let kept = state.data_root.join("libraries").join(crate::commands::drive_id(&root)).join("catalog.sqlite");
+    if *state.catalog_path.lock() == kept || !kept.is_file() {
+        return Ok(0);
+    }
+    let h = bring_home(&kept, &root, &catalog, true)?;
+    LEFT.store(h.unsure, Ordering::SeqCst);
+    crate::log::line(&format!("CATALOG marks kept here for {}, all of them: {h:?}", root.display()));
+    tell(&app, &root, &h);
+    Ok(h.came)
 }
 
 /// "Drive E:", or the name a drive has on a Mac.
@@ -131,8 +246,47 @@ mod tests {
         copy_to_look(&own, &look).unwrap();
         c.reopen_as(&look, true).unwrap();
         assert_eq!(stars(&c), 4);
-        assert_eq!(marks_in(&own), Some(1));
         drop((c, live));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn marks_kept_here_go_to_the_right_files_only() {
+        let t = std::env::temp_dir().join(format!("foxcull-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let drive = t.join("drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        let file = |n: &str, bytes: &[u8]| {
+            std::fs::write(drive.join(n), bytes).unwrap();
+            file_stamp(&drive.join(n))
+        };
+        let (kept, own) = (t.join("catalog.sqlite"), Catalog::open(&t.join("own.sqlite")).unwrap());
+        let here = Catalog::open(&kept).unwrap();
+        let mut shapes = Vec::new();
+        for (n, known) in [("same.jpg", true), ("other.jpg", true), ("unknown.jpg", false), ("both.jpg", true)] {
+            let (at, size) = file(n, b"1234");
+            here.set_rating(n, 5).unwrap();
+            if known {
+                shapes.push((n.to_string(), 3, 2, at, size));
+            }
+        }
+        here.set_rating("elsewhere.jpg", 5).unwrap();
+        here.set_shape_many(&shapes).unwrap();
+        file("other.jpg", b"another photo of that name");
+        own.set_rating("both.jpg", 2).unwrap();
+
+        let stars = |c: &Catalog, n: &str| c.export_entries(&[n.to_string()])[0].decision.clone().map_or(0, |d| d.0);
+        assert_eq!(bring_home(&kept, &drive, &own, false).unwrap(), Home { came: 1, unsure: 1, differ: 1 });
+        assert_eq!((stars(&own, "same.jpg"), stars(&own, "other.jpg"), stars(&own, "unknown.jpg"), stars(&own, "both.jpg")), (5, 0, 0, 2));
+        // Taken off again on the drive, it doesn't come back.
+        own.set_rating("same.jpg", 0).unwrap();
+        assert_eq!(bring_home(&kept, &drive, &own, false).unwrap().came, 0);
+        assert_eq!(stars(&own, "same.jpg"), 0);
+        // Asked and agreed: the unknown one too, still not another photo's.
+        assert_eq!(bring_home(&kept, &drive, &own, true).unwrap(), Home { came: 1, unsure: 0, differ: 1 });
+        assert_eq!((stars(&own, "unknown.jpg"), stars(&own, "other.jpg")), (5, 0));
+        assert_eq!((stars(&here, "elsewhere.jpg"), stars(&here, "other.jpg"), stars(&here, "both.jpg")), (5, 5, 5));
+        drop((here, own));
         std::fs::remove_dir_all(&t).unwrap();
     }
 

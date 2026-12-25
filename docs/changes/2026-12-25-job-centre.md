@@ -17,6 +17,7 @@ intuitive, more robust". The audit and how it works now: `docs/design/activity.m
 | Closing while something ran: stop it, or don't close | Finish first, then close / Stop and close / Cancel. FoxCull goes to the taskbar, closes itself, and stays when a job failed |
 | The computer could fall asleep during a long merge | Not while a job he started runs. Not for housekeeping, not while paused |
 | Long jobs showed no time left | They do: the progress is exact now, not whole percents |
+| Marks kept on this computer, for a drive that couldn't be written to and had no catalog, stayed there for good | They go to the drive once it takes marks, and a message says so. Files that may be others of the same name are asked about: "Are these the same files?" |
 | Progress only inside the window | Also on the button on the taskbar |
 
 ## Messages
@@ -53,6 +54,7 @@ be deleted (one of the two now, and it stays).
 |---|---|---|
 | `src-tauri/src/jobs.rs` | new | What runs (asked before closing), awake, the bar on the taskbar, faults of a drive |
 | `src/lib/close-later.svelte.ts`, `src/lib/drive-watch.svelte.ts` | new | Finish first, then close; is the open drive there, has it room |
+| `src-tauri/src/away.rs`, `StatusLine.svelte` | logic | `bring_home`: marks kept on this computer go to the drive |
 | `src-tauri/src/procs.rs` | logic | Pause and Stop per job, whether an ffmpeg does anything at all |
 | `src-tauri/src/library.rs` | logic | `Progress` with Stop, Pause, parts and an end that says what came of it |
 | `src-tauri/src/commands.rs`, `photo_export.rs`, `video.rs` | logic, texts | Stop where it was missing; a batch ends at a fault of the drive; exact progress; the last merge again |
@@ -67,4 +69,7 @@ be deleted (one of the two now, and it stays).
 - **Between two files, ask `progress.stopped()`**: it also waits there while the job is paused.
 - **Is it this file or its drive?** `jobs::drive_fault` decides, and a batch ends there. Files it never reached are
   reported as not done.
+- **A drive letter is not a drive.** Cameras use the same names again and again, so marks kept here go only to files
+  whose size and time are as they were when they were marked. The drive's own marks always win, and the catalog as it
+  was stays on this computer (`kept-<time>.sqlite`).
 - **An event for each thing he did is not a message.** A new message has to say something the screen doesn't.

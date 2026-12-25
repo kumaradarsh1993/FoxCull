@@ -206,6 +206,7 @@ pub fn run() {
             jobs::pause_job,
             jobs::drive_state,
             away::catalog_trouble,
+            away::bring_marks_home,
             commands::list_drives,
             commands::list_tree,
             commands::set_scan_excludes,
