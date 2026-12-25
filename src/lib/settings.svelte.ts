@@ -128,6 +128,8 @@ export interface AppSettings {
   scanExcludes: ScanExcludes;
   rejectFolder: string | null;
   lastDir: string | null;
+  /** All of them when several folders were open together; else empty. */
+  lastDirs: string[];
   lastActivePath: string | null;
 }
 
@@ -178,6 +180,7 @@ const DEFAULTS: AppSettings = {
   pinned: [],
   rejectFolder: null,
   lastDir: null,
+  lastDirs: [],
   lastActivePath: null,
 };
 

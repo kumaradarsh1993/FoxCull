@@ -1518,9 +1518,13 @@ pub async fn list_folder_media(
     catalog: State<'_, Catalog>,
     dir: String,
     recursive: bool,
+    // More folders of the same drive, shown together with `dir` as one list.
+    also: Option<Vec<String>>,
 ) -> Result<Vec<MediaItem>, String> {
-    let p = Path::new(&dir);
-    if !p.is_dir() {
+    let mut dirs = vec![dir.clone()];
+    dirs.extend(also.unwrap_or_default());
+    dirs.retain(|d| Path::new(d).is_dir());
+    if dirs.is_empty() {
         return Err(format!("not a directory: {dir}"));
     }
     // Cancel any in-flight warming for the folder we're leaving, so a rapid
@@ -1532,14 +1536,16 @@ pub async fn list_folder_media(
     let root = state.root.lock().clone();
 
     let t0 = Instant::now();
-    let walk_dir = p.to_path_buf();
+    let walk_dirs = crate::folders::to_walk(&dirs.iter().map(PathBuf::from).collect::<Vec<_>>(), recursive);
     let gen_handle = state.scan_gen.clone();
-    let scan_label = format!(
-        "Scanning {}",
-        p.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| dir.clone())
-    );
+    let scan_label = if dirs.len() > 1 {
+        format!("Scanning {} folders", dirs.len())
+    } else {
+        format!(
+            "Scanning {}",
+            Path::new(&dir).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.clone())
+        )
+    };
     let app_for_walk = app.clone();
     let label_for_walk = scan_label.clone();
     let paths: Vec<(PathBuf, i64, u64)> = tauri::async_runtime::spawn_blocking(move || {
@@ -1550,24 +1556,26 @@ pub async fn list_folder_media(
         // `Cell` because the walker takes a `Fn`, not a `FnMut`.
         let last_tick = std::cell::Cell::new(Instant::now());
         let announced = std::cell::Cell::new(false);
-        collect_cancellable(&walk_dir, recursive, &mut out, &|found| {
-            if gen_handle.load(Ordering::SeqCst) != my_gen {
-                return true;
-            }
-            if last_tick.get().elapsed().as_millis() >= 400 {
-                last_tick.set(Instant::now());
-                announced.set(true);
-                emit_activity(
-                    &app_for_walk,
-                    "scan-folder",
-                    &format!("{label_for_walk} — {found} files"),
-                    0,
-                    0, // indeterminate: the total is unknowable until we finish
-                    "running",
-                );
-            }
-            false
-        });
+        for walk_dir in &walk_dirs {
+            collect_cancellable(walk_dir, recursive, &mut out, &|found| {
+                if gen_handle.load(Ordering::SeqCst) != my_gen {
+                    return true;
+                }
+                if last_tick.get().elapsed().as_millis() >= 400 {
+                    last_tick.set(Instant::now());
+                    announced.set(true);
+                    emit_activity(
+                        &app_for_walk,
+                        "scan-folder",
+                        &format!("{label_for_walk} — {found} files"),
+                        0,
+                        0, // indeterminate: the total is unknowable until we finish
+                        "running",
+                    );
+                }
+                false
+            });
+        }
         if announced.get() {
             emit_activity(&app_for_walk, "scan-folder", &label_for_walk, 1, 1, "done");
         }
@@ -1617,7 +1625,8 @@ pub async fn list_folder_media(
     items.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
 
     // One query for the whole subtree, then attach.
-    let prefix = rel_of(&root, &dir);
+    let rels: Vec<String> = dirs.iter().map(|d| rel_of(&root, d)).collect();
+    let prefix = crate::folders::common(&rels);
     let decisions = catalog.get_under(&prefix);
     let map: HashMap<&str, _> = decisions.iter().map(|d| (d.rel.as_str(), d)).collect();
     for item in &mut items {
@@ -1661,8 +1670,7 @@ pub async fn list_folder_media(
         let mut tagmap_missing = catalog.tags_under(&prefix);
         let mut evmap_missing = catalog.events_under(&prefix);
         for rel in missing_rels {
-            let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            if !recursive && !parent.eq_ignore_ascii_case(&prefix) {
+            if !crate::folders::shows(&rels, &rel, recursive) {
                 continue;
             }
             let abs = match &root_path {
@@ -1690,8 +1698,9 @@ pub async fn list_folder_media(
         }
     }
     crate::log::line(&format!(
-        "SCAN dir={:?} recursive={} files={} walk={}ms total={}ms",
+        "SCAN dir={:?} folders={} recursive={} files={} walk={}ms total={}ms",
         Path::new(&dir).file_name().unwrap_or_default(),
+        dirs.len(),
         recursive,
         file_count,
         walk_ms,

@@ -285,7 +285,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
         return { ...rest, rating: 0, label: null, flag: null, tags: [], events: [] };
       });
     }
-    return folderItems(a.dir)
+    return [a.dir, ...((a.also as string[] | undefined) ?? [])]
+      .flatMap(folderItems)
       .filter((i) => !(i.missing && forgotten.has(i.path)))
       .map(({ seed: _s, aspect: _a, ...rest }) => rest);
   },

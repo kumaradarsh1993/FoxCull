@@ -119,3 +119,32 @@ matchCopies(many, (x) => !!googleFolder(x.path), (x) => x.shot);
 const ms = performance.now() - t;
 assert.ok(ms < 1500, `matching 20,000 files took ${ms} ms`);
 console.log(`ok: names, ${n} copy cases, 20,000 files matched in ${ms.toFixed(0)} ms`);
+
+// ── several folders at once ────────────────────────────────────────────────
+const { topmost, toggleFolder, folderRange, commonFolder, shownIn } = await load("folder-set.ts");
+const W = (s) => `P:\\Pics\\${s}`;
+assert.deepEqual(toggleFolder([W("a")], W("b")), [W("a"), W("b")]);
+assert.deepEqual(toggleFolder([W("a"), W("b")], W("A") + "\\"), [W("b")], "capitals and a last slash don't matter");
+assert.deepEqual(toggleFolder([W("a")], W("a")), [W("a")], "the last folder stays open");
+assert.deepEqual(topmost([W("2023\\S23"), W("2023"), W("2023 trip"), W("2023")]), [W("2023"), W("2023 trip")]);
+const rows = [W("2022"), W("2023"), W("2023\\S23"), W("2023\\Takeout"), W("2024")];
+assert.deepEqual(folderRange(rows, W("2023\\S23"), W("2023\\Takeout"), true), rows.slice(2, 4));
+assert.deepEqual(folderRange(rows, W("2024"), W("2022"), true), [rows[0], rows[1], rows[4]], "upwards, children folded into their parent");
+assert.deepEqual(folderRange(rows, W("2024"), W("2022"), false), rows, "without subfolders each one counts");
+assert.deepEqual(folderRange(rows, W("gone"), W("2022"), true), [W("2022")]);
+for (const [dirs, want] of [
+  [[W("2023\\S23"), W("2023\\S24")], W("2023")],
+  [[W("2023"), W("2023\\S24")], W("2023")],
+  [[W("2023\\x"), W("2023 trip")], "P:\\Pics"],
+  [["P:\\a", "P:\\b"], "P:\\"],
+  [["P:\\", "P:\\b"], "P:\\"],
+  [["P:/Pics/a", "P:\\Pics\\b"], "P:/Pics"],
+  [["/Volumes/SD/a", "/Volumes/SD/b/c"], "/Volumes/SD"],
+  [["/a", "/b"], "/"],
+  [[W("a")], W("a")],
+]) assert.equal(commonFolder(dirs), want, dirs.join(" + "));
+assert.equal(shownIn([W("2023")], W("2023\\S23"), true), true);
+assert.equal(shownIn([W("2023")], W("2023\\S23"), false), false);
+assert.equal(shownIn([W("2023")], W("2023 trip"), true), false);
+assert.equal(shownIn(["P:\\"], "P:\\x", true), true);
+console.log("ok: several folders");
