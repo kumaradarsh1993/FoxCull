@@ -1,5 +1,12 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (afternoon, 3) — a folded stack is one thing
+
+Nightly .32. Ledger `docs/changes/2026-12-25-stacks.md`; rules in `src/lib/stacks.ts`, checked by
+`scripts/check-stacks.mjs`. **Every action takes its files from `targets()`**, never from `active` or `selected`. An export
+saves a RAW and its JPEG once (`twins`). Checked in the merged app: marks, undo, cut and paste, export.
+**Next:** the Develop fix for quick leafing, crop and turn, status messages, then video moments and the reel mode.
+
 ## 2026-12-25 (afternoon, 2) — fast deletes, complete undo, the list for Google Photos
 
 Nightly .31. Ledgers `docs/changes/2026-12-25-google-reject-list.md` and `-keep-your-place.md`; tables and file format in
