@@ -364,8 +364,9 @@
       if (p in strips) continue;
       strips[p] = null;
       try {
-        const f = (await api.videoFilmstripCached(p)) ?? (await loadVideoFilmstrip(p));
-        if (f) strips[p] = { ...f, src: api.fileSrc(f.src) };
+        // One made just now comes with its address, one from the cache doesn't.
+        const had = await api.videoFilmstripCached(p);
+        strips[p] = had ? { ...had, src: api.fileSrc(had.src) } : await loadVideoFilmstrip(p);
       } catch {
         /* it keeps its still */
       }
