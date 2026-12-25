@@ -35,10 +35,13 @@
     fmtT,
     type MarkState,
   } from "$lib/segments";
+  import type { OriginInfo } from "$lib/origins.svelte";
 
   let {
     item,
     showInfo = false,
+    origin = null,
+    onshow,
     onchanged = () => {},
     ontransport = () => {},
     casting = false,
@@ -49,6 +52,10 @@
   }: {
     item: MediaItem | null;
     showInfo?: boolean;
+    /** Its camera and what is known about a Google Photos copy's original. */
+    origin?: OriginInfo | null;
+    /** Go to that other file. */
+    onshow?: (path: string) => void;
     onchanged?: (selectPath?: string | null) => void;
     /** Reports local player events. Cast mode ignores local play/pause and only
      *  forwards landed timeline seeks because the TV owns playback. */
@@ -1197,9 +1204,9 @@
     if (item.kind === "video" && probe) {
       const res = probe.width && probe.height ? `${probe.width}x${probe.height}` : "";
       const fps = probe.fps ? `${Math.round(probe.fps)}fps` : "";
-      rows.push([fmt(probe.duration), res, fps, probe.codec, probe.camera].filter(Boolean).join(" · "));
+      rows.push([fmt(probe.duration), res, fps, probe.codec].filter(Boolean).join(" · "));
     }
-    rows.push(new Date(item.mtime * 1000).toLocaleString());
+    rows.push(new Date(item.mtime * 1000).toLocaleString(), ...(origin?.lines ?? []));
     return rows;
   });
 </script>
@@ -1512,6 +1519,10 @@
       {#each infoRows as row}
         <div>{row}</div>
       {/each}
+      {#if origin?.other && onshow}
+        {@const other = origin.other}
+        <button onclick={() => onshow?.(other.path)}>{other.label}</button>
+      {/if}
     </div>
   {/if}
 </div>
@@ -2067,7 +2078,18 @@
     box-shadow: 0 16px 38px rgba(0, 0, 0, 0.40);
     backdrop-filter: blur(14px) saturate(.8);
     pointer-events: none;
+    overflow-wrap: anywhere;
   }
+  .infoOverlay button {
+    margin-top: 8px;
+    padding: 5px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.14);
+    color: #fff;
+    font-size: var(--fs-md);
+    pointer-events: auto;
+  }
+  .infoOverlay button:hover { background: rgba(255, 255, 255, 0.24); }
 
   .vfail {
     display: flex;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api } from "$lib/api";
+  import { origins } from "$lib/origins.svelte";
   import Thumb from "./Thumb.svelte";
   import { LABELS, LABEL_VAR, type MediaItem, type MediaProbe } from "$lib/types";
 
@@ -264,7 +265,7 @@
     if (id === "fps") return p?.fps ? `${Math.round(p.fps)}` : "-";
     if (id === "duration") return item.kind === "video" ? fmtTime(p?.duration ?? 0) : "-";
     if (id === "codec") return p?.codec?.toUpperCase() ?? "-";
-    if (id === "camera") return p?.camera ?? "-";
+    if (id === "camera") return origins.camera(item.path) || "-";
     if (id === "size") return fmtSize(item.size);
     if (id === "date") return fmtDate(item.mtime);
     if (id === "folder") return parentName(item.path);

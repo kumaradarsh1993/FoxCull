@@ -19,6 +19,7 @@
   let compare = $state.raw<MediaItem[] | null>(null);
   let position = $state("");
   let showInfo = $state(false);
+  let origin = $state.raw<ViewerShow["origin"]>(null);
   let casting = $state(false);
   let castState = $state<string | null>(null);
   let player = $state<ReturnType<typeof Loupe> | null>(null);
@@ -54,6 +55,7 @@
     compare = s.compare;
     position = s.position;
     showInfo = s.showInfo;
+    origin = s.origin;
     casting = s.casting;
     castState = s.castState;
     if (moved || marksChanged) flashBar();
@@ -185,6 +187,8 @@
     <Loupe
       {item}
       {showInfo}
+      {origin}
+      onshow={(p) => tell("main", "viewer-show-other", p)}
       {casting}
       castPlayerState={castState}
       oncasttoggle={() => tell("main", "viewer-key", { key: " ", code: "Space", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false })}

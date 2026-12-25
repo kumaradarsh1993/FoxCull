@@ -53,8 +53,9 @@ different device folders and still come out as one block.
 
 ### Happy path
 
-1. Select photos in the grid (they can be from different folders — turn on
-   *Include subfolders* and select across them).
+1. Select photos in the grid (they can be from different folders: turn on
+   *Include subfolders*, or Ctrl+click several folders in the sidebar, and
+   select across them).
 2. Right-click → **New event…** → name it.
 3. The grid switches to `Arrange ▸ Group ▸ Event` automatically, and you see the
    block.

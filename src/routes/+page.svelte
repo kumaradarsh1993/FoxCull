@@ -38,6 +38,12 @@
   import { display, thumbTier, BIG_CSS_WIDTH, LOUPE_4K, LOUPE_HD } from "$lib/display.svelte";
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
+  import { origins } from "$lib/origins.svelte";
+  import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
+  import OriginFilters from "$lib/components/OriginFilters.svelte";
+  import { openFilm } from "$lib/edit/open-film.svelte";
+  import FilmChip from "$lib/components/edit/FilmChip.svelte";
+  import FilmSaid from "$lib/components/edit/FilmSaid.svelte";
   import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
@@ -55,7 +61,16 @@
   const PREFETCH_BEHIND = 2;
 
   let drives = $state<TreeDir[]>([]);
+  /** The open folder; with several open, the one clicked last. */
   let currentDir = $state<string | null>(null);
+  /** Every open folder (Ctrl+click and Shift+click in the sidebar). They are
+   *  shown as one list, and everything that works on `items` works on all. */
+  let openDirs = $state.raw<string[]>([]);
+  let several = $derived(openDirs.length > 1);
+  /** What's open, as one value: a late answer for another view is dropped. */
+  let openKey = $derived(openDirs.join("\n"));
+  /** The folder that holds them all: what the catalog is asked about. */
+  let scopeDir = $derived(commonFolder(openDirs));
   let items = $state<MediaItem[]>([]);
   let loading = $state(false);
   let writable = $state(true);
@@ -100,7 +115,8 @@
       (minRating > 0 ? 1 : 0) +
       (labelFilterActive ? 1 : 0) +
       (tagFilter ? 1 : 0) +
-      (eventFilter ? 1 : 0),
+      (eventFilter ? 1 : 0) +
+      origins.active,
   );
 
   /** Active filters as removable chips beside the Filters button, so what's
@@ -118,6 +134,7 @@
     }
     if (tagFilter) out.push({ key: "tag", label: `#${tagFilter}`, clear: () => (tagFilter = null) });
     if (eventFilter) out.push({ key: "event", label: eventFilter, clear: () => (eventFilter = null) });
+    out.push(...origins.chips());
     return out;
   });
 
@@ -141,6 +158,7 @@
     tagFilter = null;
     eventFilter = null;
     clearLabelFilter();
+    origins.clear();
   }
 
   let dimLevel = $state(0); // 0 normal · 1 dim panels · 2 lights out
@@ -444,7 +462,7 @@
   }
   /** Where "Back" goes when leaving the Trash: the folder, and the photo, it
    *  was opened from. Cleared by navigating anywhere else. */
-  let trashReturn = $state<{ dir: string; selectPath: string | null } | null>(null);
+  let trashReturn = $state<{ dir: string; dirs: string[]; selectPath: string | null } | null>(null);
   /** Files in the active drive's Trash: the sidebar entry's badge. */
   let trashCount = $state(0);
   /** The exclude rules as they were when the panel opened, to tell on close
@@ -501,6 +519,7 @@
   let holdRAF = 0;
 
   const basename = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+  let openLabel = $derived(several ? `${openDirs.length} folders` : currentDir ? basename(currentDir) || currentDir : "");
   let viewMode = $derived(settings.s.viewMode as ViewMode);
 
   // Folder-grouped, human-numeric path order (IMG_2 < IMG_10, and each
@@ -927,9 +946,24 @@
     }
     return Number.isNaN(t) ? captureOf(it) : t;
   }
+  /** Names more than one folder in view has ("S23 Ultra" in 2022 and in 2023):
+   *  a heading for those says the parent too. */
+  let sameNamed = $derived.by(() => {
+    const out = new Set<string>();
+    if (settings.s.groupBy !== "folder" && settings.s.subgroupBy !== "folder") return out;
+    const seen = new Map<string, string>();
+    for (const it of items) {
+      const dir = parentOf(it.path);
+      const name = basename(dir);
+      if ((seen.get(name) ?? dir) !== dir) out.add(name);
+      seen.set(name, dir);
+    }
+    return out;
+  });
   function sectionPartKey(it: MediaItem, g: typeof settings.s.groupBy): string {
     if (g === "folder") return parentOf(it.path);
     if (g === "type") return it.kind;
+    if (g === "camera") return origins.camera(it.path);
     if (g === "none") return "";
     const d = new Date(wallTime(it) * 1000);
     if (g === "year") return `${d.getUTCFullYear()}`;
@@ -946,8 +980,9 @@
   const shortMonth = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" });
   const wholeMonth = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
   function sectionPartLabel(it: MediaItem, g: typeof settings.s.groupBy): string {
-    if (g === "folder") return parentName(it.path);
+    if (g === "folder") return sameNamed.has(parentName(it.path)) ? folderAndParent(parentOf(it.path)) : parentName(it.path);
     if (g === "type") return TYPE_LABEL[it.kind] ?? it.kind;
+    if (g === "camera") return origins.camera(it.path) || "Camera not read yet";
     if (g === "none") return "";
     const d = new Date(wallTime(it) * 1000);
     if (g === "year") return `${d.getUTCFullYear()}`;
@@ -994,6 +1029,7 @@
     if (flagFilter === "reject") arr = arr.filter((i) => i.flag === "reject");
     else if (flagFilter === "pick") arr = arr.filter((i) => i.flag === "pick");
     else if (flagFilter === "unflagged") arr = arr.filter((i) => !i.flag);
+    arr = origins.apply(arr);
 
     const g = settings.s.groupBy;
     const hasGrouping = settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none";
@@ -1002,7 +1038,9 @@
     // need); folder/type keep their groups contiguous via a direction-independent
     // primary key, then order within each group by the chosen sort.
     const by = DATE_GROUPS.has(g) || DATE_GROUPS.has(settings.s.subgroupBy) ? "capture" : settings.s.sortBy;
+    const cameraRank = by === "camera" ? new Map(origins.list.map((c, i) => [c.name, i])) : null;
     const sortValue = (it: MediaItem): number => {
+      if (cameraRank) return cameraRank.get(origins.camera(it.path)) ?? cameraRank.size;
       // Wall-clock time, so a DJI video and the DJI photo shot a minute
       // later sort in shooting order (see wallTime).
       if (by === "capture") return wallTime(it);
@@ -1218,10 +1256,11 @@
       .onMediaOutput((path) => {
         if (!currentDir) return;
         const dir = parentOf(path);
-        if (samePath(dir, currentDir) || (settings.s.includeSub && isUnder(path, currentDir))) void refreshAfterMediaOutput(path);
+        if (shownIn(openDirs, dir, settings.s.includeSub)) void refreshAfterMediaOutput(path);
         else countsGen++;
       })
       .catch(() => {});
+    openFilm.listen();
     // "Show in library" from the Merge/Reel window: select that clip, opening
     // its folder if it isn't in view.
     void api
@@ -1263,7 +1302,7 @@
     if (settings.s.lastDir && (await api.isSystemRoot(settings.s.lastDir))) {
       resumeDir = settings.s.lastDir;
     } else if (settings.s.lastDir) {
-      await openFolder(settings.s.lastDir, { selectPath: settings.s.lastActivePath });
+      await openFolder(settings.s.lastDir, { selectPath: settings.s.lastActivePath, dirs: settings.s.lastDirs?.length ? [...settings.s.lastDirs] : undefined });
       // Then verify the catalog still matches the disk. Deliberately AFTER the
       // folder is on screen — the user should never wait on it to start work,
       // and the pass is cheap unless something actually moved. Silent when
@@ -1399,14 +1438,19 @@
   let openGen = 0;
   async function openFolder(
     dir: string,
-    opts: { selectPath?: string | null; selectIndex?: number } = {},
+    opts: { selectPath?: string | null; selectIndex?: number; dirs?: string[] } = {},
   ) {
     const gen = ++openGen;
-    const same = dir === currentDir; // a re-read: after a delete, a refresh, a catalog check
-    if (!same) durations = {};
+    // Asking for the open folder again reads all the open ones again.
+    const dirs = opts.dirs ?? (several && currentDir && samePath(dir, currentDir) ? openDirs : [dir]);
+    const same = dirs.join("\n") === openKey; // a re-read: after a delete, a refresh, a catalog check
+    // A folder added to the open ones: what's known about the others still holds.
+    const keep = same || dirs.some((d) => openDirs.some((o) => samePath(o, d)));
+    if (!keep) durations = {};
     if (!libInfo || dir.replace(/[\\/]+$/, "").toLowerCase() !== libInfo.recycle.replace(/[\\/]+$/, "").toLowerCase()) trashReturn = null;
     durationsDir = null;
     currentDir = dir;
+    openDirs = dirs;
     resumeDir = null;
     loading = true;
     if (!same) resetThumbs(); // on a re-read the queue is still about what's on screen
@@ -1415,13 +1459,14 @@
     capturesDir = null; // look again: files may have come or gone
     try {
       libInfo = await api.setLibraryRoot(rootForDir(dir));
-      const found = await api.listFolderMedia(dir, settings.s.includeSub);
+      const found = await api.listFolderMedia(dir, settings.s.includeSub, several ? dirs.filter((d) => d !== dir) : undefined);
       if (gen !== openGen) return; // superseded — the newer open owns the view
       // With the new list, not before it: clearing the dates first sorted the
       // folder being left all over again. A re-read (after a delete) keeps them,
       // or everything would fall back to file dates until they came in again.
-      if (!same) captureMap = {};
+      if (!keep) captureMap = {};
       items = found;
+      void origins.open(scopeDir, found, keep);
       folderRefreshKey++;
       writable = await api.folderWritable(dir);
     } catch (e) {
@@ -1447,7 +1492,7 @@
       selectionAnchor = view[idx].path;
     }
     loading = false;
-    settings.set({ lastDir: dir });
+    settings.set({ lastDir: dir, lastDirs: several ? [...dirs] : [] });
     // Let the grid mount, then bring the restored/next photo into view.
     setTimeout(scrollActive, 80);
     // Warm thumbnails in the order they're shown (top-down), but only after the
@@ -1462,28 +1507,79 @@
     setTimeout(() => {
       if (gen === openGen) api.warmThumbnails(order, tier);
     }, 500);
-    logMem(`open ${basename(dir)} n=${items.length}`);
+    logMem(`open ${openLabel} n=${items.length}`);
     refreshTags();
     refreshEvents();
     // Index real capture dates in the background — only when a date-driven view
     // needs them (sort-by-capture or month grouping). Cached after the first pass.
     maybeFetchCaptures();
-    void fetchDurations(dir);
+    void fetchDurations();
     shapesFor = ""; // a re-read may have brought new files
-    void fetchShapes(dir);
+    void fetchShapes();
+  }
+
+  /** The folder Shift+click counts from. */
+  let folderAnchor: string | null = null;
+  /** A click in the sidebar: that folder, or with Ctrl (⌘) one more or one
+   *  fewer, or with Shift everything from the last one to this one. */
+  function pickFolder(path: string, e?: MouseEvent) {
+    const add = !!e && (e.ctrlKey || e.metaKey);
+    const range = !!e?.shiftKey;
+    if (!currentDir || inTrashFolder || !(add || range)) {
+      folderAnchor = path;
+      void openFolder(path, { dirs: [path] });
+      return;
+    }
+    if (!samePath(rootForDir(path), rootForDir(currentDir))) {
+      showUndoToast("Folders from two drives can't be open together: each drive keeps its own ratings");
+      return;
+    }
+    let dirs: string[];
+    if (range) {
+      const root = rootForDir(path);
+      const rows = [...document.querySelectorAll<HTMLElement>(".tree [data-folder]")].map((el) => el.dataset.folder!).filter((r) => samePath(rootForDir(r), root));
+      dirs = folderRange(rows, folderAnchor ?? currentDir, path, settings.s.includeSub);
+      if (add) dirs = [...openDirs, ...dirs.filter((d) => !openDirs.some((o) => samePath(o, d)))];
+    } else {
+      dirs = toggleFolder(openDirs, path);
+      folderAnchor = path;
+    }
+    openFolders(dirs, path);
+  }
+  /** Open these as one list, staying on the photo you were on if it's there. */
+  function openFolders(dirs: string[], lead: string) {
+    if (dirs.join("\n") === openKey) return;
+    const dir = dirs.find((d) => samePath(d, lead)) ?? dirs[dirs.length - 1];
+    void openFolder(dir, { dirs, selectPath: active?.path ?? null, selectIndex: 0 });
+  }
+  /** "2023 / S23 Ultra": enough to tell two folders of one name apart. */
+  const folderAndParent = (p: string) => p.split(/[\\/]/).filter(Boolean).slice(-2).join(" / ");
+  function openFoldersMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    menu = {
+      x: r.left,
+      y: r.bottom + 4,
+      entries: [
+        { header: "Shown together" },
+        ...openDirs.map((d): MenuEntry => ({ label: `Leave out ${folderAndParent(d)}`, icon: "✕", action: () => openFolders(toggleFolder(openDirs, d), "") })),
+        { separator: true },
+        ...openDirs.slice(0, 12).map((d): MenuEntry => ({ label: `Only ${folderAndParent(d)}`, icon: "📁", action: () => pickFolder(d) })),
+      ],
+    };
   }
 
   /** Lengths of the folder's videos, in batches so a big folder's badges and
    *  the selection total fill in progressively rather than all at the end. */
-  async function fetchDurations(dir: string) {
-    if (durationsDir === dir) return;
-    durationsDir = dir;
+  async function fetchDurations() {
+    const [dir, key] = [scopeDir, openKey];
+    if (durationsDir === key) return;
+    durationsDir = key;
     const vids = items.filter((i) => i.kind === "video" && !i.missing && !(i.path in durations)).map((i) => i.path);
     for (let k = 0; k < vids.length; k += 64) {
-      if (currentDir !== dir) return;
+      if (openKey !== key) return;
       try {
         const res = await api.videoDurations(dir, vids.slice(k, k + 64));
-        if (currentDir !== dir) return;
+        if (openKey !== key) return;
         const next = { ...durations };
         for (const r of res) next[r.path] = r.duration;
         durations = next;
@@ -1500,16 +1596,17 @@
   // screen, and the grid settles around the photo you're looking at.
   let shapes = $state.raw<Record<string, number>>({});
   let shapesFor = "";
-  async function fetchShapes(dir: string) {
-    if (shapesFor === dir || settings.s.tileShape === "square") return;
-    shapesFor = dir;
+  async function fetchShapes() {
+    const [dir, key] = [scopeDir, openKey];
+    if (shapesFor === key || settings.s.tileShape === "square") return;
+    shapesFor = key;
     const add = (rows: { path: string; w: number; h: number }[]) => {
       if (!rows.length) return;
       const next = { ...shapes };
       for (const r of rows) next[r.path] = r.w / r.h;
       shapes = next;
     };
-    const stale = () => shapesFor !== dir || currentDir !== dir;
+    const stale = () => shapesFor !== key || openKey !== key;
     try {
       const all = view.map((it) => it.path);
       const known = new Set(all);
@@ -1518,12 +1615,12 @@
       const todo = all.filter((p) => !(p in shapes));
       for (let k = 0; k < todo.length && !stale(); k += k ? 240 : 80) add(await api.mediaShapes(dir, todo.slice(k, k + (k ? 240 : 80)), false));
     } catch {
-      if (shapesFor === dir) shapesFor = ""; // let a later open retry
+      if (shapesFor === key) shapesFor = ""; // let a later open retry
     }
   }
   $effect(() => {
     // Switched over from squares: this folder's shapes were never asked for.
-    if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes(currentDir));
+    if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes());
   });
   let aspects = $derived.by(() => {
     if (settings.s.tileShape === "square") return null;
@@ -1610,12 +1707,13 @@
   let needCaptures = $derived(DATE_GROUPS.has(settings.s.groupBy) || DATE_GROUPS.has(settings.s.subgroupBy) || settings.s.sortBy === "capture" || hasBurstLikeNames(items));
 
   let capturesDir: string | null = null;
-  async function fetchCaptures(dir: string, paths: string[]) {
+  async function fetchCaptures(paths: string[]) {
     if (!paths.length) return;
-    capturesDir = dir;
+    const key = openKey;
+    capturesDir = key;
     try {
-      const res = await api.captureDates(dir, paths);
-      if (currentDir !== dir) return;
+      const res = await api.captureDates(scopeDir, paths);
+      if (openKey !== key) return;
       const m: Record<string, number> = {};
       let news = false;
       for (const r of res) {
@@ -1629,11 +1727,8 @@
   }
   function maybeFetchCaptures() {
     if (!currentDir || !needCaptures) return;
-    if (capturesDir === currentDir) return; // already fetched for this folder
-    fetchCaptures(
-      currentDir,
-      items.map((i) => i.path),
-    );
+    if (capturesDir === openKey) return; // already fetched for this folder
+    fetchCaptures(items.map((i) => i.path));
   }
 
   async function openFolderPicker() {
@@ -1721,6 +1816,7 @@
       item: active ? $state.snapshot(active) : null,
       position: active ? `${activeIndex + 1} of ${view.length}` : "",
       showInfo: showInfoOverlay,
+      origin: active && showInfoOverlay ? origins.info(active) : null,
       casting: !!castDevice,
       castState: castStatus.playerState,
       compare: comparing ? $state.snapshot(compareItems) : null,
@@ -1751,6 +1847,7 @@
       hear("viewer-closed", onViewerClosed),
       hear("viewer-player", (s) => (viewerPlayer = s)),
       hear("viewer-pick", (path) => activatePath(path)),
+      hear("viewer-show-other", showOther),
       hear("viewer-output", (path) => void refreshAfterMediaOutput(path)),
       hear("viewer-ranges", ({ path, ranges }) => {
         const it = items.find((i) => i.path === path);
@@ -1797,6 +1894,42 @@
   }
   function activatePath(path: string) {
     const i = view.findIndex((x) => x.path === path);
+    if (i >= 0) setActiveTo(i);
+  }
+  let besideFilters: { path: string; restore: () => void } | null = null;
+  /** Go to a file the info panel talks about, even when a filter hides it. */
+  function showOther(path: string) {
+    const from = active?.path;
+    // Back to the copy the filters were cleared for: they return with it, so a
+    // look at the original doesn't cost the place in a filtered list.
+    if (besideFilters?.path === path && items.some((x) => x.path === path)) {
+      besideFilters.restore();
+      besideFilters = null;
+    }
+    let i = displayIndexForPath(path);
+    if (i < 0 && items.some((x) => x.path === path)) {
+      const s = { type: settings.s.typeFilter, flag: flagFilter, stars: minRating, op: ratingOp, tag: tagFilter, event: eventFilter, labels: labelFilters, none: labelNone, cameras: origins.cameras, google: origins.google };
+      if (from) {
+        besideFilters = {
+          path: from,
+          restore: () => {
+            settings.set({ typeFilter: s.type });
+            flagFilter = s.flag;
+            minRating = s.stars;
+            ratingOp = s.op;
+            tagFilter = s.tag;
+            eventFilter = s.event;
+            labelFilters = s.labels;
+            labelNone = s.none;
+            origins.cameras = s.cameras;
+            origins.google = s.google;
+          },
+        };
+      }
+      clearAllFilters();
+      i = displayIndexForPath(path);
+      showUndoToast("Filters are off to show it. Going back to the other one turns them on again");
+    }
     if (i >= 0) setActiveTo(i);
   }
   function stepCompare(d: number) {
@@ -1847,20 +1980,18 @@
     return ts.map((i) => ({ path: i.path, name: i.name, kind: i.kind, ext: i.ext, mtime: i.mtime, size: i.size, ranges: i.ranges ?? [], missing: i.missing }));
   }
 
-  /** Open (or bring forward) the Edit window with the selected videos.
-   *  "seed" fills only an EMPTY timeline (the toolbar's Edit button);
-   *  "append" always adds them after the last clip (E, the menu). */
-  async function openEditWindow(mode: "seed" | "append") {
-    const ts = targets();
-    const refs = clipRefs(ts.filter((i) => i.kind === "video" || mode === "append"));
+  const editFailed = (e: unknown) => openAsk({ title: "Couldn't open the Edit window", body: String(e) });
+  /** The selected videos into Edit. With a film open they join it at its end
+   *  and you stay here to choose more (the film answers: `openFilm.said`);
+   *  otherwise, or with `fresh`, they start a new film and Edit comes up. */
+  async function toEdit(fresh = false) {
+    const refs = clipRefs(targets().filter((i) => i.kind === "video" && !i.missing));
+    const stay = !fresh && !!openFilm.now && refs.length > 0;
+    if (!refs.length && openFilm.now) return showUndoToast("Select videos first, then add them to the film");
     try {
-      await api.openToolWindow("edit", refs.length ? { type: "add", clips: refs, mode } : null);
-      if (mode === "append" && refs.length) {
-        const vids = refs.filter((r) => r.kind === "video" && !r.missing).length;
-        showUndoToast(vids ? `Added ${vids} clip${vids === 1 ? "" : "s"} to the Edit timeline` : "Nothing to add: the timeline takes videos");
-      }
+      await api.openToolWindow("edit", refs.length ? { type: "add", clips: refs, to: fresh ? "new" : "open", stay } : null, stay);
     } catch (e) {
-      openAsk({ title: "Couldn't open the Edit window", body: String(e) });
+      editFailed(e);
     }
   }
 
@@ -1880,7 +2011,7 @@
     if (!ts.length) return;
     await api.stashSet("clips", clipRefs(ts));
     const vids = ts.filter((i) => i.kind === "video").length;
-    showUndoToast(vids ? `Copied ${vids} clip${vids === 1 ? "" : "s"}: paste them into the Edit window with ${isMac ? "⌘" : "Ctrl+"}V` : "Copied (the Edit timeline only takes videos)");
+    showUndoToast(vids ? `Copied ${vids} video${vids === 1 ? "" : "s"}. Click a place on the timeline in Edit and press ${MOD}V.` : "Copied, but a film only takes videos");
   }
 
   function targets(): MediaItem[] {
@@ -2049,8 +2180,7 @@
       countsGen++;
       if (currentDir && r.moved) {
         const firstMoved = r.files[0]?.to ?? null;
-        const canSeeMoved =
-          !!firstMoved && (samePath(dest, currentDir) || (settings.s.includeSub && isUnder(dest, currentDir)));
+        const canSeeMoved = !!firstMoved && shownIn(openDirs, dest, settings.s.includeSub);
         await openFolder(currentDir, {
           selectPath: canSeeMoved ? firstMoved : null,
           selectIndex: activeIndex,
@@ -2072,6 +2202,10 @@
 
   async function pasteCutSelection() {
     if (!currentDir || !cutPaths.length) return;
+    if (several) {
+      showUndoToast("Several folders are open. Click the one to put them in, then paste");
+      return;
+    }
     await movePathsTo(cutPaths, currentDir);
   }
 
@@ -2312,14 +2446,15 @@
     if (!src.length) return;
     preparing = true;
     prepStop = false;
-    const dir = currentDir;
+    const key = openKey;
+    const what = openLabel;
     // Photos/RAW first (fast, and the usual reason), then video posters.
     const order = [
       ...src.filter((i) => i.kind === "image" || i.kind === "raw"),
       ...src.filter((i) => i.kind === "video"),
     ].map((i) => i.path);
     activity.start("prepare", {
-      label: `Building previews for ${basename(dir) || dir}`,
+      label: `Building previews for ${what}`,
       total: order.length,
       kind: "prepare",
       cancel: () => (prepStop = true),
@@ -2332,7 +2467,7 @@
     const loupeEdge = onBig ? LOUPE_4K : display.loupeEdge;
     try {
       for (let i = 0; i < order.length; i += CHUNK) {
-        if (prepStop || currentDir !== dir) break; // stopped, or folder switched
+        if (prepStop || openKey !== key) break; // stopped, or folder switched
         // heavy=true: RAW previews and video posters too (the automatic
         // folder-open warmer skips them by design).
         await api.warmThumbnails(order.slice(i, i + CHUNK), loupeEdge, true);
@@ -2344,7 +2479,7 @@
       const all = done >= order.length;
       activity.finish("prepare", {
         state: all ? "done" : "cancelled",
-        label: all ? `Previews ready for ${basename(dir) || dir}` : `Building previews for ${basename(dir) || dir}`,
+        label: all ? `Previews ready for ${what}` : `Building previews for ${what}`,
         detail: all ? `${order.length.toLocaleString()} items` : `${done.toLocaleString()} of ${order.length.toLocaleString()} built`,
       });
     }
@@ -2829,6 +2964,17 @@
     });
   }
 
+  function renameCameraPrompt(name: string) {
+    const own = origins.ownName(name);
+    openAsk({
+      title: "Name this camera",
+      body: own ? `The files call it ${own}. Type that again to undo.` : `“${name}” is what the files call it. Give two cameras the same name to list them as one.`,
+      input: { value: name },
+      confirmLabel: "Save",
+      onconfirm: (to) => origins.rename(name, to),
+    });
+  }
+
   function deleteEventPrompt(ev: EventInfo) {
     openAsk({
       title: `Delete the event “${ev.name}”?`,
@@ -3240,7 +3386,10 @@
       { label: "Reject", icon: "✕", keys: "X", on: allReject, action: () => flag("reject") },
       { separator: true },
       ...(videos
-        ? [{ label: stills ? `Add the ${videos === 1 ? "video" : `${videos} videos`} to Edit` : "Add to Edit", icon: "✎", keys: "E", action: () => void openEditWindow("append") } as MenuEntry]
+        ? [
+            { label: openFilm.now ? `Add ${stills ? `the ${videos === 1 ? "video" : `${videos} videos`} ` : ""}to “${openFilm.now.name}”` : stills ? `Edit the ${videos === 1 ? "video" : `${videos} videos`}` : "Edit", icon: "✎", keys: "E", action: () => void toEdit() } as MenuEntry,
+            ...(openFilm.now ? [{ label: "Start a new film with " + (videos === 1 ? "it" : "them"), icon: "✦", keys: `${isMac ? "⇧" : "Shift+"}E`, action: () => void toEdit(true) } as MenuEntry] : []),
+          ]
         : []),
       ...(videos >= 2 ? [{ label: "Merge into one video…", icon: "⧉", action: openMerge } as MenuEntry] : []),
       ...(videos ? [{ label: "Make a reel to music…", icon: "♫", action: () => void openReel() } as MenuEntry] : []),
@@ -3256,6 +3405,7 @@
           ]
         : []),
       { separator: true },
+      ...(videos ? [{ label: "Copy, to paste in Edit", icon: "⧉", keys: `${MOD}C`, action: () => void copyClips() } as MenuEntry] : []),
       { label: "Cut, to move to another folder", icon: "✂", keys: `${MOD}X`, action: cutSelection },
       { label: ctx.kind === "video" ? "Open in the default player" : "Open in the default app", icon: "▶", action: () => api.openExternal(ctx.path) },
       { label: REVEAL, icon: "⤴", action: () => api.reveal(ctx.path) },
@@ -3302,8 +3452,8 @@
   async function refreshFolderPath(path: string) {
     await api.clearFolderCounts();
     countsGen++;
-    if (currentDir && samePath(path, currentDir)) {
-      await openFolder(path, { selectPath: active?.path ?? null, selectIndex: activeIndex });
+    if (currentDir && openDirs.some((d) => samePath(d, path))) {
+      await openFolder(currentDir, { selectPath: active?.path ?? null, selectIndex: activeIndex });
     }
   }
 
@@ -3364,14 +3514,16 @@
   }
 
   function folderMenuEntries(path: string, missingHere: string[] | null): MenuEntry[] {
-    const isOpen = currentDir ? samePath(path, currentDir) : false;
+    const isOpen = openDirs.some((d) => samePath(d, path));
     const pinned = !!settings.s.pinned?.some((p) => samePath(p, path));
     const cut = cutPaths.length;
     return [
-      ...(isOpen ? [] : [{ label: "Open", icon: "📁", action: () => openFolder(path) } as MenuEntry]),
+      ...(isOpen && !several ? [] : [{ label: several ? "Open only this one" : "Open", icon: "📁", action: () => pickFolder(path) } as MenuEntry]),
+      ...(isOpen && several ? [{ label: "Leave out of what's shown", icon: "−", keys: `${MOD}click`, action: () => openFolders(toggleFolder(openDirs, path), "") } as MenuEntry] : []),
+      ...(!isOpen && currentDir && !inTrashFolder && samePath(rootForDir(path), rootForDir(currentDir)) ? [{ label: "Show together with what's open", icon: "＋", keys: `${MOD}click`, action: () => openFolders([...openDirs, path], path) } as MenuEntry] : []),
       { label: "Refresh", icon: "↻", action: () => refreshFolderPath(path) },
       { separator: true },
-      ...(cut ? [{ label: `Move ${cut} file${cut === 1 ? "" : "s"} here`, icon: "⇥", keys: isOpen ? `${MOD}V` : undefined, action: () => movePathsTo(cutPaths, path) } as MenuEntry] : []),
+      ...(cut ? [{ label: `Move ${cut} file${cut === 1 ? "" : "s"} here`, icon: "⇥", keys: isOpen && !several ? `${MOD}V` : undefined, action: () => movePathsTo(cutPaths, path) } as MenuEntry] : []),
       { label: cut ? `New subfolder for ${cut === 1 ? "it" : "them"}…` : "New subfolder…", icon: "＋", action: () => newSubfolderPrompt(path) },
       { separator: true },
       pinned
@@ -3384,7 +3536,7 @@
         icon: "⚡",
         disabled: preparing,
         action: async () => {
-          if (!isOpen) await openFolder(path);
+          if (!isOpen || several) await openFolder(path, { dirs: [path] });
           void prepareFolder();
         },
       },
@@ -3613,7 +3765,7 @@
   }
   async function runExport(ts: MediaItem[], dest: string) {
     if (!(await exportPhotos(ts, { place: "folder", folder: dest }, "export"))) return;
-    if (currentDir && (samePath(dest, currentDir) || (settings.s.includeSub && isUnder(dest, currentDir)))) {
+    if (currentDir && shownIn(openDirs, dest, settings.s.includeSub)) {
       await refreshAfterMediaOutput(active?.path ?? null);
     }
     // Show the result where the files are: open the destination folder.
@@ -3656,7 +3808,7 @@
   async function openTrash() {
     const dir = libInfo?.recycle;
     if (!dir || inTrashFolder) return;
-    if (currentDir) trashReturn = { dir: currentDir, selectPath: active?.path ?? null };
+    if (currentDir) trashReturn = { dir: currentDir, dirs: openDirs, selectPath: active?.path ?? null };
     await openFolder(dir);
   }
 
@@ -3664,10 +3816,10 @@
     const back = trashReturn;
     trashReturn = null;
     const dir = back?.dir ?? libInfo?.root ?? null;
-    if (dir) await openFolder(dir, { selectPath: back?.selectPath ?? null });
+    if (dir) await openFolder(dir, { selectPath: back?.selectPath ?? null, dirs: back?.dirs });
   }
 
-  let trashBackLabel = $derived(trashReturn ? basename(trashReturn.dir) || trashReturn.dir : libInfo ? driveLabelOf(libInfo.root) : "library");
+  let trashBackLabel = $derived(trashReturn ? (trashReturn.dirs.length > 1 ? `${trashReturn.dirs.length} folders` : basename(trashReturn.dir) || trashReturn.dir) : libInfo ? driveLabelOf(libInfo.root) : "library");
   let trashBytes = $derived(inTrashFolder ? items.reduce((n, i) => n + i.size, 0) : 0);
 
   function driveLabelOf(root: string): string {
@@ -3836,6 +3988,12 @@
       e.preventDefault();
       return;
     }
+    // Ctrl+Tab: over to Edit; the same key there comes back.
+    if (e.key === "Tab" && e.ctrlKey) {
+      void openFilm.go().catch(editFailed);
+      e.preventDefault();
+      return;
+    }
     if (inTrashFolder) {
       // ⌘[ / Alt+← is Back everywhere on a Mac and in Explorer.
       if (((e.metaKey || e.ctrlKey) && e.key === "[") || (e.altKey && e.key === "ArrowLeft")) {
@@ -3863,10 +4021,10 @@
       e.preventDefault();
       return;
     }
-    // E: add the selected videos (with their marked in/out ranges) to the
-    // Edit timeline, opening the window if it isn't.
+    // E: the selected videos (with their marked in/out ranges) into the open
+    // film, or a new one. Shift+E always starts a new one.
     if (k === "e" && !e.ctrlKey && !e.metaKey && !e.altKey && !inTrashFolder) {
-      void openEditWindow("append");
+      if (!e.repeat) void toEdit(e.shiftKey);
       e.preventDefault();
       return;
     }
@@ -4235,6 +4393,7 @@
           {/if}
         </span>
         <span class="tr">
+          {#if origins.sign(item.path)}<span class="chp gcopy" title="From Google Photos, usually compressed">{@html glyphSvg("☁", 13)}</span>{/if}
           {#if derivativeBadge(item.name)}<span class="chp deriv" title="Exported by FoxCull ({derivativeBadge(item.name)})">{derivativeBadge(item.name)}</span>{/if}
           {#if item.missing}<span class="gonemark" title="File not found — right-click to relink">?</span>{/if}
           {#if item.label}<span class="lbl-dot" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
@@ -4243,6 +4402,7 @@
           {#if item.rating > 0}<span class="chp stars"><span class="all">{"★".repeat(item.rating)}</span><span class="few">★ {item.rating}</span></span>{/if}
         </span>
         <span class="br">
+          {#if openFilm.has(item.path)}<span class="chp filmdot" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
           {#if item.ranges?.length}<span class="chp cutdot" title={`${item.ranges.length} in/out range${item.ranges.length === 1 ? "" : "s"} marked: ${item.ranges.length === 1 ? "it goes" : "they go"} to Edit as ${item.ranges.length === 1 ? "a segment" : "separate segments"}`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
           {#if item.events.length}<span class="chp evtdot" title={`Event: ${item.events.join(", ")}`}>✦</span>{/if}
           {#if item.tags.length}
@@ -4296,6 +4456,7 @@
         {#if isCollapsedRepresentative(item, rel)}<span class="s-count">{rel.count}</span>{/if}
       {/if}
       {#if item.label}<span class="s-lbl" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
+      {#if openFilm.has(item.path)}<span class="chp filmdot s-film" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
       {#if item.rating > 0}<span class="s-stars">{"★".repeat(item.rating)}</span>{/if}
       {#if item.flag === "reject"}<span class="s-x">✕</span>{/if}
       {#if item.flag === "pick"}<span class="s-pick">✓</span>{/if}
@@ -4354,7 +4515,7 @@
         <div class="sbHead">Drives</div>
         {#if drives.length}
           {#each drives as d (d.path)}
-            <TreeNode node={d} {currentDir} onselect={openFolder} onmove={(dest, copy) => movePathsTo(draggingPaths, dest, copy)} onfoldercontext={openFolderContextMenu} {countsGen} {treeGen} {revealPath} />
+            <TreeNode node={d} {currentDir} {openDirs} onselect={pickFolder} onmove={(dest, copy) => movePathsTo(draggingPaths, dest, copy)} onfoldercontext={openFolderContextMenu} {countsGen} {treeGen} {revealPath} />
           {/each}
         {:else}
           <p class="hint">No drives detected.</p>
@@ -4362,7 +4523,7 @@
         {#if settings.s.pinned?.length}
           <div class="sbHead">Pinned</div>
           {#each settings.s.pinned as p (p)}
-            <button class="sbItem" class:on={!!currentDir && samePath(p, currentDir)} onclick={() => openFolder(p)} oncontextmenu={(e) => openFolderContextMenu(e, p)} title={p}>
+            <button class="sbItem" class:on={openDirs.some((d) => samePath(d, p))} onclick={(e) => pickFolder(p, e)} oncontextmenu={(e) => openFolderContextMenu(e, p)} title={p}>
               <svg class="sbIco" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
               <span class="sbName">{basename(p) || p}</span>
             </button>
@@ -4370,10 +4531,10 @@
         {/if}
         {#if currentDir && !inTrashFolder}
           <div class="sbHead">Review</div>
-          <button class="sbItem" class:on={flagFilter === "pick"} onclick={() => (flagFilter = flagFilter === "pick" ? "all" : "pick")} title="Show only the picks in this folder">
+          <button class="sbItem" class:on={flagFilter === "pick"} onclick={() => (flagFilter = flagFilter === "pick" ? "all" : "pick")} title="Show only the picks here">
             <i class="sbDot" style="background:var(--pick)"></i><span class="sbName">Picks</span><em>{pickCount}</em>
           </button>
-          <button class="sbItem" class:on={flagFilter === "reject"} onclick={() => (flagFilter = flagFilter === "reject" ? "all" : "reject")} title="Show only the rejects in this folder">
+          <button class="sbItem" class:on={flagFilter === "reject"} onclick={() => (flagFilter = flagFilter === "reject" ? "all" : "reject")} title="Show only the rejects here">
             <i class="sbDot" style="background:var(--reject)"></i><span class="sbName">Rejected</span><em>{rejectedCount}</em>
           </button>
           <button class="sbItem" class:on={flagFilter === "unflagged"} onclick={() => (flagFilter = flagFilter === "unflagged" ? "all" : "unflagged")} title="Show only what you haven't picked or rejected yet">
@@ -4462,6 +4623,12 @@
     <div class="bar" data-tauri-drag-region>
       {@render viewModes()}
 
+      {#if several}
+        <button class="chip foldersChip" onclick={openFoldersMenu} title={`${openDirs.join("\n")}\n\n${MOD}click a folder to add it or leave it out`} aria-haspopup="menu">
+          {@html glyphSvg("📁", 14)}<span>{openLabel}</span>
+        </button>
+      {/if}
+
       <span class="div"></span>
 
       <!-- sort + grouping + stack display -->
@@ -4483,6 +4650,7 @@
                 <option value="date">Modified</option>
                 <option value="capture">Capture date</option>
                 <option value="type">Type</option>
+                <option value="camera">Camera</option>
                 <option value="size">Size</option>
               </select>
               <button
@@ -4499,6 +4667,7 @@
                 <option value="none">No groups</option>
                 <option value="folder">Folder</option>
                 <option value="type">Type</option>
+                <option value="camera">Camera</option>
                 <option value="year">Year</option>
                 <option value="month">Month</option>
                 <option value="week">Week</option>
@@ -4511,6 +4680,7 @@
                 <option value="none">None</option>
                 <option value="folder">Folder</option>
                 <option value="type">Type</option>
+                <option value="camera">Camera</option>
                 <option value="year">Year</option>
                 <option value="month">Month</option>
                 <option value="week">Week</option>
@@ -4614,6 +4784,7 @@
                 </button>
               </div>
             </div>
+            <OriginFilters onrename={renameCameraPrompt} />
             {#if allTags.length}
               <div class="fm-row col">
                 <span class="fm-lbl">Tag</span>
@@ -4741,11 +4912,12 @@
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="13" height="10" rx="1.6"/><path d="M8.5 14.5V18M5 18h7"/><rect x="17.5" y="9" width="4.5" height="9" rx="1"/></svg>
         </button>
-        <!-- Edit is its own window now (2026-10-04): this opens it beside the
-             library, bringing the selected videos if its timeline is empty. -->
-        <button class="btn sm editWinBtn" onclick={() => void openEditWindow("seed")} title="Open the Edit window (videos you select here go on its timeline: E adds them, or drag them across)">
+        <!-- Edit is its own window (2026-10-04). With a film open, the chip goes
+             to it and this button adds to it. -->
+        <FilmChip onerror={editFailed} />
+        <button class="btn sm editWinBtn" onclick={() => void toEdit()} title={openFilm.now ? `Add the selected videos to “${openFilm.now.name}” (E). ${isMac ? "⇧" : "Shift+"}E starts a new film with them.` : "Edit the selected videos in a film (E)"}>
           <svg class="btn-ico" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg>
-          <span class="actionText">Edit</span>
+          <span class="actionText">{openFilm.now ? "Add to film" : "Edit"}</span>
         </button>
         {@render gearButton()}
       </div>
@@ -4759,7 +4931,7 @@
         onfilmstrip={setFilmstripDock}
         onstacks={(m) => (m === "expanded" ? setRelatedMode("expanded") : collapseAllRelated())}
         foldableCount={relatedHiddenCount}
-        {currentDir}
+        currentDir={several ? openLabel : currentDir}
         folderCount={inTrashFolder ? 0 : baseView.filter((i) => !i.missing).length}
         {preparing}
         onprepare={() => void prepareFolder()}
@@ -4800,6 +4972,11 @@
             <div class="kbRow"><span class="keys"><kbd>I</kbd></span><span>Info overlay</span></div>
             <div class="kbRow"><span class="keys"><kbd>B</kbd></span><span>Hide / show the filmstrip</span></div>
             <div class="kbRow"><span class="keys"><kbd>Tab</kbd></span><span>Hide / show the sidebar (Focus)</span></div>
+            <div class="kbGroup">Edit</div>
+            <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Selected videos into the open film, or a new one</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Start a new film with them</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>C</kbd></span><span>Copy videos, to paste on the timeline</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Tab</kbd></span><span>Library ⇄ Edit</span></div>
             <div class="kbGroup">Files</div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>X</kbd> <kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>V</kbd></span><span>Move files (cut → paste in folder)</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>A</kbd></span><span>Select all (filtered)</span></div>
@@ -4845,6 +5022,7 @@
       </div>
     {/if}
 
+    <FilmSaid onerror={editFailed} />
     {#if undoToast}
       <div class="undoToast" aria-live="polite">{undoToast}</div>
     {/if}
@@ -4985,7 +5163,7 @@
                that the folder tree still works — the freeze that wasn't a
                freeze was mostly a communication failure. -->
           <div class="welcome scanning">
-            <p class="scanTitle">Scanning {currentDir ? basename(currentDir) : ""}…</p>
+            <p class="scanTitle">Scanning {openLabel}…</p>
             {#if activity.jobs["scan-folder"]?.state === "running"}
               <p class="scanCount">{activity.jobs["scan-folder"].label}</p>
               <p class="scanHint">Big folder. You can pick a different folder on the left at any time — this scan will be dropped.</p>
@@ -5035,6 +5213,8 @@
           <Loupe
             item={active}
             showInfo={showInfoOverlay}
+            origin={active && showInfoOverlay ? origins.info(active) : null}
+            onshow={showOther}
             onchanged={refreshAfterMediaOutput}
             ontransport={onLoupeTransport}
             casting={!!castDevice}
@@ -5825,6 +6005,7 @@
      stars, colour. Standard: length and stacks too; segments, events and
      tags appear on hover or selection. Everything: all of it, always. */
   .app[data-badges="minimal"] .cell .br,
+  .app[data-badges="minimal"] .cell .gcopy,
   .app[data-badges="minimal"] .cell .tl .chp { display: none; }
   .cell .br > *,
   .cell .rel-role { transition: opacity var(--dur-fast) ease; }
@@ -5969,8 +6150,11 @@
   .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
   .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }
   .chp.deriv { background: color-mix(in srgb, var(--accent) 88%, #000); color: var(--accent-on); letter-spacing: 0.03em; }
-  .chp.tagdot { padding: 0 4px; }
-  .chp.tagdot svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linejoin: round; }
+  .chp.gcopy { padding: 0 4px; opacity: 0.85; }
+  .chp.tagdot, .chp.filmdot { padding: 0 4px; }
+  .chp.filmdot { background: var(--accent); color: var(--accent-on); }
+  .s-film { position: absolute; top: 3px; left: 50%; transform: translateX(-50%); }
+  .chp.tagdot svg, .chp.filmdot svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linejoin: round; }
   .fl { flex: 0 0 auto; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: 800; line-height: 1; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28); }
   .fl.pick { background: #1f9d63; }
   .fl.x { background: #d8434f; }
@@ -6258,6 +6442,15 @@
 
   /* ── 2026-10 redesign: library pieces (audit L1, L3, L5) ─────────────── */
   /* Active filters as removable chips beside Filters. */
+  .chip.foldersChip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--text);
+    box-shadow: none;
+  }
   .fChips { display: flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
   .fChip {
     display: inline-flex;

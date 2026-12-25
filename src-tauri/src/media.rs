@@ -58,7 +58,7 @@ pub const RAW_HEAD: u64 = 512 * 1024;
 /// A file's EXIF block. The library reads a TIFF-based RAW to its very end to
 /// parse the first few hundred bytes, which is 25 MB for a date; so those get
 /// only the head, and the rest of the file only if that didn't parse.
-fn read_exif(path: &Path) -> Option<exif::Exif> {
+pub(crate) fn read_exif(path: &Path) -> Option<exif::Exif> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     if classify(path) == Kind::Raw {
@@ -111,7 +111,7 @@ pub fn capture_date(path: &Path) -> Option<i64> {
 }
 
 /// Parse an EXIF datetime string ("YYYY:MM:DD HH:MM:SS") to a Unix timestamp.
-pub fn parse_exif_datetime(b: &[u8]) -> Option<i64> {
+pub(crate) fn parse_exif_datetime(b: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(b).ok()?.trim();
     if s.len() < 19 {
         return None;

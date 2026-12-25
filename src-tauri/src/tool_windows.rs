@@ -39,15 +39,20 @@ fn spec(kind: &str) -> Option<(&'static str, &'static str, f64, f64, f64, f64)> 
 /// unanswered. It shipped that way from nightly.3 to .13 because these windows
 /// were built and tested on a Mac, where it works (measured 2026-12-23).
 #[tauri::command]
-pub async fn open_tool_window(app: AppHandle, kind: String, payload: Option<String>) -> Result<(), String> {
+pub async fn open_tool_window(app: AppHandle, kind: String, payload: Option<String>, quiet: Option<bool>) -> Result<(), String> {
     let (label, title, w, h, min_w, min_h) = spec(&kind).ok_or_else(|| format!("unknown window {kind}"))?;
     if let Some(p) = payload {
         INBOX.lock().entry(label.to_string()).or_default().push(p);
     }
     if let Some(win) = app.get_webview_window(label) {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        // `quiet`: hand it over and stay where you are (choosing clips one after
+        // another in the library).
+        if !quiet.unwrap_or(false) {
+            crate::edit_screens::rescue(&win);
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
     } else {
         let mut b = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("index.html".into()))
             .title(title)
@@ -75,7 +80,9 @@ pub async fn open_tool_window(app: AppHandle, kind: String, payload: Option<Stri
         // On the library's screen, and larger where that screen is: left to
         // Windows it opened at laptop size on the primary screen, even with
         // the library on the 4K one.
-        if let Some(m) = app.get_webview_window("main").and_then(|m| m.current_monitor().ok().flatten()) {
+        if label == crate::edit_screens::LABEL {
+            crate::edit_screens::place(&app, &win);
+        } else if let Some(m) = app.get_webview_window("main").and_then(|m| m.current_monitor().ok().flatten()) {
             crate::window_state::apply(&win, &crate::window_state::centred(&m, 0.72, (w, h)));
         }
         let _ = win.show();
@@ -85,15 +92,16 @@ pub async fn open_tool_window(app: AppHandle, kind: String, payload: Option<Stri
     Ok(())
 }
 
-/// "Show in library" from a tool window: bring the library forward and have
-/// it open that clip's folder with the clip selected.
+/// "Show in library" from a tool window: bring the library forward and, given
+/// a clip, have it open that clip's folder with the clip selected.
 #[tauri::command]
-pub fn show_in_library(app: AppHandle, path: String) -> Result<(), String> {
+pub fn show_in_library(app: AppHandle, path: Option<String>) -> Result<(), String> {
     let main = app.get_webview_window("main").ok_or("the library window is closed")?;
+    crate::edit_screens::rescue(&main);
     let _ = main.unminimize();
     let _ = main.show();
     let _ = main.set_focus();
-    app.emit_to("main", "library-reveal", path).map_err(|e| e.to_string())
+    path.map_or(Ok(()), |p| app.emit_to("main", "library-reveal", p)).map_err(|e| e.to_string())
 }
 
 /// Everything queued for this window since it last looked, oldest first.
@@ -161,6 +169,9 @@ static STASH: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex:
 
 #[tauri::command]
 pub fn stash_set(key: String, value: Option<String>) {
+    if key == "clips" {
+        crate::clipboard::copied_here();
+    }
     let mut s = STASH.lock();
     match value {
         Some(v) => {

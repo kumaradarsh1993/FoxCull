@@ -12,6 +12,8 @@
     edit,
     probes,
     reading,
+    title,
+    behind,
     onclose,
     onexport,
   }: {
@@ -19,6 +21,10 @@
     probes: Record<string, MediaProbe>;
     /** Some files haven't been read yet. */
     reading: boolean;
+    /** The film's name, when the owner gave it one. */
+    title: string | null;
+    /** Exports that go before this one. */
+    behind: number;
     onclose: () => void;
     onexport: (r: EditExportRequest, p: Plan, keepHdr: boolean) => void;
   } = $props();
@@ -48,7 +54,7 @@
   let c = $state<Choices>(fill(saved.purpose && saved.purpose in PURPOSES ? saved.purpose : edit.shape === "original" ? "best" : "instagram"));
   let p = $derived(plan(edit, probes, c));
   let named = $state<string | null>(null);
-  let name = $derived(named ?? suggestName(edit, c.purpose));
+  let name = $derived(named ?? title ?? suggestName(edit, c.purpose));
   let folder = $state<string | null>(null);
   let first = $derived(edit.clips[0]?.path ?? "");
   let home = $derived(folder ?? first.replace(/[\\/][^\\/]*$/, ""));
@@ -158,7 +164,7 @@
     <footer>
       <div class="sum">
         {#if reading}<strong>Reading the clips…</strong>
-        {:else if p.reasons.length}<strong>About {time(p.takes)}</strong><span>Re-encoded because of {list(p.reasons)}.</span>
+        {:else if p.reasons.length}<strong>About {time(p.takes)}{behind ? `, after the ${behind === 1 ? "one" : behind} before it` : ""}</strong><span>Re-encoded because of {list(p.reasons)}.</span>
         {:else}<strong>An exact copy, in a moment</strong><span>Nothing is re-encoded. {edit.clips.some((x) => x.inS > 0.05) ? "Each cut can start up to a second early, at the nearest full frame." : ""}</span>{/if}
       </div>
       <button class="soft" onclick={onclose}>Cancel</button>
