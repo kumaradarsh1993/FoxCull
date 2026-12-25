@@ -1,6 +1,6 @@
 # Films that keep themselves, copy and paste into Edit, and exports that queue
 
-Commit `f28505a`. The player, the timeline and the film model of 23 December stay as they
+Nightly `v1.5.2-nightly.29`, commits `f28505a` and `0cbe09e`. The player, the timeline and the film model of 23 December stay as they
 were; this is about getting clips in, keeping the work, and getting films out.
 
 ## Intent
@@ -49,11 +49,8 @@ want them, leave at any moment and find everything as it was.
 - `edit_export` no longer returns the finished file; it comes as the event `export-ended`.
   `cancel_edit_export` is gone (`export_stop`).
 - The old film stays in local storage, so an older build still finds it.
-- **Known fault:** a film does not follow a file that the library moves, because the move
-  reports Windows' long form of the path. The clip shows "File not found", and "Find it"
-  repairs it. The fix is written and comes with the next Edit commit.
-- **Known fault, older than this:** a clip whose filmstrip is made for the first time shows
-  an empty strip until the film is opened again. Fixed in the next commit too.
+- Films follow files the library moves, and a clip's first filmstrip shows at once (`0cbe09e`,
+  same nightly). The path rewrite has a unit test; the move itself wasn't retried in the app.
 - Photos are left out of a film, with a message. They come next.
 
 ## Verification
@@ -66,3 +63,5 @@ want them, leave at any moment and find everything as it was.
   folder gone, clip gone before and half way, Edit closed half way, quit half way.
 - Not tried: the menu entries, two real screens (unit tests only), macOS, finding a moved file through a
   catalog, exports with NVENC (they ran on the processor).
+- After merging with several open folders, in the real app: two clips chosen across the list,
+  `E`, duplicate, Undo, and a 9:16 export of 22 s that came out whole.
