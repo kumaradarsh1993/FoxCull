@@ -13,8 +13,8 @@ for the phone or a reel. Nothing here cuts or deletes a source.
   can't be played is skipped, and a line says so. This replaces Glimpse (Ctrl+Space does the same).
   Settings: "Skim starts at".
 - **M grabs 4 seconds** around what you see, playing or skimming. The part lights up on the strip.
-  M inside a part makes it longer, Shift+M takes a second off its end, and its edges can be
-  dragged. Settings: "M grabs", 1 to 15 seconds.
+  M inside a part makes it longer (by a second when it covers all of that already), Shift+M takes
+  a second off its end, and its edges can be dragged. Settings: "M grabs", 1 to 15 seconds.
 - **Every part has its own stars and reject.** After M, or a click on a part, a label shows "Part 2".
   While it is there, 1–5, `, X and U mean that part. It goes by itself after 6 seconds, or with Esc.
   Rejecting a part never touches its video. Rejected parts stay out of Export, Merge, Reel and Edit.

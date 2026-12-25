@@ -225,8 +225,9 @@ const part = (i: number) => `Part ${i + 1}`;
 const secs = (n: number) => `${Number(n.toFixed(1))} s`;
 
 /** M at time `t`: `len` seconds around it. In a segment, or touching one, that
- *  one gets longer instead; it stops at its neighbours, and a reject on it goes
- *  (it was wanted after all). `last` in the answer is the segment meant. */
+ *  one gets longer instead, by a second at its end when it covers all of that
+ *  already; it stops at its neighbours, and a reject on it goes (it was wanted
+ *  after all). `last` in the answer is the segment meant. */
 export function grab(st: MarkState, t: number, len: number, dur: number, fps = 0): MarkResult {
   const end = dur > 0 ? dur : Infinity;
   t = Math.max(0, Math.min(t, end));
@@ -252,14 +253,14 @@ export function grab(st: MarkState, t: number, len: number, dur: number, fps = 0
   }
   const s = segs[hit];
   const was = { ...s };
+  const most = hit < segs.length - 1 ? segs[hit + 1].in_s : end;
   s.in_s = Math.max(Math.min(s.in_s, a), hit > 0 ? segs[hit - 1].out_s : 0);
-  s.out_s = Math.min(Math.max(s.out_s, b), hit < segs.length - 1 ? segs[hit + 1].in_s : end);
+  s.out_s = Math.min(Math.max(s.out_s, b), most);
   delete s.reject;
-  const longer = s.out_s - s.in_s - (was.out_s - was.in_s);
-  if (longer < 0.001) {
-    if (was.reject) return { state: { segments: segs, open: st.open, last: hit }, note: `${part(hit)} is kept again`, changed: true };
-    return { state: { ...st, last: hit }, note: `${part(hit)} has this already`, changed: false };
-  }
+  const longer = () => s.out_s - s.in_s - (was.out_s - was.in_s) > 0.001;
+  if (!longer() && was.reject) return { state: { segments: segs, open: st.open, last: hit }, note: `${part(hit)} is kept again`, changed: true };
+  if (!longer()) s.out_s = Math.min(s.out_s + 1, most);
+  if (!longer()) return { state: { ...st, last: hit }, note: `${part(hit)} can't get longer: ${most === end ? "the video ends there" : "the next part begins there"}`, changed: false };
   return { state: { segments: segs, open: openLeft(s), last: hit }, note: `${part(hit)} is ${secs(s.out_s - s.in_s)} now`, changed: true };
 }
 

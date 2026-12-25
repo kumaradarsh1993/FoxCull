@@ -1210,9 +1210,10 @@
     const moved = JSON.stringify(was) !== JSON.stringify(want);
     if (!moved && before.open === marks.open) return;
     cuts = want;
-    if (moved) void saves.put("segments", [path], [want], [was], () => api.setVideoSegments(path, want));
     rememberOpen(path, marks.open);
+    // First the step, then the save: one that can't be saved takes it back again.
     oncuts({ path, label, before, after: { segments: want, open: marks.open }, run });
+    if (moved) void saves.put("segments", [path], [want], [was], () => api.setVideoSegments(path, want));
     reportRanges();
   }
   function markInHere() {

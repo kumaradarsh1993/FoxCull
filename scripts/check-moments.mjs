@@ -46,9 +46,20 @@ press(99.5);
 assert.equal(at(st).split(" ").pop(), "97.5-100", "and at the end");
 assert.equal(grab(emptyMarks(), 0.02, 4, 0.04).changed, false, "a video too short for a part");
 {
-  const r = grab({ segments: [{ in_s: 0, out_s: 20 }], open: null, last: null }, 10, 4, 100);
-  assert.equal(r.changed, false);
-  assert.match(r.note, /already/);
+  // It has all of that already: a second more, the opposite of Shift+M.
+  const at20 = (dur, next = []) => grab({ segments: [{ in_s: 0, out_s: 20 }, ...next], open: null, last: null }, 10, 4, dur);
+  assert.equal(at(at20(100).state), "0-21");
+  assert.equal(at(at20(20.4).state), "0-20.4", "no further than the video");
+  assert.match(at20(20).note, /the video ends there/);
+  assert.equal(at20(20).changed, false);
+  assert.match(at20(100, [{ in_s: 20, out_s: 22 }]).note, /the next part begins there/);
+  // The very first and the very last picture.
+  const first = grab(emptyMarks(), 0, 4, 100).state;
+  assert.equal(at(first), "0-2");
+  assert.equal(at(grab(first, 0, 4, 100).state), "0-3");
+  const last = grab(emptyMarks(), 100, 4, 100).state;
+  assert.equal(at(last), "98-100");
+  assert.equal(grab(last, 100, 4, 100).changed, false);
 }
 {
   // An in that waits for its out isn't swallowed by a part that covers it.

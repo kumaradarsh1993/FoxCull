@@ -2551,7 +2551,12 @@
   saves.tookBack = (to) => {
     // Edits that didn't come about are no steps to take back either.
     const back = new Map(to.filter((s) => s.field === "develop").map((s) => [s.path, JSON.stringify(s.value ?? null)]));
-    const lost = (e: UndoEntry) => e.kind === "develop" && Object.entries(e.after).some(([p, d]) => back.has(p) && back.get(p) !== JSON.stringify(d ?? null));
+    const parts = new Map(to.filter((s) => s.field === "segments").map((s) => [s.path, s.value as VideoSegment[]]));
+    // Also for a video that isn't open in Focus.
+    for (const it of parts.size ? items : []) if (parts.has(it.path)) it.ranges = parts.get(it.path)!.map((s) => ({ ...s }));
+    const lost = (e: UndoEntry) =>
+      (e.kind === "develop" && Object.entries(e.after).some(([p, d]) => back.has(p) && back.get(p) !== JSON.stringify(d ?? null))) ||
+      (e.kind === "cuts" && parts.has(e.path) && JSON.stringify(parts.get(e.path)) !== JSON.stringify(e.after.segments));
     while (undoStack.length && lost(undoStack[undoStack.length - 1])) undoStack = undoStack.slice(0, -1);
   };
   saves.show = (to) => {
@@ -4302,8 +4307,9 @@
       if (!e.repeat) {
         if (k === "n") void skimHere(e.shiftKey);
         else if (!player) showUndoToast("M grabs a part of the video you're watching. Enter opens it, N runs through it");
+        else if (noMarks()) void 0; // said over the photos
         else if (e.shiftKey) player.shortenPart();
-        else if (!noMarks()) player.grabHere();
+        else player.grabHere();
       }
       e.preventDefault();
       return;

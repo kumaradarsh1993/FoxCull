@@ -275,6 +275,8 @@ fn many(n: usize) -> String {
     if n == 1 { "1 clip".into() } else { format!("{n} clips") }
 }
 
+const WHY_EARLY: &str = "As filmed, a clip can only start where the camera saved a full picture.";
+
 #[derive(Default)]
 struct Report {
     made: usize,
@@ -303,10 +305,10 @@ impl Report {
         }
         let detail = match self.early.as_slice() {
             [] => fmt_bytes(self.bytes),
-            [(name, by)] => format!("{} · {name} begins {by:.1} s early: as filmed, a cut can only start at a full picture", fmt_bytes(self.bytes)),
+            [(name, by)] => format!("{} · {name} begins {by:.1} s early. {WHY_EARLY}", fmt_bytes(self.bytes)),
             many => {
                 let most = many.iter().map(|e| e.1).fold(0.0, f64::max);
-                format!("{} · {} begin up to {most:.1} s early: as filmed, a cut can only start at a full picture", fmt_bytes(self.bytes), many.len())
+                format!("{} · {} of them begin up to {most:.1} s early. {WHY_EARLY}", fmt_bytes(self.bytes), many.len())
             }
         };
         ("done", saved, Some(detail))
@@ -465,10 +467,18 @@ fn name_of(p: &Path) -> String {
 /// The part's own bytes, from the full picture at or before its start.
 fn as_filmed(ffmpeg: &Path, src: &Source, a: f64, b: f64, dest: &Path, watch: &ExportWatch) -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-v", "error", "-ss", &format!("{a:.3}"), "-i"]).arg(&src.path);
+    cmd.args(["-v", "error"]);
+    // Nothing is said about the ends of a whole video, so nothing is cut off it.
+    if a > 0.0005 {
+        cmd.args(["-ss", &format!("{a:.3}")]);
+    }
+    cmd.arg("-i").arg(&src.path);
+    if b < src.dur - 0.0005 {
+        cmd.args(["-t", &format!("{:.3}", b - a)]);
+    }
     // The picture and the sound. `V`: not the cover picture DJI puts in; and not
     // its flight data, which no other program can put into a file.
-    cmd.args(["-t", &format!("{:.3}", b - a), "-map", "0:V:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    cmd.args(["-map", "0:V:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero"]);
     if matches!(media::ext_lower(&src.path).as_str(), "mp4" | "mov" | "m4v") {
         cmd.args(["-movflags", "+faststart"]);
     }
