@@ -41,6 +41,10 @@ jobs:
         run: node scripts/check-grid-layout.mjs
       - name: Edit rules (3,000 random editing sessions)
         run: node scripts/check-edit-model.mjs
+      - name: Edit timeline rules (random sessions)
+        run: node scripts/check-edit-tracks.mjs 1000
+      - name: Edit catching and keys
+        run: node scripts/check-edit-snap.mjs
       - name: Camera names and Google copies
         run: node scripts/check-library.mjs
       - name: Stacks

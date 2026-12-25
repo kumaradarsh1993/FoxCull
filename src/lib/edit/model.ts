@@ -639,11 +639,11 @@ export function inARow(takes: Take[], t: number, track: number): Put[] {
   let at = q(Math.max(0, t));
   for (const { clip, sound } of takes) {
     const link = sound ? newId() : undefined;
-    const bare = { ...clip };
+    const bare = { ...clip, inS: q(clip.inS), outS: q(clip.outS) };
     delete bare.link;
     out.push({ kind: "video", track, item: { ...bare, start: at, ...(link ? { link } : {}) } });
-    if (sound) out.push({ kind: "audio", track, item: { ...sound, start: q(at + sound.inS - clip.inS), link } });
-    at = q(at + lengthOf(clip));
+    if (sound) out.push({ kind: "audio", track, item: { ...sound, inS: q(sound.inS), outS: q(sound.outS), start: q(at + q(sound.inS) - bare.inS), link } });
+    at = q(at + lengthOf(bare));
   }
   return out;
 }
@@ -812,7 +812,9 @@ export function slip(e: Edit, ids: Set<string>, by: number): { edit: Edit; by: n
   if (Math.abs(d) < EPS) return { edit: e, by: 0, stop };
   const go = new Set(all.map((c) => c.id));
   const fix = <T extends Piece>(c: T): T => (go.has(c.id) ? { ...c, inS: Math.max(0, q(c.inS + d)), outS: Math.min(c.duration, q(c.outS + d)) } : c);
-  return { edit: mapItems(e, fix, fix), by: d, stop };
+  // A song can't be out of step with a photo.
+  const song = (s: Sound): Sound => (go.has(s.id) && s.apart != null && pictureOf(e, s)?.still ? { ...fix(s), apart: q(s.apart - d) } : fix(s));
+  return { edit: mapItems(e, fix, song), by: d, stop };
 }
 
 const across = (c: Piece, t: number) => t > c.start + MIN_S - EPS && t < endOf(c) - MIN_S + EPS;

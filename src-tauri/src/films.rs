@@ -8,6 +8,8 @@
 //!   then renamed over it. A crash or a power cut leaves the old one or the new.
 //! - **The one before is kept** (`<id>.prev`, at least ten minutes older), and
 //!   is what opens should the film itself ever be unreadable.
+//! - **A film written by an older FoxCull is kept** as it was (`<id>.v3`), for
+//!   good, when this one first writes it in its own form.
 //! - **Deleting is a move** to `films/deleted`, emptied after 30 days.
 //! - **Files that move take their films along:** a move or a relink in the
 //!   library rewrites the paths here, and `film_find` looks for the rest.
@@ -84,6 +86,14 @@ fn write(d: &Path, id: &str, json: &str) -> Result<(), String> {
         if std::fs::copy(&now, &keep).is_ok() && std::fs::rename(&keep, &old).is_ok() {
             // A copy keeps the original's time; its age counts from now.
             let _ = filetime::set_file_mtime(&old, filetime::FileTime::now());
+        }
+    }
+    // Written in an older form until now: that one stays, for good.
+    let form = |v: &Value| v["v"].as_u64().unwrap_or(0);
+    if let (Some(before), Ok(next)) = (parse(&now), serde_json::from_str::<Value>(json)) {
+        let kept = d.join(format!("{id}.v{}", form(&before)));
+        if form(&before) < form(&next) && !kept.exists() {
+            std::fs::copy(&now, &kept).map_err(|e| e.to_string())?;
         }
     }
     write_whole(&now, json.as_bytes()).map_err(|e| e.to_string())
@@ -227,7 +237,7 @@ pub fn film_rename(state: State<'_, AppState>, id: String, name: String) -> Resu
 
 fn shift(from: &Path, to: &Path, id: &str) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for ext in ["prev", "jpg", "json"] {
+    for ext in ["prev", "jpg", "v2", "v3", "json"] {
         let (a, b) = (from.join(format!("{id}.{ext}")), to.join(format!("{id}.{ext}")));
         if a.exists() {
             std::fs::rename(&a, &b).map_err(|e| e.to_string())?;

@@ -4259,7 +4259,7 @@ mod merge_tests {
             .lines()
             .map(|l| {
                 let f: Vec<&str> = l.split('|').collect();
-                super::EditClip { path: f[0].into(), in_s: f[1].parse().unwrap(), out_s: f[2].parse().unwrap(), crop_x: 0.5, crop_y: 0.5, zoom: 1.0, adjustments: None, photo: None, picture: None }
+                super::EditClip { path: f[0].into(), in_s: f[1].parse().unwrap(), out_s: f[2].parse().unwrap(), crop_x: 0.5, crop_y: 0.5, zoom: 1.0, adjustments: None, photo: None, gap: false, picture: None }
             })
             .collect();
         let req = super::reel_edit_request(clips, song, start, Some(30), "standard".into(), dest, "Test reel".into());
@@ -4690,6 +4690,9 @@ pub struct EditClip {
     /// A photo instead of a video (film_photos.rs).
     #[serde(default)]
     pub photo: Option<crate::film_photos::EditPhoto>,
+    /// Nothing there: black from 0 to `out_s`. `path` is empty.
+    #[serde(default)]
+    pub gap: bool,
     /// The picture ffmpeg reads for it.
     #[serde(skip)]
     pub picture: Option<PathBuf>,
@@ -4907,7 +4910,7 @@ fn edit_requires_reencode(req: &EditExportRequest) -> bool {
         || !neutral_adjustments(&req.adjustments)
         || req.clips.iter().any(|c| c.adjustments.as_ref().is_some_and(|a| !neutral_adjustments(a)))
         || req.sounds.is_some()
-        || req.clips.iter().any(|c| c.photo.is_some())
+        || req.clips.iter().any(|c| c.photo.is_some() || c.gap)
         || req.music_path.as_ref().is_some_and(|p| !p.trim().is_empty())
         // An explicit fps target can't be stream-copied.
         || req.fps.is_some_and(|f| f > 0)
@@ -4923,11 +4926,13 @@ fn clip_duration(c: &EditClip) -> Result<f64, String> {
     Ok(c.out_s - c.in_s)
 }
 
+/// The first clip there is: it names the film and says where it goes.
+fn first_clip(req: &EditExportRequest) -> Result<&EditClip, String> {
+    req.clips.iter().find(|c| !c.gap).ok_or_else(|| "nothing to export".to_string())
+}
+
 fn default_edit_dest(req: &EditExportRequest) -> Result<PathBuf, String> {
-    let first = req
-        .clips
-        .first()
-        .ok_or_else(|| "nothing to export".to_string())?;
+    let first = first_clip(req)?;
     if let Some(d) = req.destination.as_ref().filter(|d| !d.trim().is_empty()) {
         return Ok(PathBuf::from(d));
     }
@@ -4938,10 +4943,7 @@ fn default_edit_dest(req: &EditExportRequest) -> Result<PathBuf, String> {
 }
 
 fn edit_output_path(req: &EditExportRequest, reencode: bool) -> Result<PathBuf, String> {
-    let first = req
-        .clips
-        .first()
-        .ok_or_else(|| "nothing to export".to_string())?;
+    let first = first_clip(req)?;
     let dest_dir = default_edit_dest(req)?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
     let stem = req
@@ -5402,7 +5404,9 @@ fn build_video_filter(
                 filters.push((*f).to_string());
             }
         }
-        if crop {
+        if clip.gap {
+            // It comes in at the right size already.
+        } else if crop {
             let x = clip.crop_x.clamp(0.0, 1.0);
             let y = clip.crop_y.clamp(0.0, 1.0);
             let zoom = clip.zoom.clamp(1.0, 4.0);
@@ -5436,7 +5440,7 @@ fn build_video_filter(
                 filters.push(format!("pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black"));
             }
         }
-        if !neutral_adjustments(a) {
+        if !clip.gap && !neutral_adjustments(a) {
             filters.push(eq_folded(a));
             if let Some(f) = warmth_filter(a.warmth) {
                 filters.push(f);
@@ -5502,7 +5506,7 @@ fn own_sounds(clips: &[EditClip]) -> Vec<EditSound> {
         .filter_map(|c| {
             let s = EditSound { path: c.path.clone(), in_s: c.in_s, out_s: c.out_s, at_s: at, volume: 1.0, fade_in_s: 0.0, fade_out_s: 0.0 };
             at += (c.out_s - c.in_s).max(0.0);
-            c.photo.is_none().then_some(s)
+            (c.photo.is_none() && !c.gap).then_some(s)
         })
         .collect()
 }
@@ -5528,8 +5532,10 @@ fn build_sound_filter(sounds: &[EditSound], first_input: usize, total_s: f64) ->
         ));
         labels.push_str(&format!("[s{k}]"));
     }
+    // A song over loud wind adds up to more than fits: held just under full
+    // scale, the way static/limiter.js does it in the window.
     let mix = if sounds.len() > 1 {
-        format!("amix=inputs={}:duration=longest:normalize=0,alimiter=level=disabled:limit=0.97:latency=1,", sounds.len())
+        format!("amix=inputs={}:duration=longest:normalize=0,alimiter=level=disabled:limit=0.97:attack=5:release=80:latency=1,", sounds.len())
     } else {
         String::new()
     };
@@ -5650,7 +5656,12 @@ fn export_reencoded(
     let probes: Vec<(u32, u32, bool, bool, Option<String>, bool)> = req
         .clips
         .iter()
-        .map(|c| seen.entry(c.path.clone()).or_insert_with(|| clip_probe(ffmpeg, c.source())).clone())
+        .map(|c| {
+            if c.gap {
+                return (0, 0, false, false, None, false);
+            }
+            seen.entry(c.path.clone()).or_insert_with(|| clip_probe(ffmpeg, c.source())).clone()
+        })
         .collect();
     // Tone-map HDR→SDR only when normalising, tone-mapping this attempt, and NOT
     // keeping HDR (passthrough). The caller retries with tonemap=false if the
@@ -5698,6 +5709,12 @@ fn export_reencoded(
     cmd.args(["-v", "error"]); // so what it prints is why it failed
     for clip in &req.clips {
         let dur = clip_duration(clip)?;
+        if clip.gap {
+            let (w, h) = if crop_conforms { (req.output_w, req.output_h) } else { conform.unwrap_or((1920, 1080)) };
+            let f = req.fps.filter(|f| *f > 0).map_or(30, |f| f.min(60));
+            cmd.args(["-f", "lavfi", "-t"]).arg(format!("{dur:.6}")).arg("-i").arg(format!("color=c=black:s={w}x{h}:r={f}"));
+            continue;
+        }
         if clip.photo.is_some() {
             cmd.arg("-i").arg(clip.source());
             continue;
@@ -5849,10 +5866,10 @@ pub async fn edit_export(
     state: State<'_, AppState>,
     mut req: EditExportRequest,
 ) -> Result<u64, String> {
-    if req.clips.is_empty() {
+    if req.clips.iter().all(|c| c.gap) {
         return Err("nothing to export".into());
     }
-    for clip in &mut req.clips {
+    for clip in req.clips.iter_mut().filter(|c| !c.gap) {
         let p = validate_media_anywhere(&state, &clip.path).map_err(|e| {
             if !Path::new(&clip.path).exists() {
                 format!("{} isn't there any more (was the card or drive removed?)", file_label(&clip.path))
@@ -5904,7 +5921,7 @@ pub async fn edit_export(
     let cache_dir = state.cache_dir.lock().clone();
     // It waits for the exports before it; how it ends reaches the window as an
     // event, so a window opened since then hears it too.
-    let name = req.basename.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| file_label(&req.clips[0].path));
+    let name = req.basename.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| first_clip(&req).map(|c| file_label(&c.path)).unwrap_or_default());
     let place = crate::exports::join(Some(app.clone()), &name);
     let id = place.id;
     std::thread::spawn(move || {
@@ -5952,7 +5969,7 @@ fn run_edit_export(
         .iter()
         .map(|c| (c.out_s - c.in_s).max(0.0))
         .sum();
-    let first_name = Path::new(&req.clips[0].path)
+    let first_name = Path::new(&first_clip(&req)?.path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "clip".into());
@@ -6231,6 +6248,7 @@ pub async fn reel_export(app: AppHandle, state: State<'_, AppState>, req: ReelEx
             zoom: 1.0,
             adjustments: None,
             photo: None,
+            gap: false,
             picture: None,
         });
     }
