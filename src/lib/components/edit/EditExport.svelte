@@ -6,7 +6,8 @@
   import { api } from "$lib/api";
   import type { EditExportRequest, MediaProbe } from "$lib/types";
   import { SHAPES, clipsOf, filmLength, markedPart, pictures, wholeFilm, type Edit } from "$lib/edit/model";
-  import { PURPOSES, plan, request, suggestName, type Choices, type Plan, type Purpose, type Quality } from "$lib/edit/export";
+  import { films } from "$lib/edit/films";
+  import { PURPOSES, cutsOf, plan, request, suggestName, type Choices, type Plan, type Purpose, type Quality } from "$lib/edit/export";
 
   let {
     edit: all,
@@ -62,7 +63,25 @@
   }
   // svelte-ignore state_referenced_locally
   let c = $state<Choices>(fill(saved.purpose && saved.purpose in PURPOSES ? saved.purpose : edit.shape === "original" ? "best" : "instagram"));
-  let p = $derived(plan(edit, probes, c));
+  /** Where a copy would start, by cut. */
+  let starts = $state<Record<string, number>>({});
+  const cutKey = (x: { path: string; in_s: number }) => `${x.in_s} ${x.path}`;
+  let copied = $derived(plan(edit, probes, c));
+  let asked = $derived(copied.reasons.length ? [] : cutsOf(edit));
+  let looking = $derived(asked.some((x) => !(cutKey(x) in starts)));
+  $effect(() => {
+    const news = asked.filter((x) => !(cutKey(x) in starts));
+    if (!news.length) return;
+    let on = true;
+    void films
+      .copyStarts(news)
+      .catch(() => news.map(() => null))
+      // One that can't be read is taken to be right: the export says if it isn't.
+      .then((at) => on && (starts = { ...starts, ...Object.fromEntries(news.map((x, i) => [cutKey(x), at[i] ?? x.in_s])) }));
+    return () => (on = false);
+  });
+  let p = $derived(plan(edit, probes, c, Math.max(0, ...asked.map((x) => x.in_s - (starts[cutKey(x)] ?? x.in_s)))));
+  const early = (s: number) => `${Math.max(0.1, s).toFixed(1)} s`;
   let named = $state<string | null>(null);
   let name = $derived(named ?? title ?? suggestName(edit, c.purpose));
   let folder = $state<string | null>(null);
@@ -92,7 +111,7 @@
   ];
 
   function go() {
-    if (!shown.length || reading) return;
+    if (!shown.length || reading || looking) return;
     try {
       localStorage.setItem(KEY, JSON.stringify({ purpose: c.purpose, encoder: c.encoder }));
     } catch {
@@ -160,6 +179,15 @@
           </select>
         {/if}
       </div>
+      {#if p.choice}
+        <div class="grid cuts">
+          <span class="k">Cuts</span><span class="f">A full frame up to {early(p.early)} before</span>
+          <select value={p.reasons.length ? "exact" : "copy"} onchange={(e) => (c.cuts = (e.currentTarget as HTMLSelectElement).value as "exact" | "copy")} aria-label="Cuts">
+            <option value="exact">Exactly where you made them, re-encoded</option>
+            <option value="copy">At the full frame before, an exact copy</option>
+          </select>
+        </div>
+      {/if}
       {#if p.mixed}<p class="say">{p.mixed}</p>{/if}
       {#if p.soft}
         <p class="warn">{p.soft.name} has fewer pixels than this size: it's enlarged {p.soft.by.toFixed(1)}×{p.soft.by > 1.6 ? " and will look soft" : ", a little soft"}. {c.size > 720 || !c.size ? "A smaller size hides it." : ""}</p>
@@ -185,12 +213,12 @@
 
     <footer>
       <div class="sum">
-        {#if reading}<strong>Reading the clips…</strong>
+        {#if reading || looking}<strong>Reading the clips…</strong>
         {:else if p.reasons.length}<strong>About {time(p.takes)}{behind ? `, after the ${behind === 1 ? "one" : behind} before it` : ""}</strong><span>Re-encoded because of {list(p.reasons)}.</span>
-        {:else}<strong>An exact copy, in a moment</strong><span>Nothing is re-encoded. {shown.some((x) => x.inS > 0.05) ? "Each cut can start up to a second early, at the nearest full frame." : ""}</span>{/if}
+        {:else}<strong>An exact copy, in a moment</strong><span>Nothing is re-encoded.{p.early > 0.04 ? ` ${cutsOf(edit).length > 1 ? "Cuts start up to" : "It starts"} ${early(p.early)} early, at the full frame before.` : ""}</span>{/if}
       </div>
       <button class="soft" onclick={onclose}>Cancel</button>
-      <button class="go" onclick={go} disabled={!shown.length || reading}>Export</button>
+      <button class="go" onclick={go} disabled={!shown.length || reading || looking}>Export</button>
     </footer>
   </div>
 </div>
@@ -218,6 +246,7 @@
   .grid .f { color: var(--text-dim); font-size: var(--fs-md); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   select { width: 100%; height: 32px; padding: 0 8px; }
   .warn { margin: 12px 0 0; padding-left: 10px; border-left: 2px solid var(--star); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
+  .cuts { margin-top: 8px; }
   .warn.top { margin: 0 0 16px; }
   .say { margin: 10px 0 0; color: var(--text-faint); font-size: var(--fs-sm); line-height: 1.5; }
   .scope { display: flex; gap: 2px; padding: 2px; margin-bottom: 16px; border-radius: var(--radius-md); border: 1px solid var(--border-soft); background: var(--bg); }

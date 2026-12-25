@@ -374,7 +374,8 @@
       follow(pairs);
       note(`${pairs.length === 1 ? `${baseName(pairs[0][0])} had moved` : `${pairs.length} files had moved`}: found ${pairs.length === 1 ? "it" : "them"} again.`);
     }
-    const left = lost.filter((p) => gone.has(p));
+    // All that are missing by now, not only the last found out.
+    const left = lost.some((p) => gone.has(p)) ? [...gone] : [];
     if (left.length)
       note(`${left.length === 1 ? `${baseName(left[0])} isn't` : `${left.length} files aren't`} where ${left.length === 1 ? "it was" : "they were"}. If ${left.length === 1 ? "its" : "their"} drive is unplugged, plug it in and ${left.length === 1 ? "it comes" : "they come"} back by ${left.length === 1 ? "itself" : "themselves"}.`, {
         warn: true,

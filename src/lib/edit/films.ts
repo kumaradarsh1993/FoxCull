@@ -38,6 +38,8 @@ export const films = {
   files: (paths: string[]) => invoke<({ size: number; mtime: number } | null)[]>("film_files", { paths }).catch(() => paths.map(() => null)),
   /** Where these went, if a catalog on a connected drive knows. */
   find: (lost: { path: string; size: number }[], letters: boolean) => invoke<(string | null)[]>("film_find", { lost, letters }).catch(() => lost.map(() => null)),
+  /** Where a copy of each cut would really start (null: it can't be read). */
+  copyStarts: (cuts: { path: string; in_s: number }[]) => invoke<(number | null)[]>("copy_starts", { cuts }),
   /** How loud it is along the way, 0..100, `wave_rate` times a second. */
   wave: (path: string) => invoke<{ wave: number[]; wave_rate: number }>("clip_wave", { path }),
   /** Files copied in Explorer since the last copy in FoxCull. */

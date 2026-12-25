@@ -150,6 +150,12 @@ sound: one trimmed clip, or matching clips end to end, on whatever tracks.
 
 Size and speed: what most of the film's seconds have.
 
+**Where a copy starts:** only at a full frame. An Osmo writes one every half second,
+a phone every second, a Mavic every 4.8. The sheet asks ffmpeg where each cut would
+really start (`copy_starts`, about 0.3 s a cut) and says it. More than 0.5 s off, the
+film is re-encoded so that it starts where it was cut; the owner can choose either
+way. Before, the sheet promised "up to a second", and a drone clip began 3.8 s early.
+
 ## Films from before
 
 | Before | Now |

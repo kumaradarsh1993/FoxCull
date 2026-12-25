@@ -14,7 +14,13 @@ export type Choices = {
   quality: Quality;
   keepHdr: boolean;
   encoder: EditExportRequest["encoder"];
+  /** Of a film that could be copied: "exact" re-encodes so that it starts where
+   *  it was cut, "copy" starts at the full frame before. Not said: exact when
+   *  that is more than `LATE_S` off. */
+  cuts?: "exact" | "copy";
 };
+/** A copy may start this much early without asking. */
+export const LATE_S = 0.5;
 
 export const PURPOSES: Record<Purpose, { label: string; hint: string; quality: Quality; short: number }> = {
   instagram: { label: "Instagram", hint: "1080 wide, the size Instagram shows", quality: "high", short: 1080 },
@@ -136,7 +142,13 @@ export type Plan = {
   filmed: { size: string; fps: string; codec: string };
   takes: number;
   ext: string;
+  /** Only the cuts decide whether it is copied; then the owner can choose. */
+  choice: boolean;
+  /** How early the worst cut of a copy would start. */
+  early: number;
 };
+/** The cuts of a film that a copy could miss. */
+export const cutsOf = (e: Edit) => pictures(e).flatMap((p) => (p.clip && !p.clip.still && p.inS > 0.001 ? [{ path: p.clip.path, in_s: p.inS }] : []));
 
 /** Seconds of work per million pixels encoded, learnt from the exports this
  *  computer has done (a GTX 1070 laptop's processor to begin with). */
@@ -160,7 +172,8 @@ export function learn(p: Plan, keepHdr: boolean, took: number) {
   }
 }
 
-export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices): Plan {
+/** `early`: how many seconds early the worst cut would start in a copy. */
+export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices, early = 0): Plan {
   const parts = pictures(e);
   const seconds = filmLength(e);
   const shown = parts.filter((p) => p.clip);
@@ -200,6 +213,8 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices): P
   if (c.fps && filmedFps && fps !== Math.min(60, filmedFps)) reasons.push("the frame rate");
   if (c.purpose !== "best" && hdr && !c.keepHdr) reasons.push("the HDR colours");
   if (c.purpose !== "best" && !reasons.length && fastest > 60) reasons.push("the frame rate");
+  const choice = !reasons.length && early > 0.04;
+  if (choice && (c.cuts ? c.cuts === "exact" : early > LATE_S)) reasons.push("the cuts, which fall between full frames");
 
   const sizes: Plan["sizes"] = [];
   if (!crops) sizes.push({ short: 0, label: own ? `${own.w} × ${own.h}, as filmed` : "As filmed" });
@@ -230,6 +245,8 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices): P
       codec: codecs.join(", ") + (hdr ? ", HDR" : "") + (photos ? (codecs.length ? " and photos" : "photos") : ""),
     },
     takes: reasons.length ? Math.max(2, 1.5 + work(out, c.keepHdr) * pace()) : Math.max(1, seconds / 60),
+    choice,
+    early,
     ext: reasons.length ? "mp4" : (baseName(paths[0] ?? "a.mp4").match(/\.([^.]+)$/)?.[1] ?? "mp4"),
   };
 }

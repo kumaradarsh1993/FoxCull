@@ -149,6 +149,15 @@ for (const [what, e, k = probes] of [
   if (p.reasons.length || r.sounds || r.normalize || r.output_w || r.fps) fail(`${what}: should be an exact copy`, { p, r });
   if (!near(total(r), M.filmLength(e))) fail(`${what}: the copy has another length`, r);
 }
+// A copy starts at a full frame. Far off, the film is cut exactly instead, unless
+// the owner wants the copy.
+{
+  const e = film([take("a.mp4", 2, 9)]);
+  const why = (c, early) => X.plan(e, probes, c, early).reasons.length;
+  if (why(best, 0.3) || !why(best, 0.6) || !why({ ...best, cuts: "exact" }, 0.3) || why({ ...best, cuts: "copy" }, 4)) fail("cuts: copied or not the wrong way round", X.plan(e, probes, best, 0.6));
+  if (X.plan(e, probes, best, 0).choice || !X.plan(e, probes, best, 0.3).choice || X.plan(M.patch(e, "all", { look: LOOK }), probes, best, 3).choice) fail("cuts: a choice where there is none", 0);
+  if (X.cutsOf(film([take("a.mp4", 2, 9), take("b.mp4", 0, 4)])).length !== 1) fail("cuts: a clip from its start needs none", 0);
+}
 // And what can't, with the reason it gives.
 const drag = (e, id, dt) => M.move(e, new Set([id]), { dt, tracks: 0, held: id });
 {

@@ -18,6 +18,7 @@ mod exports;
 pub mod faces;
 mod film_drops;
 mod film_photos;
+mod film_cuts;
 mod film_sound;
 mod films;
 mod folders;
@@ -296,6 +297,7 @@ pub fn run() {
             tool_windows::stash_set,
             tool_windows::stash_get,
             clipboard::copied_files,
+            film_cuts::copy_starts,
             film_sound::clip_wave,
             films::films_list,
             films::film_now,
