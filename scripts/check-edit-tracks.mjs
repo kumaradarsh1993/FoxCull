@@ -386,6 +386,12 @@ for (let s = 0; s < sessions; s++) {
       if (first && !first.clip && next.markIn == null && M.pictures(film).some((p) => p.clip) && M.filmLength(next) - from >= M.MIN_S) fail("the film starts black", film);
       if (Math.abs(M.filmLength(film) - (M.filmLength(next) - from)) > 0.002 && M.filmLength(next) - from >= M.MIN_S) fail("the whole film has another length", film, { from });
       for (const m of moments(film)) if (m < M.filmLength(film) && !sameSeen(seen(film, m), seen(next, m + from))) fail("the whole film is another film", film, { m, from });
+      // Heard alike too, its last fade included: the export plays `film`, the window `next`.
+      if (M.filmLength(next) - from >= M.MIN_S) {
+        for (const m of moments(film)) if (m < M.filmLength(film) - 0.02 && !sameHeard(heardAt(film, m), heardAt(next, m + from))) fail("the whole film sounds different", film, { m, from, want: heardAt(next, m + from), got: heardAt(film, m) });
+        const ends = (x) => M.voices(x).filter((v) => v.fadeOut && v.at + v.outS - v.inS > M.filmLength(x) - 0.002).map((v) => `${v.path} ${v.fadeOut}`).sort().join();
+        if (ends(film) !== ends(next)) fail("the export ends without the fade the window plays", film, { window: ends(next), export: ends(film), from });
+      }
     }
     check(next);
     h.push(next, "", k * 5000);

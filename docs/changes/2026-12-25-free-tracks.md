@@ -55,6 +55,66 @@ tree already, through `wry`.
 - Dropping files from Explorer onto the timeline did nothing: WebView2 stops at the first
   listener that fails, and Tauri's own fails on any message that isn't text.
 
+- From reading the whole change for what could lose work:
+  - A clip that couldn't be read for a moment (its drive just gone) counted as filmed
+    without sound, and its sound was taken out of the film for good.
+  - What changed while a clip was held (a key, clips arriving from the library, a file
+    found to have moved) was undone by letting go. It now waits for the mouse.
+  - A film that starts with a gap: its song faded out at the end in the window and
+    stopped dead in the export.
+  - The copy left behind by a close was deleted even when it couldn't be filed.
+
 ## Verification
 
-(being filled in)
+State on 26 December, 03:15. **Not finished:** the numbers from the real app are from
+builds before the fixes just above and before nightly 37 was merged in. The Rust side
+hasn't been compiled since then. Everything in the app was at 1920x950; nothing yet at 2560x1300.
+
+### The tasks, done with real mouse events in the real app
+
+| # | Task | State |
+|---|---|---|
+| 1 | Trim one video and export it | 5 of 6 after the fixes; in the sixth the test read the film too early and the export was right. First tries: 0 of 3 |
+| 2 | Join three videos from three cameras | 3 of 3 |
+| 3 | Mark in and out, drag only that part | Not run (a later step) |
+| 4 | Ten clips on track 3, the best down to track 1 | 2 of 2 |
+| 5 | Cut the middle out, close the gap | 10 of 10 |
+| 6 | Pull a cut clip back to its full length | 10 of 10 |
+| 7 | Move a box of clips, catch exactly | 10 of 10 |
+| 8 | Delete only the sound, undo | 10 of 10 |
+| 9 | A song from Explorer, trimmed | 3 of 3 |
+| 10 | Vertical, another position in each clip | Not run (a later step) |
+| 11 | Close in the middle, carry on | 2 of 2 |
+| 12 | Unplug the drive in the middle, carry on | 1 watched run since the fix, with a pretended drive. The 2 of 2 before it don't count: they hid the switched copies |
+
+5 to 8 were run before later changes to the window and the model, so they are due again.
+
+### Numbers
+
+| What | Measured |
+|---|---|
+| Catching | From 9.5 to 10 px away; lets go after 13.5 to 14 px |
+| A frame while dragging, 1 clip | 7.9 ms median, 13.6 ms at 95 % (development build) |
+| The same, 20 clips | 7.5 ms median, 22.6 ms at 95 %; single frames up to 115 ms while other builds ran |
+| The view, moving clips down from track 3 | Moved 0 px |
+| Drive gone | Clips black after 2.0 s, said after 3.1 s, back 2.8 s after it returned |
+| Trimmed clip exported | Osmo 7.36 s asked, 7.83 s got (a copy); phone 12.12 and 12.13 s; drone 9.52 and 9.52 s |
+| Three cameras joined | 22.04 s asked, 22.03 s got |
+| A gap in the export | Black and silent; the frames around it are the right ones; brightness before it unchanged (41.7) |
+| Loud song over real wind, worked out offline | 17,128 cut-off samples without the limiter, none with it; window and export 0.14 dB apart on average, 0.41 at most |
+
+### Checks without the app
+
+`npm run check` 0 errors, 0 warnings. Random sessions 3 x 1000 (90,000 changes), 1500 films
+kept and opened, catching and keys, limiter, saves: all pass. `films.rs` tests 6 of 6, in a
+crate of their own.
+
+### Not proven
+
+- `cargo check` and a build since nightly 37 came in.
+- All the fixes above in the running app.
+- 2560x1300 with real mouse events; every key; Ctrl+drag, razor, slip and menus by hand.
+- 4K60 playing without dropped frames, and whether it needs a light copy.
+- The loud song over wind in a file the app exported; photos exported from the app.
+- An HDR film with a gap; NVENC with the ffmpeg the app ships.
+- A real USB drive pulled out. A moved file followed by an open film.

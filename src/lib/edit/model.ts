@@ -1184,7 +1184,13 @@ export function markedPart(e: Edit): Edit {
   const a = clamp(e.markIn ?? filmStart(e), 0, filmLength(e));
   const b = clamp(e.markOut ?? filmLength(e), 0, filmLength(e));
   if (b - a < MIN_S - EPS || (a < EPS && b > filmLength(e) - EPS)) return { ...e, markIn: undefined, markOut: undefined };
-  const crop = <T extends Piece>(items: T[]) => hole(hole(items, b, Infinity, 0.001), -Infinity, a, 0.001).map((c) => ({ ...c, start: q(c.start - a) }));
+  // A song that goes on past the end fades out there, as it does in the window.
+  const till = <T extends Piece>(items: T[]) =>
+    hole(items, b, Infinity, 0.001).map((c) => {
+      const was = items.find((x) => x.id === c.id) as unknown as Sound | undefined;
+      return was?.fadeOut && endOf(was) > b + EPS ? { ...c, fadeOut: was.fadeOut } : c;
+    });
+  const crop = <T extends Piece>(items: T[]) => hole(till(items), -Infinity, a, 0.001).map((c) => ({ ...c, start: q(c.start - a) }));
   return { ...tidy(mapTracks(e, crop, crop)), markIn: undefined, markOut: undefined };
 }
 

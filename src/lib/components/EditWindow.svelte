@@ -51,7 +51,16 @@
   // Kept after every change, half a second later; where you are in it, a few
   // seconds later. A close can come sooner than that: the last thing the page
   // does is leave the film in local storage, and the next start files it.
+  // One per film: what couldn't be saved stays until it is, whichever is open.
   const LEFT = "foxcull-film-left";
+  const leftAt = (id: string) => `${LEFT}:${id}`;
+  function putBy(id: string, json: string) {
+    try {
+      localStorage.setItem(leftAt(id), JSON.stringify({ id, json }));
+    } catch {
+      /* the next save may still get through */
+    }
+  }
   let kept = ""; // the text on its way to its file
   let saved = ""; // the text that is in it
   let onDisk = false;
@@ -97,7 +106,13 @@
             await new Promise((r) => setTimeout(r, PAUSES[i]));
             continue;
           }
-          if (meta.id !== id || kept !== json) return;
+          if (meta.id !== id) {
+            // Another film is open by now: nobody saves this one again today.
+            putBy(id, json);
+            notify(`The last changes to that film couldn't be saved: ${e}. FoxCull kept them, and they're there when you open it.`, { warn: true, stay: true });
+            return;
+          }
+          if (kept !== json) return;
           kept = "";
           if (!notices.some((n) => n.id === trouble)) trouble = notify(`This film can't be saved right now: ${e}. It stays open, and FoxCull keeps trying.`, { warn: true, action: { label: "Try again", run: () => void keep() } });
           keepIn(10_000);
@@ -109,7 +124,7 @@
         dismiss(trouble);
         trouble = 0;
       }
-      localStorage.removeItem(LEFT); // it was for a page that never got this far
+      localStorage.removeItem(leftAt(id)); // it was for a page that never got this far
       if (first && first !== pictured) {
         pictured = first;
         await films.picture(id, first);
@@ -120,29 +135,32 @@
   let pictured = "";
   function leave() {
     const json = text();
-    if (json != null && json !== saved) {
-      try {
-        localStorage.setItem(LEFT, JSON.stringify({ id: meta.id, json }));
-      } catch {
-        /* the save below may still get through */
-      }
-    }
+    if (json != null && json !== saved) putBy(meta.id, json);
     void keep();
   }
-  /** What the last session left behind. */
-  async function takeUp() {
-    const raw = localStorage.getItem(LEFT);
-    if (!raw) return;
-    try {
-      const { id, json } = JSON.parse(raw);
-      // It nearly always got through after all, and since then the library may have
-      // moved the film's files: writing it again would point at the old places.
-      const there = (await films.load(id).catch(() => null)) as { edited?: number } | null;
-      if (!there || (there.edited ?? 0) < JSON.parse(json).edited) await films.save(id, json);
-    } catch {
-      /* the file itself is at most half a second older */
+  /** What was left behind: by the last session, or (`one`) of the film about to
+   *  open. It goes only once it is in its file: it may be the only copy. */
+  async function takeUp(one?: string) {
+    for (const key of Object.keys(localStorage).filter((k) => (one ? k === leftAt(one) : k.startsWith(LEFT)))) {
+      let left: { id: string; json: string };
+      let edited: number;
+      try {
+        left = JSON.parse(localStorage.getItem(key) ?? "");
+        edited = JSON.parse(left.json).edited;
+      } catch {
+        localStorage.removeItem(key); // not a film
+        continue;
+      }
+      try {
+        // It nearly always got through after all, and since then the library may have
+        // moved the film's files: writing it again would point at the old places.
+        const there = (await films.load(left.id).catch(() => null)) as { edited?: number } | null;
+        if (!there || (there.edited ?? 0) < edited) await films.save(left.id, left.json);
+        localStorage.removeItem(key);
+      } catch (e) {
+        notify(`The last changes to a film still can't be saved: ${e}. FoxCull keeps them and tries again.`, { warn: true, about: "left" });
+      }
     }
-    localStorage.removeItem(LEFT);
   }
 
   function changed() {
@@ -186,8 +204,12 @@
   }
   async function open(id: string): Promise<boolean> {
     let f: Film | null = null;
+    await line; // its last save may still be on its way
+    await takeUp(id);
     try {
-      f = unpack(await films.load(id));
+      // Still not in its file: then that is the film, not the older one.
+      const left = localStorage.getItem(leftAt(id));
+      f = unpack(left ? JSON.parse(JSON.parse(left).json) : await films.load(id));
       if (!f) notify("That film can't be opened here: it was made by a newer FoxCull, or its file is damaged.", { warn: true });
     } catch (e) {
       notify(`${e}`, { warn: true });
@@ -446,6 +468,7 @@
   // ── the list ──────────────────────────────────────────────────────────────
   async function remove(f: FilmHead) {
     await films.delete(f.id).catch((e) => notify(`${e}`, { warn: true }));
+    localStorage.removeItem(leftAt(f.id));
     await refresh();
     notify(`Deleted “${f.name}”. Its clips weren't touched.`, { action: { label: "Undo", run: () => void films.undelete(f.id).then(refresh, (e) => notify(`${e}`, { warn: true })) } });
   }
