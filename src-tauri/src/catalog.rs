@@ -34,10 +34,50 @@ pub struct Decision {
     pub flag: Option<String>, // "pick" | "reject" | None
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+/// A marked part of a video.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 pub struct VideoSegment {
     pub in_s: f64,
     pub out_s: f64,
+    #[serde(flatten)]
+    pub more: SegmentMore,
+}
+
+/// What a part can have besides its two ends. Kept as JSON in one column, so
+/// that an older version of the app still reads the ends.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct SegmentMore {
+    /// 1 to 5; 0 = none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub stars: u8,
+    /// Not wanted. The video isn't touched by it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reject: bool,
+    /// Where it is cropped to another shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<CropFrame>,
+}
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// The middle of a crop, in parts of the picture as shown, and how far it is
+/// zoomed in. The shape is chosen when exporting.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct CropFrame {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+impl SegmentMore {
+    fn json(&self) -> Option<String> {
+        (*self != SegmentMore::default()).then(|| serde_json::to_string(self).unwrap_or_default())
+    }
+    fn read(json: Option<String>) -> Self {
+        json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
 }
 
 /// One file's catalog record, detached from its rel-path: what travels when a
@@ -54,6 +94,8 @@ pub struct MediaMeta {
     pub develop: Option<String>,
     /// (idx, in_s, out_s)
     pub segments: Vec<(i64, f64, f64)>,
+    /// What those have besides (`SegmentMore`), as stored; by idx.
+    pub segments_more: Vec<(i64, String)>,
     /// (captured, mtime, size): still valid after a copy, which keeps the mtime.
     pub capture: Option<(i64, i64, i64)>,
     /// (duration, mtime, size)
@@ -264,6 +306,10 @@ impl Catalog {
             )",
             [],
         )?;
+        // Since 2026-12-25: stars, reject and crop of a part (`SegmentMore`).
+        if conn.prepare("SELECT more FROM video_segments LIMIT 0").is_err() {
+            conn.execute("ALTER TABLE video_segments ADD COLUMN more TEXT", [])?;
+        }
         // Cached capture timestamps (EXIF DateTimeOriginal / video creation_time),
         // keyed by rel-path and validated against (mtime, size) so a replaced file
         // re-indexes. Lets folder-open stay instant (no eager EXIF) while sorting
@@ -678,24 +724,18 @@ impl Catalog {
         let like = format!("{prefix}/%");
         let all = prefix.is_empty();
         let mut out: HashMap<String, Vec<VideoSegment>> = HashMap::new();
-        let mut collect = |sql: &str| {
-            if let Ok(mut st) = conn.prepare(sql) {
-                let rows = if all {
-                    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))
-                        .map(|it| it.flatten().collect::<Vec<_>>())
-                } else {
-                    st.query_map(params![prefix, like], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))
-                        .map(|it| it.flatten().collect::<Vec<_>>())
-                };
-                if let Ok(rows) = rows {
-                    for (rel, in_s, out_s) in rows {
-                        out.entry(rel).or_default().push(VideoSegment { in_s, out_s });
-                    }
-                }
-            }
-        };
         let filter = if all { "" } else { " WHERE rel = ?1 OR rel LIKE ?2" };
-        collect(&format!("SELECT rel, in_s, out_s FROM video_segments{filter} ORDER BY rel, idx"));
+        if let Ok(mut st) = conn.prepare(&format!("SELECT rel, in_s, out_s, more FROM video_segments{filter} ORDER BY rel, idx")) {
+            let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, VideoSegment { in_s: r.get(1)?, out_s: r.get(2)?, more: SegmentMore::read(r.get(3)?) }));
+            let rows = if all {
+                st.query_map([], row).map(|it| it.flatten().collect::<Vec<_>>())
+            } else {
+                st.query_map(params![prefix, like], row).map(|it| it.flatten().collect::<Vec<_>>())
+            };
+            for (rel, seg) in rows.unwrap_or_default() {
+                out.entry(rel).or_default().push(seg);
+            }
+        }
         let with_segments: std::collections::HashSet<String> = out.keys().cloned().collect();
         let mut trims: HashMap<String, Vec<VideoSegment>> = HashMap::new();
         if let Ok(mut st) = conn.prepare(&format!("SELECT rel, in_s, out_s FROM trims{filter}")) {
@@ -709,7 +749,7 @@ impl Catalog {
             if let Ok(rows) = rows {
                 for (rel, in_s, out_s) in rows {
                     if !with_segments.contains(&rel) {
-                        trims.insert(rel, vec![VideoSegment { in_s, out_s }]);
+                        trims.insert(rel, vec![VideoSegment { in_s, out_s, ..Default::default() }]);
                     }
                 }
             }
@@ -767,8 +807,8 @@ impl Catalog {
     /// An error is not "none": what is shown here is written back as a whole.
     pub fn get_video_segments(&self, rel: &str) -> rusqlite::Result<Vec<VideoSegment>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")?;
-        let rows = stmt.query_map(params![rel], |r| Ok(VideoSegment { in_s: r.get(0)?, out_s: r.get(1)? }))?;
+        let mut stmt = conn.prepare("SELECT in_s, out_s, more FROM video_segments WHERE rel = ?1 ORDER BY idx")?;
+        let rows = stmt.query_map(params![rel], |r| Ok(VideoSegment { in_s: r.get(0)?, out_s: r.get(1)?, more: SegmentMore::read(r.get(2)?) }))?;
         rows.collect()
     }
 
@@ -778,10 +818,10 @@ impl Catalog {
         tx.execute("DELETE FROM video_segments WHERE rel = ?1", params![rel])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO video_segments(rel, idx, in_s, out_s) VALUES(?1, ?2, ?3, ?4)",
+                "INSERT INTO video_segments(rel, idx, in_s, out_s, more) VALUES(?1, ?2, ?3, ?4, ?5)",
             )?;
             for (idx, segment) in segments.iter().enumerate() {
-                stmt.execute(params![rel, idx as i64, segment.in_s, segment.out_s])?;
+                stmt.execute(params![rel, idx as i64, segment.in_s, segment.out_s, segment.more.json()])?;
             }
         }
         tx.commit()
@@ -1103,8 +1143,8 @@ impl Catalog {
 
                 tx.execute("DELETE FROM video_segments WHERE rel = ?1", params![to])?;
                 tx.execute(
-                    "INSERT INTO video_segments(rel, idx, in_s, out_s)
-                     SELECT ?2, idx, in_s, out_s FROM video_segments WHERE rel = ?1",
+                    "INSERT INTO video_segments(rel, idx, in_s, out_s, more)
+                     SELECT ?2, idx, in_s, out_s, more FROM video_segments WHERE rel = ?1",
                     params![from, to],
                 )?;
                 tx.execute("DELETE FROM video_segments WHERE rel = ?1", params![from])?;
@@ -1181,6 +1221,10 @@ impl Catalog {
                                 .map(|it| it.filter_map(|x| x.ok()).collect())
                         })
                         .unwrap_or_default(),
+                    segments_more: conn
+                        .prepare("SELECT idx, more FROM video_segments WHERE rel = ?1 AND more IS NOT NULL ORDER BY idx")
+                        .and_then(|mut st| st.query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
+                        .unwrap_or_default(),
                     capture: conn
                         .query_row("SELECT captured, mtime, size FROM captures WHERE rel = ?1", params![rel], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1229,9 +1273,10 @@ impl Catalog {
                     tx.execute("INSERT INTO develops(rel, json, updated) VALUES(?1, ?2, ?3)", params![rel, json, t])?;
                 }
                 for (idx, a, b) in &m.segments {
+                    let more = m.segments_more.iter().find(|(i, _)| i == idx).map(|(_, j)| j);
                     tx.execute(
-                        "INSERT INTO video_segments(rel, idx, in_s, out_s) VALUES(?1, ?2, ?3, ?4)",
-                        params![rel, idx, a, b],
+                        "INSERT INTO video_segments(rel, idx, in_s, out_s, more) VALUES(?1, ?2, ?3, ?4, ?5)",
+                        params![rel, idx, a, b, more],
                     )?;
                 }
                 if let Some((c, mt, sz)) = m.capture {
@@ -1453,7 +1498,8 @@ mod transfer_tests {
         a.set_flag(&rel, Some("pick".into())).unwrap();
         a.add_tag_many(std::slice::from_ref(&rel), "seattle").unwrap();
         a.set_trim(&rel, 1.5, 9.0).unwrap();
-        a.set_video_segments(&rel, &[super::VideoSegment { in_s: 2.0, out_s: 3.0 }]).unwrap();
+        let part = super::SegmentMore { stars: 4, frame: Some(super::CropFrame { x: 0.25, y: 0.5, zoom: 1.5 }), ..Default::default() };
+        a.set_video_segments(&rel, &[super::VideoSegment { in_s: 2.0, out_s: 3.0, more: part }]).unwrap();
         a.set_capture_many(&[(rel.clone(), 1_790_000_000, 111, 222)]).unwrap();
         a.set_duration_many(&[(rel.clone(), 334.5, 111, 222)]).unwrap();
         let ev = a.create_event("USA trip").unwrap();
@@ -1481,7 +1527,7 @@ mod transfer_tests {
 
         // The library's per-clip ranges: segments win over a trim; a trim
         // alone is one range; the prefix keeps other folders out.
-        a.set_video_segments("Trip/B.MP4", &[super::VideoSegment { in_s: 1.0, out_s: 2.0 }, super::VideoSegment { in_s: 5.0, out_s: 7.5 }]).unwrap();
+        a.set_video_segments("Trip/B.MP4", &[super::VideoSegment { in_s: 1.0, out_s: 2.0, ..Default::default() }, super::VideoSegment { in_s: 5.0, out_s: 7.5, ..Default::default() }]).unwrap();
         a.set_trim("Trip/B.MP4", 0.5, 9.0).unwrap();
         a.set_trim("Trip/C.MP4", 3.0, 4.0).unwrap();
         a.set_trim("Other/D.MP4", 1.0, 2.0).unwrap();

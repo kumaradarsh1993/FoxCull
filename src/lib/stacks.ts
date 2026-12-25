@@ -14,6 +14,8 @@ export interface StackFile {
   readonly name: string;
   readonly kind: string;
   readonly ext: string;
+  /** A clip exported from this video, wherever it lies. */
+  readonly clip_of?: string;
 }
 
 export interface StackEntry {
@@ -95,8 +97,14 @@ const still = (kind: string) => kind === "image" || kind === "raw";
 export function unitsOf(files: readonly StackFile[], apart: ReadonlySet<string>): Unit[] {
   const units = new Map<string, Unit>();
   const alone: Unit[] = [];
+  const listed = new Set(files.filter((f) => !f.clip_of).map((f) => f.path));
+  const clips: Named[] = [];
   files.forEach((file, order) => {
     const n = named(file, order);
+    if (file.clip_of && listed.has(file.clip_of) && !apart.has(file.path) && !apart.has(file.clip_of)) {
+      clips.push({ ...n, relation: "subclip" });
+      return;
+    }
     if (apart.has(file.path)) {
       alone.push({ dir: n.dir, root: n.stem, files: [n], apart: true });
       return;
@@ -122,6 +130,12 @@ export function unitsOf(files: readonly StackFile[], apart: ReadonlySet<string>)
       units.delete(key);
       break;
     }
+  }
+  // Exported clips are with their video, whatever they are called and wherever
+  // they lie.
+  if (clips.length) {
+    const home = new Map([...units.values()].flatMap((u) => u.files.map((n): [string, Unit] => [n.file.path, u])));
+    for (const c of clips) home.get(c.file.clip_of!)?.files.push(c);
   }
   return [...units.values(), ...alone];
 }
@@ -365,6 +379,14 @@ export function expandTargets<T extends { readonly path: string }>(
   }
   return out;
 }
+
+/** Without the clips that were made of a video that is among them: they are that
+ *  video again, and they stay in their own folder when it is moved. */
+export const ownFiles = <T extends { readonly path: string; readonly clip_of?: string }>(files: readonly T[]): T[] => {
+  if (!files.some((f) => f.clip_of)) return [...files];
+  const all = new Set(files.map((f) => f.path));
+  return files.filter((f) => !f.clip_of || !all.has(f.clip_of));
+};
 
 /** What an export leaves out of a folded stack: a RAW and its JPEG are one photo,
  *  so it is saved once. From the RAW, unless the RAW is rejected and the JPEG kept. */

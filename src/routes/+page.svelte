@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api } from "$lib/api";
   import { cast, type CastDevice, type CastStatus } from "$lib/cast";
@@ -17,10 +17,11 @@
     type TrashItem,
     type EventInfo,
     type ClipRef,
+    type VideoSegment,
   } from "$lib/types";
   import TreeNode from "$lib/components/TreeNode.svelte";
   import Thumb from "$lib/components/Thumb.svelte";
-  import Loupe from "$lib/components/Loupe.svelte";
+  import Loupe, { rememberOpen } from "$lib/components/Loupe.svelte";
   import PhotoGrid from "$lib/components/PhotoGrid.svelte";
   import type { GridSection } from "$lib/grid-layout";
   import VirtualStrip from "$lib/components/VirtualStrip.svelte";
@@ -47,7 +48,15 @@
   import { follow } from "$lib/place";
   import { glide } from "$lib/glide";
   import { partlyRejected, stacks, type Shown, type StackTile } from "$lib/stack-view.svelte";
+  import { ownFiles } from "$lib/stacks";
   import { sum, tallies } from "$lib/tally.svelte";
+  import { moments } from "$lib/moments.svelte";
+  import MomentsFilter from "$lib/components/MomentsFilter.svelte";
+  import DeleteRejected from "$lib/components/DeleteRejected.svelte";
+  import ExportClips from "$lib/components/ExportClips.svelte";
+  import { clipExport } from "$lib/clip-export.svelte";
+  import { kept, type Cuts, type CutStep } from "$lib/segments";
+  import { followed, plainPath, renamer, wayBack, type Moved } from "$lib/undo-follow";
   import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { openFilm } from "$lib/edit/open-film.svelte";
@@ -137,6 +146,7 @@
       (labelFilterActive ? 1 : 0) +
       (tagFilter ? 1 : 0) +
       (eventFilter ? 1 : 0) +
+      moments.active +
       origins.active +
       people.active,
   );
@@ -156,7 +166,7 @@
     }
     if (tagFilter) out.push({ key: "tag", label: `#${tagFilter}`, clear: () => (tagFilter = null) });
     if (eventFilter) out.push({ key: "event", label: eventFilter, clear: () => (eventFilter = null) });
-    out.push(...origins.chips(), ...people.chips());
+    out.push(...moments.chips(), ...origins.chips(), ...people.chips());
     return out;
   });
 
@@ -180,6 +190,7 @@
     tagFilter = null;
     eventFilter = null;
     clearLabelFilter();
+    moments.clear();
     origins.clear();
     people.clear();
   }
@@ -538,8 +549,6 @@
   let gridComp = $state<{ scrollToIndex: (i: number, center?: boolean) => void; above: (i: number, dir: 1 | -1) => number } | null>(null);
   let loupeComp = $state<ReturnType<typeof Loupe> | null>(null);
 
-  const HOLD_MS = 850;
-  let holdMs = $state(0);
   let holdRAF = 0;
 
   const basename = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
@@ -741,7 +750,7 @@
     if (flagFilter === "reject") arr = arr.filter((i) => i.flag === "reject");
     else if (flagFilter === "pick") arr = arr.filter((i) => i.flag === "pick");
     else if (flagFilter === "unflagged") arr = arr.filter((i) => !i.flag);
-    arr = people.apply(origins.apply(arr));
+    arr = people.apply(origins.apply(moments.apply(arr)));
 
     const g = settings.s.groupBy;
     const hasGrouping = settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none";
@@ -998,6 +1007,7 @@
         else countsGen++;
       })
       .catch(() => {});
+    void api.onClipMade((path) => void showClip(path)).catch(() => {});
     openFilm.listen();
     // "Show in library" from the Merge/Reel window: select that clip, opening
     // its folder if it isn't in view.
@@ -1438,7 +1448,7 @@
   });
 
   function openMerge() {
-    const ts = targets().filter((i) => !i.missing);
+    const ts = ownFiles(targets()).filter((i) => !i.missing);
     const vids = ts.filter((i) => i.kind === "video");
     if (vids.length < 2 || !currentDir) return;
     const first = vids[0].path;
@@ -1566,6 +1576,7 @@
       position: active ? `${activeIndex + 1} of ${view.length}${selected.size < 2 && actionTargets.length > 1 ? `, stack of ${actionTargets.length}` : ""}` : "",
       showInfo: showInfoOverlay,
       origin: active && showInfoOverlay ? origins.info(active) : null,
+      nextVideo,
       casting: !!castDevice,
       castState: castStatus.playerState,
       compare: comparing ? $state.snapshot(compareItems) : null,
@@ -1600,7 +1611,9 @@
       hear("viewer-player", (s) => (viewerPlayer = s)),
       hear("viewer-pick", (path) => activatePath(path)),
       hear("viewer-show-other", showOther),
-      hear("viewer-output", (path) => void refreshAfterMediaOutput(path)),
+      hear("viewer-cuts", cutStep),
+      hear("viewer-export", ({ path, only }) => exportPart(path, only)),
+      hear("viewer-next", ({ path, why }) => skimOnTo(path, why)),
       hear("viewer-ranges", ({ path, ranges }) => {
         const it = items.find((i) => i.path === path);
         if (it) it.ranges = ranges;
@@ -1666,7 +1679,7 @@
     }
     let i = displayIndexForPath(path);
     if (i < 0 && items.some((x) => x.path === path)) {
-      const s = { type: settings.s.typeFilter, flag: flagFilter, stars: minRating, op: ratingOp, tag: tagFilter, event: eventFilter, labels: labelFilters, none: labelNone, cameras: origins.cameras, google: origins.google, people: people.keep() };
+      const s = { type: settings.s.typeFilter, flag: flagFilter, stars: minRating, op: ratingOp, tag: tagFilter, event: eventFilter, labels: labelFilters, none: labelNone, moments: moments.min, cameras: origins.cameras, google: origins.google, people: people.keep() };
       if (from) {
         besideFilters = {
           path: from,
@@ -1704,24 +1717,53 @@
   // ── the player, wherever it is ────────────────────────────────────────────
   // Focus here, a compared clip, or the second screen: the keyboard and the
   // controller drive it through this one object.
-  type Player = Pick<ReturnType<typeof Loupe>, "togglePlay" | "seekBy" | "setInPoint" | "setOutPoint" | "toggleGlimpse" | "nudgeMark" | "clearMarkSelection">;
+  type Player = Pick<ReturnType<typeof Loupe>, "togglePlay" | "seekBy" | "setInPoint" | "setOutPoint" | "nudgeMark" | "toggleSkim" | "grabHere" | "shortenPart" | "ratePart" | "rejectPart" | "clearPart" | "letGo" | "showCuts">;
   const remotePlayer: Player = {
     togglePlay: () => active && tell("viewer", "viewer-cmd", { cmd: "toggle", path: active.path }),
     seekBy: (s) => tell("viewer", "viewer-cmd", { cmd: "seekBy", s }),
     setInPoint: () => tell("viewer", "viewer-cmd", { cmd: "in" }),
     setOutPoint: () => tell("viewer", "viewer-cmd", { cmd: "out" }),
-    toggleGlimpse: () => tell("viewer", "viewer-cmd", { cmd: "glimpse" }),
+    toggleSkim: (slower = false) => tell("viewer", "viewer-cmd", { cmd: "skim", slower }),
+    grabHere: () => tell("viewer", "viewer-cmd", { cmd: "grab" }),
+    shortenPart: () => tell("viewer", "viewer-cmd", { cmd: "shorten" }),
+    ratePart: (stars) => remotePart("stars", stars),
+    rejectPart: () => remotePart("reject"),
+    clearPart: () => remotePart("clear"),
+    showCuts: (path, cuts) => tell("viewer", "viewer-cmd", { cmd: "cuts", path, cuts }),
     nudgeMark: (dir, big = false) => {
       if (!viewerPlayer?.picked) return false;
       tell("viewer", "viewer-cmd", { cmd: "nudge", dir, big });
       return true;
     },
-    clearMarkSelection: () => {
-      if (!viewerPlayer?.picked) return false;
-      tell("viewer", "viewer-cmd", { cmd: "clearMark" });
+    letGo: () => {
+      if (!viewerPlayer || !(viewerPlayer.picked || viewerPlayer.part || viewerPlayer.skim)) return false;
+      tell("viewer", "viewer-cmd", { cmd: "letGo" });
       return true;
     },
   };
+  function remotePart(what: "stars" | "reject" | "clear", stars?: number) {
+    if (!viewerPlayer?.part) return false;
+    tell("viewer", "viewer-cmd", { cmd: "part", what, stars });
+    return true;
+  }
+  /** Where Skim goes on after this video. */
+  let nextVideo = $derived.by(() => {
+    if (active?.kind !== "video" || inTrashFolder) return null;
+    for (let i = activeIndex + 1; i < view.length; i++) if (view[i].kind === "video" && !view[i].missing && !view[i].clip_of) return view[i].path;
+    return null;
+  });
+  function skimOnTo(path: string, why?: string) {
+    if (why) showUndoToast(why);
+    activatePath(path);
+  }
+  /** N in the grid: into Focus, and off. */
+  async function skimHere(slower = false) {
+    if (!player && !viewerOn) {
+      setView("loupe");
+      await tick();
+    }
+    player?.toggleSkim(slower);
+  }
   /** The player holding the active video, or null when none is on show. */
   let player = $derived.by((): Player | null => {
     if (active?.kind !== "video" || active.missing) return null;
@@ -1734,9 +1776,9 @@
   }
 
   /** The library's clips as the Edit window takes them: path, kind, and the
-   *  in/out ranges marked in Focus (each becomes its own segment there). */
+   *  parts marked in Focus (each becomes its own segment there; not the rejected). */
   function clipRefs(ts: MediaItem[]): ClipRef[] {
-    return ts.map((i) => ({ path: i.path, name: i.name, kind: i.kind, ext: i.ext, mtime: i.mtime, size: i.size, ranges: i.ranges ?? [], missing: i.missing }));
+    return ownFiles(ts).map((i) => ({ path: i.path, name: i.name, kind: i.kind, ext: i.ext, mtime: i.mtime, size: i.size, ranges: kept(i.ranges), missing: i.missing }));
   }
 
   const editFailed = (e: unknown) => openAsk({ title: "Couldn't open the Edit window", body: String(e) });
@@ -1831,6 +1873,41 @@
     closeAllPopovers();
     photoExport.open(photos);
   }
+  /** Ctrl+Shift+E: photos to photos, videos to clips; both chosen: which? */
+  function exportChosen() {
+    const vids = ownFiles(actionTargets.filter((i) => i.kind === "video" && !i.missing));
+    const photos = developTargets;
+    if (!vids.length) return openExport(photos);
+    if (!photos.length) return openClips(vids);
+    openAsk({
+      title: "Export which?",
+      body: "Photos and videos are selected. They are exported in different ways.",
+      confirmLabel: `${photos.length} photo${photos.length === 1 ? "" : "s"}`,
+      onconfirm: () => openExport(photos),
+      other: { label: `${vids.length} video${vids.length === 1 ? "" : "s"}`, run: () => openClips(vids) },
+    });
+  }
+  /** Parts of videos as files of their own. `only`: that part, to begin with. */
+  function openClips(vids: MediaItem[], only: VideoSegment | null = null) {
+    if (!vids.length) return;
+    closeAllPopovers();
+    clipExport.start(vids, only);
+    // The day they were filmed goes in the name.
+    void api
+      .captureDates(scopeDir, vids.map((i) => i.path))
+      .then((r) => (captureMap = { ...captureMap, ...Object.fromEntries(r.map((c) => [c.path, c.captured])) }))
+      .catch(() => {});
+  }
+  const exportPart = (path: string, only: VideoSegment | null) => openClips(items.filter((i) => i.path === path), only);
+  const dayOf = (i: MediaItem) => new Date(wallTime(i) * 1000).toISOString().slice(0, 10);
+  /** Frames placed in the export window stay with their parts. */
+  function rememberFrames(path: string, frames: { in_s: number; frame: { x: number; y: number; zoom: number } }[]) {
+    const it = items.find((i) => i.path === path);
+    if (!it?.ranges) return;
+    const was = $state.snapshot(it.ranges);
+    const next = was.map((s) => ({ ...s, frame: frames.find((f) => Math.abs(f.in_s - s.in_s) < 0.001)?.frame ?? s.frame }));
+    putCuts(path, { segments: next, open: null }, { segments: was, open: null });
+  }
   async function afterExport(o: Outcome) {
     if (currentDir && (o.made.length || o.rejected.length)) await refreshAfterMediaOutput(active?.path ?? null);
   }
@@ -1864,8 +1941,8 @@
     if (inTrashFolder) return false;
     const mod = e.ctrlKey || e.metaKey;
     const paths = () => developTargets.map((i) => i.path);
-    if (mod && e.shiftKey && k === "e" && developTargets.length) {
-      openExport(developTargets);
+    if (mod && e.shiftKey && k === "e" && actionTargets.length) {
+      exportChosen();
       e.preventDefault();
       return true;
     }
@@ -2067,6 +2144,13 @@
           detail: r.errors[0] ?? "Nothing was changed",
         });
       }
+      if (r.moved && !copy) {
+        // The steps before go along with the files; then the move is one itself.
+        followFiles(r.files);
+        const files = r.files.map((f) => ({ from: f.from.replace(/^\\\\\?\\/, ""), to: f.to.replace(/^\\\\\?\\/, "") }));
+        undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "move", label: `Move ${r.moved} file${r.moved === 1 ? "" : "s"} to ${where}`, files }];
+        redoStack = [];
+      }
       if (r.moved && !copy) cutPaths = cutPaths.filter((p) => !r.files.some((f) => samePath(f.from, p)));
       countsGen++;
       if (currentDir && r.moved) {
@@ -2086,7 +2170,7 @@
   }
 
   function cutSelection() {
-    const paths = targetPaths();
+    const paths = ownFiles(targets()).map((i) => i.path);
     if (!paths.length) return;
     cutPaths = paths;
     showUndoToast(`${paths.length} file${paths.length === 1 ? "" : "s"} cut. Open a folder and press ${MOD}V to put ${paths.length === 1 ? "it" : "them"} there`);
@@ -2118,6 +2202,21 @@
     if (!currentDir) return;
     countsGen++;
     await openFolder(currentDir, { selectPath: selectPath ?? active?.path ?? null, selectIndex: activeIndex });
+  }
+
+  /** A clip was exported: it joins the list as it is. Reading the folder again
+   *  would start the video you're watching from its beginning. */
+  async function showClip(path: string) {
+    const key = openKey;
+    const [clip] = await api.clipItems([path]).catch(() => [] as MediaItem[]);
+    countsGen++;
+    if (!clip || key !== openKey || inTrashFolder || items.some((i) => i.path === path)) return;
+    const source = clip.clip_of && items.some((i) => i.path === clip.clip_of);
+    if (!source && !(currentDir && shownIn(openDirs, parentOf(path), settings.s.includeSub))) return;
+    if (!source) delete clip.clip_of;
+    items.push(clip);
+    stacks.add([items[items.length - 1]]);
+    void api.videoDurations(scopeDir, [path]).then((r) => key === openKey && r[0] && (durations = { ...durations, [path]: r[0].duration })).catch(() => {});
   }
 
   // ── stacks ────────────────────────────────────────────────────────────────
@@ -2369,11 +2468,9 @@
   // ── undo / redo for culling decisions ─────────────────────────────────────
   // Snapshot-based (never closures): every mark mutation records the affected
   // items' FULL mark state before and after, so undo/redo is just "re-apply a
-  // snapshot" — immune to intervening changes and double-application. Scope is
-  // deliberately catalog decisions only (rating / label / flag / tags); file
-  // operations (delete, move, export) stay outside the stack — they have their
-  // own safety nets (in-app Trash, uniquified outputs) and silently undoing
-  // filesystem changes is scarier than helpful.
+  // snapshot" — immune to intervening changes and double-application. Files that
+  // were moved go back as a step of their own, and the other steps follow a file
+  // to its new place ($lib/undo-follow.ts).
   type MarkSnap = { path: string; rating: number; label: string | null; flag: MediaItem["flag"]; tags: string[] };
   type MarkEntry = { kind: "marks"; label: string; before: MarkSnap[]; after: MarkSnap[] };
   /** A dispose that went to the in-app Trash. Undoing it restores the files —
@@ -2382,7 +2479,11 @@
    *  user is stepping back through history. */
   type DeleteEntry = { kind: "delete"; label: string; stored: string[]; run: number };
   type DevelopEntry = { kind: "develop" } & DevelopUndo;
-  type UndoEntry = MarkEntry | DeleteEntry | DevelopEntry;
+  /** Parts of a video: grabbed, moved, rated, removed. */
+  type CutsEntry = { kind: "cuts" } & CutStep;
+  /** Files that were moved: `to` is where each is now. */
+  type MoveEntry = { kind: "move"; label: string; files: Moved[] };
+  type UndoEntry = MarkEntry | DeleteEntry | DevelopEntry | CutsEntry | MoveEntry;
   const UNDO_CAP = 100;
   let undoStack = $state<UndoEntry[]>([]);
   let redoStack = $state<UndoEntry[]>([]);
@@ -2488,6 +2589,106 @@
     undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "marks", label, before, after }];
     redoStack = [];
     api.logEvent(`MARK ${label} (${before.length} item${before.length === 1 ? "" : "s"})`);
+  }
+  function cutStep(s: CutStep) {
+    const last = undoStack.at(-1);
+    // A marker nudged frame by frame is one step.
+    if (s.run && last?.kind === "cuts" && last.path === s.path && last.run === s.run) {
+      undoStack = [...undoStack.slice(0, -1), { ...last, after: s.after }];
+    } else undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "cuts", ...s }];
+    redoStack = [];
+    api.logEvent(`PARTS ${s.label}`);
+  }
+  /** Give a video these parts, wherever it is on show. */
+  function putCuts(path: string, to: Cuts, from: Cuts) {
+    const it = items.find((i) => i.path === path);
+    if (it) it.ranges = to.segments.map((s) => ({ ...s }));
+    rememberOpen(path, to.open);
+    void saves.put("segments", [path], [to.segments], [from.segments], () => api.setVideoSegments(path, to.segments));
+    (viewerOn ? remotePlayer : loupeComp)?.showCuts(path, to);
+  }
+  function applyCuts(e: CutsEntry, back: boolean): string {
+    putCuts(e.path, back ? e.before : e.after, back ? e.after : e.before);
+    // Go there, so that you see it; not while you're running through another one.
+    const skimming = viewerOn ? viewerPlayer?.skim : loupeComp?.skimStats().skim;
+    const other = active?.path !== e.path;
+    if (other && !skimming) activatePath(e.path);
+    return `${back ? "Undid" : "Redid"}: ${e.label}${other ? `, in ${basename(e.path)}` : ""}`;
+  }
+
+  /** Files have another path: every step that is about them goes along. */
+  function followFiles(files: Moved[], but?: UndoEntry) {
+    const now = renamer(files);
+    if (!now) return;
+    const all = (l: UndoEntry[]) => l.map((e) => (e === but ? e : followed(e, now)));
+    undoStack = all(undoStack);
+    redoStack = all(redoStack);
+  }
+  /** Files back to the folders they were moved from, under the names they had. A
+   *  job like any other, with Stop; what didn't go stays a step to undo. */
+  function takeBack(e: MoveEntry, back: boolean) {
+    const here = e.files[0]?.to;
+    if (!here || !libInfo) return;
+    if (!samePath(rootForDir(parentOf(here)), libInfo.root)) {
+      return showUndoToast(`Those files are on ${driveLabelOf(rootForDir(parentOf(here)))} now. Open a folder there, then press ${MOD}Z`);
+    }
+    if (back) undoStack = undoStack.filter((x) => x !== e);
+    else redoStack = redoStack.filter((x) => x !== e);
+    const ways = wayBack(e.files);
+    const n = e.files.length;
+    const what = `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
+    const where = `${basename(ways[0].dir) || driveLabelOf(ways[0].dir)}${ways.length > 1 ? ` and ${ways.length - 1} more folder${ways.length > 2 ? "s" : ""}` : ""}`;
+    const job = `move-${++moveSeq}`;
+    activity.start(job, { label: `Moving ${what} back to ${where}`, detail: movingFiles ? "Starts when the one before it is done" : undefined, queued: movingFiles, kind: "move", cancel: () => {
+      skipMoves.add(job);
+      void api.cancelJob(job);
+    } });
+    const run = async () => {
+      movingFiles = true;
+      activity.update(job, { detail: undefined, queued: false });
+      const went: Moved[] = [];
+      let why = "";
+      try {
+        for (const w of ways) {
+          if (skipMoves.has(job)) break;
+          const r = await api.moveMediaFiles(w.paths, w.dir, { job, names: w.names });
+          went.push(...r.files);
+          why ||= r.stopped_by ?? r.errors[0] ?? "";
+          if (r.cancelled || r.stopped_by) break;
+        }
+      } catch (err) {
+        why = String(err);
+      }
+      const stopped = skipMoves.delete(job);
+      const done = new Set(went.map((m) => plainPath(m.from)));
+      const left = e.files.filter((m) => !done.has(plainPath(m.to)));
+      followFiles(went);
+      // A step the other way, and what is left as a step this way again.
+      if (went.length) {
+        const other: MoveEntry = { kind: "move", label: e.label, files: went };
+        if (back) redoStack = [...redoStack, other];
+        else undoStack = [...undoStack, other];
+      }
+      if (left.length) {
+        const same: MoveEntry = { ...e, files: left };
+        if (back) undoStack = [...undoStack, same];
+        else redoStack = [...redoStack, same];
+      }
+      const said = `Moved ${went.length === n ? what : `${went.length} of ${what}`} back to ${where}`;
+      if (!left.length) {
+        activity.finish(job, { label: said });
+        showUndoToast(said);
+      } else if (stopped) activity.finish(job, { state: "cancelled", detail: went.length ? `${went.length} of ${n} moved before stopping` : "Nothing was changed" });
+      else activity.finish(job, { state: "error", label: went.length ? said : `Couldn't move ${what} back to ${where}`, detail: why || "They aren't where they were any more" });
+      api.logEvent(`${back ? "UNDO" : "REDO"} ${e.label}: ${went.length} of ${n}`);
+      movingFiles = false;
+      countsGen++;
+      if (currentDir && went.length) {
+        const first = went[0].to.replace(/^\\\\\?\\/, "");
+        await openFolder(currentDir, { selectPath: shownIn(openDirs, parentOf(first), settings.s.includeSub) ? first : (active?.path ?? null), selectIndex: activeIndex });
+      }
+    };
+    moveQueue = moveQueue.then(run);
   }
   /** The delete that is going on. It is a step to undo from its first moment:
    *  Ctrl+Z ends it after the file it is at, and brings back what went. */
@@ -2599,7 +2800,8 @@
       return;
     }
     if (e.kind === "delete" && deleting?.run === e.run) return undoRunningDelete(deleting);
-    if (e.kind === "marks" && noMarks()) return;
+    if ((e.kind === "marks" || e.kind === "cuts") && noMarks()) return;
+    if (e.kind === "move") return takeBack(e, true);
     if (e.kind === "delete") {
       // Files come back out of the Trash — a real filesystem move, and one that
       // can arrive mid-way through a run of rapid Ctrl+Z presses. Confirm before
@@ -2629,7 +2831,7 @@
     undoStack = undoStack.slice(0, -1);
     redoStack = [...redoStack, e];
     if (e.kind === "develop") await develop.write(e.before);
-    showUndoToast(e.kind === "develop" ? `Undid: ${e.label}` : saidOf("Undid", e.label, await applySnaps(e.before, e.after)));
+    showUndoToast(e.kind === "develop" ? `Undid: ${e.label}` : e.kind === "cuts" ? applyCuts(e, true) : saidOf("Undid", e.label, await applySnaps(e.before, e.after)));
     api.logEvent(`UNDO ${e.label}`);
   }
   async function redoLast() {
@@ -2638,12 +2840,13 @@
       showUndoToast("Nothing to redo");
       return;
     }
-    if (e.kind === "marks" && noMarks()) return;
+    if ((e.kind === "marks" || e.kind === "cuts") && noMarks()) return;
+    if (e.kind === "move") return takeBack(e, false);
     redoStack = redoStack.slice(0, -1);
     if (e.kind === "delete") return; // never re-delete from history (see DeleteEntry)
     undoStack = [...undoStack, e];
     if (e.kind === "develop") await develop.write(e.after);
-    showUndoToast(e.kind === "develop" ? `Redid: ${e.label}` : saidOf("Redid", e.label, await applySnaps(e.after, e.before)));
+    showUndoToast(e.kind === "develop" ? `Redid: ${e.label}` : e.kind === "cuts" ? applyCuts(e, false) : saidOf("Redid", e.label, await applySnaps(e.after, e.before)));
     api.logEvent(`REDO ${e.label}`);
   }
 
@@ -3096,6 +3299,7 @@
     if (!picked) return;
     try {
       await api.relinkMissing(item.rel, picked);
+      followFiles([{ from: item.path, to: picked }]);
       const oldDir = item.rel.includes("/") ? item.rel.slice(0, item.rel.lastIndexOf("/")) : "";
       let more = 0;
       // Not from the drive root: there "the same folder" is the whole drive,
@@ -3370,6 +3574,7 @@
           ]
         : []),
       ...(videos >= 2 ? [{ label: "Merge into one video…", icon: "⧉", action: openMerge } as MenuEntry] : []),
+      ...(videos ? [{ label: videos > 1 ? `Export clips of ${videos} videos…` : "Export clips…", icon: "⇩", keys: stills ? undefined : `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openClips(ownFiles(ts.filter((i) => i.kind === "video"))) } as MenuEntry] : []),
       ...(videos ? [{ label: "Make a reel to music…", icon: "♫", action: () => void openReel() } as MenuEntry] : []),
       ...(stills
         ? [
@@ -3387,7 +3592,7 @@
                 { label: developShown ? "Close the panel" : "Open the panel", icon: "⛶", keys: ctx.kind === "video" ? undefined : "E", action: toggleDevelop },
               ],
             } as MenuEntry,
-            { label: stills > 1 ? `Export ${stills} photos…` : "Export photo…", icon: "⇩", keys: `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openExport(ts) } as MenuEntry,
+            { label: stills > 1 ? `Export ${stills} photos…` : "Export photo…", icon: "⇩", keys: videos ? undefined : `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openExport(ts) } as MenuEntry,
           ]
         : []),
       { separator: true },
@@ -3580,31 +3785,13 @@
     e.preventDefault();
   }
 
-  // ── long-press delete (no modal, no toast) ──────────────────────────────
-  function startHold() {
-    if (rejectedCount === 0 || !writable) return;
-    const t0 = performance.now();
-    const tick = () => {
-      holdMs = performance.now() - t0;
-      if (holdMs >= HOLD_MS) {
-        holdMs = 0;
-        executeDelete();
-      } else {
-        holdRAF = requestAnimationFrame(tick);
-      }
-    };
-    holdRAF = requestAnimationFrame(tick);
-  }
-  function endHold() {
-    cancelAnimationFrame(holdRAF);
-    holdMs = 0;
-  }
-  async function executeDelete() {
+  // ── long-press delete (no modal, no toast; DeleteRejected.svelte) ─────────
+  async function executeDelete(what: "photos" | "videos") {
     // Exactly the ones the button counts: the rejects of the folder being viewed.
     // It used to ask the catalog, which answers for the whole drive, so rejects
     // left in other folders went along unseen.
-    const paths = items.filter((i) => i.flag === "reject" && !i.missing).map((i) => i.path);
-    if (!paths.length || deleting) return;
+    const paths = items.filter((i) => i.flag === "reject" && !i.missing && (i.kind === "video") === (what === "videos")).map((i) => i.path);
+    if (!paths.length || deleting || !writable) return;
     const run = ++deleteRuns;
     let over: (r: TrashOutcome | null) => void = () => {};
     const mine = (deleting = { run, stop: false, ended: new Promise<TrashOutcome | null>((r) => (over = r)) });
@@ -3933,6 +4120,10 @@
       if (e.key === "Escape") photoExport.close();
       return;
     }
+    if (clipExport.open) {
+      if (e.key === "Escape") clipExport.close();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       openSettings();
       e.preventDefault();
@@ -4056,7 +4247,7 @@
     if (player) {
       // Ctrl+Space before plain Space, or the play toggle would swallow it.
       if ((e.key === " " || e.code === "Space") && (e.ctrlKey || e.metaKey)) {
-        player.toggleGlimpse?.();
+        player.toggleSkim();
         e.preventDefault();
         return;
       }
@@ -4068,13 +4259,29 @@
         e.preventDefault();
         return;
       }
-      if (e.key === "Escape" && player.clearMarkSelection?.()) { e.preventDefault(); return; }
+      if (e.key === "Escape" && player.letGo()) { e.preventDefault(); return; }
+      // While a part's label is up, the marks are for that part.
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const done = e.key >= "1" && e.key <= "5" ? player.ratePart(+e.key) : e.key === "`" ? player.ratePart(0) : k === "x" && !e.shiftKey ? player.rejectPart() : k === "u" ? player.clearPart() : false;
+        if (done) { e.preventDefault(); return; }
+      }
       // (Not with the second screen: there the grid is still in front of you,
       // and Shift+arrow goes on extending the selection in it.)
       if (!viewerOn && e.shiftKey && e.key === "ArrowRight") { player.seekBy(5); e.preventDefault(); return; }
       if (!viewerOn && e.shiftKey && e.key === "ArrowLeft") { player.seekBy(-5); e.preventDefault(); return; }
       if (e.key === "," || e.key === "<") { player.seekBy(-5); e.preventDefault(); return; }
       if (e.key === "." || e.key === ">") { player.seekBy(5); e.preventDefault(); return; }
+    }
+    // N skims, M grabs what is on screen; a key held down does it once.
+    if ((k === "n" || k === "m") && !e.ctrlKey && !e.metaKey && !e.altKey && active?.kind === "video" && !active.missing && !castDevice && !inTrashFolder) {
+      if (!e.repeat) {
+        if (k === "n") void skimHere(e.shiftKey);
+        else if (!player) showUndoToast("M grabs a part of the video you're watching. Enter opens it, N runs through it");
+        else if (e.shiftKey) player.shortenPart();
+        else if (!noMarks()) player.grabHere();
+      }
+      e.preventDefault();
+      return;
     }
     // Comparing: the arrows walk the compared shots, up/down by a row of two.
     if (comparing && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.startsWith("Arrow")) {
@@ -4273,7 +4480,7 @@
     if (item.kind === "raw") return "RAW";
     if (!st || st.folded) return null;
     if (role === "jpeg") return "JPEG";
-    if (role === "motion") return "Clip";
+    if (role === "motion" || item.clip_of) return "Clip";
     if (derivativeBadge(item.name)) return null; // says what it is on the other corner
     return role === "edit" ? "Edit" : role === "subclip" ? "Subclip" : null;
   }
@@ -4369,7 +4576,7 @@
         <span class="br">
           {#if develop.saved.has(item.path)}<span class="chp devdot" title="Developed: it has its own light, colour or look"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></span>{/if}
           {#if openFilm.has(item.path)}<span class="chp filmdot" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
-          {#if item.ranges?.length}<span class="chp cutdot" title={`${item.ranges.length} in/out range${item.ranges.length === 1 ? "" : "s"} marked: ${item.ranges.length === 1 ? "it goes" : "they go"} to Edit as ${item.ranges.length === 1 ? "a segment" : "separate segments"}`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
+          {#if item.ranges?.length}<span class="chp cutdot" title={`${item.ranges.length} part${item.ranges.length === 1 ? "" : "s"} of it marked`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
           {#if item.events.length}<span class="chp evtdot" title={`Event: ${item.events.join(", ")}`}>✦</span>{/if}
           {#if item.tags.length}
             <span class="chp tagdot" title={item.tags.join(", ")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.2V4.5a1 1 0 0 1 1-1h6.7a2 2 0 0 1 1.4.6l7.3 7.3a2 2 0 0 1 0 2.8l-5.7 5.7a2 2 0 0 1-2.8 0l-7.3-7.3a2 2 0 0 1-.6-1.4z"/><circle cx="8" cy="8" r="1.4"/></svg></span>
@@ -4486,6 +4693,7 @@
           <button class="sbItem" class:on={flagFilter === "unflagged"} onclick={() => (flagFilter = flagFilter === "unflagged" ? "all" : "unflagged")} title="Show only what you haven't picked or rejected yet">
             <i class="sbDot ring"></i><span class="sbName">Undecided</span><em>{undecidedCount}</em>
           </button>
+          <MomentsFilter {items} />
           {#if missingRels.length}
             <button class="sbItem" onclick={() => (missingOpen = true)} title="Catalog entries on this drive whose files are gone">
               <i class="sbDot miss"></i><span class="sbName">Missing on this drive</span><em>{missingRels.length}</em>
@@ -4966,19 +5174,22 @@
             <div class="kbRow"><span class="keys"><kbd>1</kbd>–<kbd>5</kbd></span><span>Star rating</span></div>
             <div class="kbRow"><span class="keys"><kbd>`</kbd></span><span>Clear stars</span></div>
             <div class="kbRow"><span class="keys"><kbd>6</kbd>–<kbd>9</kbd></span><span>Color label</span></div>
-            <div class="kbRow"><span class="keys">{#if isMac}<kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd>+<kbd>Z</kbd>{:else}<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd>{/if}</span><span>Undo / redo marks</span></div>
+            <div class="kbRow"><span class="keys">{#if isMac}<kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd>+<kbd>Z</kbd>{:else}<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd>{/if}</span><span>Undo / redo marks, parts and moves</span></div>
             <div class="kbGroup">Develop (photos)</div>
             <div class="kbRow"><span class="keys"><kbd>A</kbd></span><span>Auto, on everything selected</span></div>
             <div class="kbRow"><span class="keys"><kbd>\</kbd></span><span>Hold to see the photo as it came</span></div>
             <div class="kbRow"><span class="keys"><kbd>Z</kbd></span><span>100 % and back (or click the photo)</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>C</kbd> / <kbd>V</kbd></span><span>Copy / paste settings</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⌥" : "Alt"}</kbd>+<kbd>V</kbd></span><span>Same as the photo before</span></div>
-            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Export photos</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Export photos, or clips of videos</span></div>
             <div class="kbGroup">Video (Focus or second screen)</div>
             <div class="kbRow"><span class="keys"><kbd>Space</kbd></span><span>Play / pause</span></div>
-            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Space</kbd></span><span>Glimpse — sweep the clip to see what's in it</span></div>
+            <div class="kbRow"><span class="keys"><kbd>N</kbd></span><span>Skim: 2×, again 5×, 10×, then the next video. Shift: slower</span></div>
+            <div class="kbRow"><span class="keys"><kbd>M</kbd></span><span>Grab {settings.s.grabSeconds} s around what you see. Again: longer</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>M</kbd></span><span>The part just grabbed: a second shorter</span></div>
+            <div class="kbRow"><span class="keys"><kbd>1</kbd>–<kbd>5</kbd> <kbd>X</kbd> <kbd>U</kbd></span><span>For the part, while its label shows</span></div>
             <div class="kbRow"><span class="keys"><kbd>,</kbd> <kbd>.</kbd> · <kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>←/→</kbd></span><span>Step 5 s back / forward</span></div>
-            <div class="kbRow"><span class="keys"><kbd>[</kbd> <kbd>]</kbd></span><span>Set in / out point</span></div>
+            <div class="kbRow"><span class="keys"><kbd>[</kbd> <kbd>]</kbd></span><span>Set in / out of a part by hand</span></div>
             <div class="kbGroup">Beyond the keyboard</div>
             <div class="kbRow"><span class="keys">{@html MOUSE_SVG}</span><span>Right-click anything for its menu; mouse Back/Forward are remappable</span></div>
             <div class="kbRow"><span class="keys">{@html glyphSvg("🎮", 18)}</span><span>PS5/PS4 pad — Settings → Controls → Game controller (Create/Share shows its guide)</span></div>
@@ -5096,6 +5307,9 @@
     {#if photoExport.stage !== "closed"}
       <ExportSheet {writable} ondone={afterExport} onrejects={showRejects} />
     {/if}
+    {#if clipExport.open}
+      <ExportClips day={dayOf} onremember={rememberFrames} />
+    {/if}
 
     <!-- Confirm/notice modal: filesystem actions that undo can trigger, and
          delete failures whose real reason doesn't fit in the activity chip. -->
@@ -5198,7 +5412,8 @@
               const it = items.find((i) => i.path === path);
               if (it) it.ranges = r;
             }}
-            onchanged={(p) => void refreshAfterMediaOutput(p ?? null)}
+            oncuts={cutStep}
+            onexport={exportPart}
             bind:player={loupeComp}
           />
         {:else if viewMode === "loupe"}
@@ -5209,7 +5424,6 @@
             showInfo={showInfoOverlay}
             origin={active && showInfoOverlay ? origins.info(active) : null}
             onshow={showOther}
-            onchanged={refreshAfterMediaOutput}
             ontransport={onLoupeTransport}
             casting={!!castDevice}
             castPlayerState={castStatus.playerState}
@@ -5218,6 +5432,10 @@
               const it = items.find((i) => i.path === path);
               if (it) it.ranges = r;
             }}
+            oncuts={cutStep}
+            onexport={exportPart}
+            {nextVideo}
+            onnext={skimOnTo}
             bind:this={loupeComp}
           >
             {#if developing || developLeaving}
@@ -5412,22 +5630,8 @@
         <button class="ico" title="Reveal in file manager" aria-label="Reveal in file manager" onclick={() => active && api.reveal(active.path)}><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M18 13v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg></button>
         <span class="counts"><span class="pickCount">✓ {pickCount}</span><span class="rejectCount">✕ {rejectedCount}</span></span>
         <!-- Deleting the rejects sits beside their count, as a quiet button
-             you hold (it was a red button on the toolbar). -->
-        <button
-          class="btn sm hold delRejects"
-          disabled={!writable || rejectedCount === 0}
-          onpointerdown={startHold}
-          onpointerup={endHold}
-          onpointerleave={endHold}
-          onpointercancel={endHold}
-          title={rejectedCount ? `Hold to delete the ${rejectedCount} rejected here${filterChips.length ? ", also those your filters hide" : ""}. Rejects in other folders stay.` : "Nothing rejected here"}
-        >
-          <span class="hold-fill" style="width:{(holdMs / HOLD_MS) * 100}%"></span>
-          <span class="hold-lbl">
-            <svg class="btn-ico" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg>
-            <span class="actionText">Delete rejected</span>
-          </span>
-        </button>
+             you hold. Photos only; videos have a button of their own. -->
+        <DeleteRejected photos={rejectedCount - tally.rejectVideos} videos={tally.rejectVideos} videoBytes={tally.rejectVideoBytes} {writable} filtered={filterChips.length > 0} ondelete={executeDelete} />
       </div>
     {/if}
 
@@ -5708,9 +5912,6 @@
   .evtManageRow .tagrow span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ico.xs { width: 22px; height: 22px; font-size: var(--fs-sm); flex: 0 0 auto; }
 
-  .hold { position: relative; overflow: hidden; }
-  .hold-fill { position: absolute; left: 0; top: 0; bottom: 0; background: color-mix(in srgb, var(--reject) 35%, transparent); }
-  .hold-lbl { position: relative; z-index: 1; }
   .clearWrap { position: relative; }
   .clearMenu { position: absolute; top: 32px; right: 0; z-index: 35; width: 170px; padding: 6px; display: grid; gap: 2px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elev); box-shadow: var(--shadow); }
   .clearMenu button { text-align: left; padding: 7px 9px; border-radius: var(--radius-xs); color: var(--text-dim); font-size: var(--fs-sm); }
@@ -5721,7 +5922,6 @@
   .clearList .chk { font-size: var(--fs-md); color: var(--text); }
   /* Inline icon inside a toolbar text button — optically aligned with the label. */
   .btn-ico { vertical-align: -1px; margin-right: 4px; }
-  .hold-lbl .btn-ico { margin-right: 3px; }
   /* Cast to TV */
   .castWrap { position: relative; display: flex; align-items: center; gap: 5px; }
   .castBtn.on {
@@ -5776,7 +5976,7 @@
   /* Undo/redo feedback (Ctrl+Z / Ctrl+Y): transient, bottom-center, never
      intercepts the pointer. */
   /* A drive that can't be written to: its marks show, and can't be changed. */
-  .info.looking :is(.rate, .dot, .btn:not(.hold), .clearWrap, .tagx, .taginput) { opacity: 0.45; pointer-events: none; }
+  .info.looking :is(.rate, .dot, .btn, .clearWrap, .tagx, .taginput) { opacity: 0.45; pointer-events: none; }
   .undoToast {
     position: fixed;
     left: 50%;
@@ -6511,16 +6711,6 @@
   .tree { container-type: inline-size; }
   .tree-head { overflow: hidden; }
   @container (max-width: 270px) { .openLbl { display: none; } }
-  .delRejects {
-    flex: none; /* the tags give way, not the button */
-    margin-left: 6px;
-    color: var(--text-dim);
-    background: transparent;
-    border-color: var(--border-soft);
-  }
-  .delRejects:hover:not(:disabled) { color: var(--reject); border-color: color-mix(in srgb, var(--reject) 50%, var(--border)); }
-  .delRejects .hold-fill { background: color-mix(in srgb, var(--reject) 30%, transparent); }
-
   /* One control language with Settings and Edit (audit T1): segmented groups
      with a raised selected segment; toggles that are on get an accent tint,
      not a solid fill. 28 px targets (audit A2). */

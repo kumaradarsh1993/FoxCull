@@ -5,6 +5,7 @@ mod cameras;
 mod cast;
 mod catalog;
 mod clipboard;
+mod clips;
 mod color;
 mod commands;
 mod config;
@@ -267,7 +268,6 @@ pub fn run() {
             commands::get_trim,
             commands::set_trim,
             commands::clear_trim,
-            commands::trim_video,
             develop_cmds::develop_get,
             develop_cmds::develop_set,
             develop_cmds::develop_auto,
@@ -285,7 +285,8 @@ pub fn run() {
             commands::analyze_beats,
             commands::reel_export,
             commands::video_range_strip,
-            commands::export_video_segments,
+            clips::export_clips,
+            clips::clip_items,
             commands::edit_export,
             exports::exports_now,
             exports::export_stop,

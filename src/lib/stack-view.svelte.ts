@@ -59,6 +59,11 @@ class StackView {
     if (!keep) this.flipped = new Set();
   }
 
+  /** Clips that were just exported from videos that are listed. */
+  add(more: MediaItem[]) {
+    this.files = [...this.files, ...more];
+  }
+
   // ── which files belong together ───────────────────────────────────────────
 
   private units = $derived(unitsOf(this.files.filter((f) => !f.missing), this.apart));

@@ -31,7 +31,8 @@ import type {
   MediaProbe,
   EditSnapshotRequest,
   VideoSegment,
-  SegmentExportOutcome,
+  ClipShape,
+  ClipWanted,
   EventInfo,
   ScanReport,
   RelinkOutcome,
@@ -273,8 +274,8 @@ export const api = {
     ),
   /** Move (or with `copy`, copy) files into `dest`, on this drive or another.
    *  Progress arrives as `activity` events under `job`; stop with `cancelJob`. */
-  moveMediaFiles: (paths: string[], dest: string, opts: { copy?: boolean; job?: string } = {}) =>
-    invoke<MoveOutcome>("move_media_files", { paths, dest, copy: opts.copy ?? false, job: opts.job ?? null }),
+  moveMediaFiles: (paths: string[], dest: string, opts: { copy?: boolean; job?: string; names?: string[] } = {}) =>
+    invoke<MoveOutcome>("move_media_files", { paths, dest, copy: opts.copy ?? false, job: opts.job ?? null, names: opts.names ?? null }),
   /** Stop a running job (a move, a merge). False when it already finished. */
   cancelJob: (id: string) => invoke<boolean>("cancel_job", { id }).catch(() => false),
   /** Hold a job where it is, or let it go on. */
@@ -332,8 +333,6 @@ export const api = {
   setTrim: (path: string, inS: number, outS: number) =>
     invoke<void>("set_trim", { path, inS, outS }),
   clearTrim: (path: string) => invoke<void>("clear_trim", { path }).catch(() => {}),
-  trimVideo: (path: string, inS: number, outS: number) =>
-    invoke<string>("trim_video", { path, inS, outS }),
   /** Each clip's marked ranges (segments, else trim) from its own drive's
    *  catalog, whatever drive the library is showing. */
   videoRanges: (paths: string[]) => invoke<Record<string, VideoSegment[]>>("video_ranges", { paths }),
@@ -342,8 +341,15 @@ export const api = {
   /** Never with a `.catch` here: it hid every failed save. See `saves`. */
   setVideoSegments: (path: string, segments: VideoSegment[]) =>
     invoke<void>("set_video_segments", { path, segments }),
-  exportVideoSegments: (path: string, segments: VideoSegment[]) =>
-    invoke<SegmentExportOutcome>("export_video_segments", { path, segments }),
+  /** Parts of videos as files of their own, in `FoxCull Clips`. Progress under
+   *  `job`; each clip is told as it's done (`onClipMade`). `left`: which of
+   *  `clips` weren't made. */
+  exportClips: (clips: ClipWanted[], shape: ClipShape, job: string) =>
+    invoke<{ made: number; left: number[] }>("export_clips", { clips, shape, job }),
+  /** Those files as the library lists them. */
+  clipItems: (paths: string[]) => invoke<MediaItem[]>("clip_items", { paths }),
+  onClipMade: (cb: (path: string) => void): Promise<UnlistenFn> =>
+    listen<string>("clip-made", (e) => cb(e.payload)),
   /** Queue an export; its id. Exports run one after another. */
   editExport: (req: EditExportRequest) => invoke<number>("edit_export", { req }),
   exportsNow: () => invoke<ExportNow[]>("exports_now").catch(() => []),

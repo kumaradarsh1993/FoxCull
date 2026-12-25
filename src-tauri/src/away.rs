@@ -67,7 +67,7 @@ fn has_marks(m: &MediaMeta) -> bool {
 }
 
 fn same_marks(a: &MediaMeta, b: &MediaMeta) -> bool {
-    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.events.clone());
+    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.segments_more.clone(), m.events.clone());
     of(a) == of(b)
 }
 

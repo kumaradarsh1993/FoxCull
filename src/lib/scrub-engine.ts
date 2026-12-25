@@ -438,6 +438,28 @@ export class ScrubEngine {
     return frame;
   }
 
+  /** What a clip that comes next needs: its index and a decoder, ready. */
+  private static early: { path: string; engine: Promise<ScrubEngine> } | null = null;
+  static prepare(path: string) {
+    if (ScrubEngine.early?.path === path) return;
+    ScrubEngine.dropEarly();
+    const engine = ScrubEngine.open(path);
+    engine.catch(() => {}); // whoever opens it hears why
+    ScrubEngine.early = { path, engine };
+  }
+  /** `open`, or the one made ready for it. */
+  static take(path: string, isStale?: () => boolean): Promise<ScrubEngine> {
+    const early = ScrubEngine.early;
+    if (early?.path !== path) return ScrubEngine.open(path, isStale);
+    ScrubEngine.early = null;
+    return early.engine;
+  }
+  static dropEarly() {
+    const early = ScrubEngine.early;
+    ScrubEngine.early = null;
+    early?.engine.then((e) => e.close()).catch(() => {});
+  }
+
   close() {
     this.closed = true;
     this.wanted = null;
@@ -463,12 +485,14 @@ export function paintFrame(
   boxW: number,
   boxH: number,
   rotation: number,
+  /** Share of the full sharpness, for pictures that pass quickly. */
+  detail = 1,
 ) {
   const swap = rotation === 90 || rotation === 270;
   const fw = swap ? frame.displayHeight : frame.displayWidth;
   const fh = swap ? frame.displayWidth : frame.displayHeight;
   if (!fw || !fh || boxW <= 0 || boxH <= 0) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2) * detail;
   const scale = Math.min(boxW / fw, boxH / fh);
   const w = Math.max(1, Math.round(fw * scale * dpr));
   const h = Math.max(1, Math.round(fh * scale * dpr));

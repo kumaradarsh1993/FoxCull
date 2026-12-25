@@ -77,7 +77,8 @@ pub(crate) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
             stored TEXT PRIMARY KEY,
             marks  TEXT NOT NULL
         );",
-    )
+    )?;
+    conn.execute_batch(crate::clips::TABLE)
 }
 
 fn camera_row(r: &Row<'_>, at: usize) -> rusqlite::Result<CameraRow> {
@@ -116,13 +117,14 @@ pub(crate) fn move_caches(conn: &Connection, from: &str, to: &str) -> rusqlite::
     for table in ["cameras", "durations", "shapes", "apart"] {
         conn.execute(&format!("UPDATE OR REPLACE {table} SET rel = ?2 WHERE rel = ?1"), params![from, to])?;
     }
-    Ok(())
+    crate::clips::moved(conn, from, to)
 }
 
 pub(crate) fn forget_caches(conn: &Connection, rel: &str) {
     for table in ["cameras", "durations", "shapes", "apart"] {
         let _ = conn.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel]);
     }
+    let _ = conn.execute("DELETE FROM clips WHERE rel = ?1", params![rel]);
 }
 
 const REMOVED: &str =
