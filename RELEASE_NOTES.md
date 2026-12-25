@@ -1,13 +1,20 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Delete rejected now stays in the folder you're in
+## See which camera took it, and which files are Google's copies
 
-The "Delete rejected" button showed the number of rejects in the open folder, but it deleted the
-rejects in every other folder on the drive as well. Now it deletes exactly the ones it counts.
+**Filter by camera.** Filters now lists every phone and camera in the open folder with a count. Pick
+one or several. The pencil gives one your own name, like "Papa's phone", and it's used everywhere.
+You can also sort and group by camera under Arrange.
 
-If you've used it in an earlier version, open FoxCull's Trash and check that nothing from another
-folder went with it. Anything there can be put back.
+**Google Photos copies are marked.** Files that came out of a Google Photos download get a small
+cloud. In Filters you can show only those, hide them, or show just the ones whose original is in
+the same view, which are the safest to delete.
 
-**Coming from nightly .21, .22 or .23?** This also has the fix for exports from Edit that could
-stop partway and never finish.
+**Compare with the original.** Press I on a Google copy to see its original, both sizes, and why
+FoxCull thinks they're the same photo. "Show the original" takes you there and back.
+
+Some older phone videos don't record which phone took them. They're listed as "Not recorded".
+
+**Coming from nightly .25 or earlier?** "Delete rejected" now removes only the rejects in the folder
+you're in. Before, it also deleted rejects in other folders on the drive.
