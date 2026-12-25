@@ -117,9 +117,9 @@ const ETA_KEEP_SAMPLES = 6;
 const ETA_MIN_SPAN_MS = 2500;
 const ETA_MIN_SAMPLES = 3;
 
-/** Without a sign of life for this long, a job is said to stand still. Twice the
- *  longest silence measured in healthy work of its kind, and at least a minute:
- *  see "How long is too long" in docs/design/activity.md. */
+/** Without a sign of life for this long, a job is said to stand still. The
+ *  longest silence measured in healthy work was 3 seconds: see "How long is
+ *  too long" in docs/design/activity.md. */
 const STALL_MS: Partial<Record<JobKind, number>> = { thumbs: 60_000, dates: 60_000 };
 const STALL_DEFAULT_MS = 120_000;
 /** Finding faces reports file by file, and works slowly on purpose. */

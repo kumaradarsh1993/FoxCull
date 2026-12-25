@@ -67,4 +67,9 @@ const make = () => {
   s.on("segments", (to) => to.forEach((t) => (on[t.path] = t.value))); on.a = [1, 2];
   eq([await s.put("segments", ["a"], [[1, 2]], [[1]], async () => db.tries++), on.a, db.tries, s.trouble, Date.now() - t0 < 100], [false, [1], 0, null, true], "blocked");
 }
+{ // what is on its way is known, and forgotten once it is there
+  const { s } = make(); let go; const first = s.put("segments", ["a"], [[1]], [[]], () => new Promise((r) => (go = r))); const second = s.put("segments", ["a"], [[1, 2]], [[1]], async () => {});
+  eq([s.coming("segments", "a"), s.coming("segments", "b"), s.coming("rating", "a")], [[1, 2], undefined, undefined], "on its way");
+  go(); await Promise.all([first, second]); await s.settled(); eq(s.coming("segments", "a"), undefined, "arrived");
+}
 console.log(ok, "checks passed");

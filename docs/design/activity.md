@@ -61,7 +61,15 @@ left, not what went already.
 with Stop and Try again, instead of a time left that isn't true. ffmpeg says nothing for minutes while it
 finishes a large file, so what counts there is whether the process still reads, writes or calculates.
 
-*How long is too long:* @@TABLE@@
+*How long is too long.* Measured on the real app, the longest silence of healthy work:
+
+| Work | Longest silence seen | Said to stand still after |
+|---|---|---|
+| Merge, joining and converting | 2.6 s | 2 minutes |
+| Photo export from RAW files | 2.9 s | 2 minutes |
+| Every other job he starts | not measured one by one | 2 minutes |
+| Thumbnails, when photos were taken | not measured one by one | 1 minute |
+| Finding faces | it waits on purpose while the computer is in use | 10 minutes, and only while it says it works |
 
 **Stop** is there for every job that can end between two pieces of work: what is done stays, half a file never
 does. **Pause** is there where nothing is lost by it: moves, copies, merges, photo exports, subclips, the Trash

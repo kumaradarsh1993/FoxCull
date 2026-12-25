@@ -21,6 +21,8 @@ class CloseLater {
     this.on = true;
     this.since = Date.now();
     this.idle = 0;
+    // One that is paused would keep it waiting for ever.
+    for (const j of activity.foreground) if (j.paused) activity.pause(j.id, false);
     this.timer ??= setInterval(() => void this.look(), 1000);
     void api.outOfTheWay();
   }

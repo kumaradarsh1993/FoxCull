@@ -491,10 +491,12 @@
       posterSrc = null;
       // Segments are the one model now. A clip trimmed under the old single
       // in/out (the `trims` table) becomes one segment, once.
-      cutsRead = false;
+      cutsRead = "reading";
       Promise.all([api.getVideoSegments(it.path).catch(() => null), api.getTrim(it.path).catch(() => null)]).then(([segs, trim]) => {
         if (my !== epoch) return;
-        cutsRead = segs !== null;
+        // A save that is still on its way is newer than what the catalog has.
+        segs = (saves.coming("segments", it.path) as VideoSegment[] | undefined) ?? segs;
+        cutsRead = segs ? "yes" : "no";
         let list = normalize(segs ?? []);
         if (segs && !list.length && trim && trim[1] > trim[0]) {
           list = normalize([{ in_s: trim[0], out_s: trim[1] }]);
@@ -1006,8 +1008,8 @@
   }
   /** The segments as last saved, or on their way there. */
   let cuts: VideoSegment[] = [];
-  /** They were read: an empty list means there are none. */
-  let cutsRead = false;
+  /** Only when they were read does an empty list mean that there are none. */
+  let cutsRead: "reading" | "yes" | "no" = "reading";
   $effect(() => {
     saves.on("segments", (to) => {
       for (const s of to) {
@@ -1024,10 +1026,10 @@
   function persistMarks() {
     if (!item) return;
     const path = item.path;
-    if (!cutsRead) {
+    if (cutsRead !== "yes") {
       // Saving now would write over the ones that are there.
       marks = { segments: [], open: null, last: null };
-      return toast("This clip's in and out points can't be read right now. Open it again");
+      return toast(cutsRead === "reading" ? "One moment, this clip is still opening" : "This clip's in and out points can't be read right now. Open it again");
     }
     const [was, want] = [cuts, marks.segments.map((x) => ({ ...x }))];
     cuts = want;

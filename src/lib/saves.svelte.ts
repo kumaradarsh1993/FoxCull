@@ -115,6 +115,17 @@ export class Saves {
     this.tookBack(all);
   }
 
+  /** What this file will have when everything on its way is saved. Undefined:
+   *  nothing is, so the catalog has the last word. */
+  coming(field: Field, path: string): Value | undefined {
+    for (let n = this.queue.length - 1; n >= 0; n--) {
+      const o = this.queue[n];
+      const at = o.field === field ? o.paths.indexOf(path) : -1;
+      if (at >= 0) return copy(o.want[at]);
+    }
+    return undefined;
+  }
+
   /** Everything on its way is saved, or was given up. Before another drive's
    *  catalog is opened: a save that is late must not land in that one. */
   async settled() {
