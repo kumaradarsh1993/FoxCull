@@ -126,6 +126,8 @@ class DevelopSession {
   /** Settings at the last save: what an undo goes back to. */
   private base: Develop | null = null;
   private label = "";
+  /** The last photo that was open here, also when a video came after it. */
+  private last: string | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private held = false;
   /** Saves go out one after the other, so the last one also arrives last. */
@@ -193,7 +195,10 @@ class DevelopSession {
       return;
     }
     this.save();
-    if (this.item && next) this.previous = this.item.path;
+    if (next) {
+      if (this.last && this.last !== next.path) this.previous = this.last;
+      this.last = next.path;
+    }
     this.item = next;
     this.hover = null;
     this.before = false;

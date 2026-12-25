@@ -4035,7 +4035,11 @@
     }
     // Settings is a modal sheet with its own keys (Esc, ⌘F); nothing reaches
     // the library behind it. ⌘, opens it, as in every Mac app.
-    if (settingsOpen || photoExport.stage !== "closed") return;
+    if (settingsOpen) return;
+    if (photoExport.stage !== "closed") {
+      if (e.key === "Escape") photoExport.close();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       openSettings();
       e.preventDefault();

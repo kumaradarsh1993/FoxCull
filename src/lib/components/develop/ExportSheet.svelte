@@ -1,6 +1,6 @@
 <script lang="ts">
   // Export photos: one window that asks, shows how it goes, and says what came out.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { api } from "$lib/api";
   import { activity, fmtBytes } from "$lib/activity.svelte";
   import { develop, name } from "$lib/develop-session.svelte";
@@ -51,8 +51,9 @@
   let asked = 0;
   $effect(() => {
     if (x.stage !== "ask" || !x.chosen.length) return;
+    void [choice.size, choice.custom, choice.quality]; // where they go doesn't matter here
     const paths = x.chosen.map((i) => i.path);
-    const options = x.options();
+    const options = untrack(() => x.options());
     const mine = ++asked;
     guessing = true;
     const t = setTimeout(async () => {
