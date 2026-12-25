@@ -7486,7 +7486,7 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
     let mut done = 0u64;
     let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new(), cancelled: false };
     let mut batch: Vec<(String, String, String, i64)> = Vec::new();
-    for p in &paths {
+    for (i, p) in paths.iter().enumerate() {
         if progress.stopped() {
             out.cancelled = true;
             break;
@@ -7533,7 +7533,9 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
                 let gone = crate::jobs::drive_fault(&e, &src, &drive.recycle);
                 out.failed.push(p.clone());
                 if let Some(why) = gone {
-                    out.errors.push(why);
+                    // The rest wasn't touched: say so, or they'd leave the grid.
+                    out.failed.extend(paths[i + 1..].iter().cloned());
+                    out.errors = vec![why];
                     break;
                 }
                 out.errors.push(e);

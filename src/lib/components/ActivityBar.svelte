@@ -16,7 +16,6 @@
   //   * Housekeeping (thumbnails, capture dates) is shown smaller and greyer,
   //     and never kept once it ends.
   import { activity, FRESH_MS, fmtBytes, fmtDuration, fmtEta, type Job } from "$lib/activity.svelte";
-
   import { closeLater } from "$lib/close-later.svelte";
 
   let expanded = $state(false);

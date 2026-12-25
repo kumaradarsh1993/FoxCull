@@ -433,7 +433,6 @@ fn save(dir: &Path, src: &Path, bytes: &[u8], copied: bool) -> Result<PathBuf, S
     let ext = src.extension().filter(|_| copied).map_or("jpg".into(), |e| e.to_string_lossy().into_owned());
     let tmp = dir.join(format!("{stem}.{}-{}.part", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     crate::procs::scratch_add(&tmp);
-    crate::procs::scratch_add(&tmp);
     let write = || {
         std::fs::write(&tmp, bytes)?;
         if std::fs::metadata(&tmp)?.len() != bytes.len() as u64 {

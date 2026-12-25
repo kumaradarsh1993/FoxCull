@@ -47,4 +47,41 @@ What was wrong, worst first:
 
 ## How it works
 
-*(filled in with the building; see `docs/changes/`)*
+Marks, and a drive that can't be written to: `docs/changes/2026-12-25-marks-that-stay.md`. The rest:
+
+**One place for all of it**, the card at the foot of the sidebar; its list has Running, Waiting, Failed and
+Finished. Each job says what it does, how far it is, how long it still takes, and has Stop.
+
+**Words.** What he can see anyway (a folder that appeared, files that left the grid) gets no message. A job is
+named after what it does for him ("Making thumbnails"). A failure is one sentence on what happened and one on
+what to do; it stays in view until it is read, and in the list until it is dismissed. "Try again" does what is
+left, not what went already.
+
+**No progress.** Every report is a sign of life. A job without one for a while says "No progress for 2 minutes",
+with Stop and Try again, instead of a time left that isn't true. ffmpeg says nothing for minutes while it
+finishes a large file, so what counts there is whether the process still reads, writes or calculates.
+
+*How long is too long:* @@TABLE@@
+
+**Stop** is there for every job that can end between two pieces of work: what is done stays, half a file never
+does. **Pause** is there where nothing is lost by it: moves, copies, merges, photo exports, subclips, the Trash
+and the list for Google Photos. Film and reel exports have Stop and the queue, no Pause (decided 25 December 2026).
+
+**A drive that is full, locked or gone** ends the whole job with one sentence, instead of one error per file.
+The open drive is looked at every ten seconds while the window is in use, and the line over the photos says so
+for as long as it is gone or full.
+
+**Closing** while he waits for something asks: Finish first, then close / Stop and close / Cancel. To finish,
+FoxCull goes to the taskbar and closes itself; a job that fails meanwhile keeps it open, and its button on the
+taskbar asks for a look. Housekeeping (thumbnails, dates, playable copies) never asks: it starts over by itself.
+
+**Awake.** While a job he started runs, the computer doesn't fall asleep by itself. Not for housekeeping, and not
+while the job is paused. The screen may go dark as always.
+
+| Where | What |
+|---|---|
+| `src/lib/activity.svelte.ts` | Every job: progress, time left, standing still, Try again, read or not |
+| `src/lib/components/ActivityBar.svelte` | The card and its list |
+| `src/lib/close-later.svelte.ts`, `drive-watch.svelte.ts` | Finish first, then close; is the drive still there |
+| `src-tauri/src/jobs.rs` | Awake, the bar on the taskbar, faults of a drive in plain words |
+| `src-tauri/src/procs.rs` | Every ffmpeg: Pause, Stop, ending with FoxCull, half-written files, is it doing anything |

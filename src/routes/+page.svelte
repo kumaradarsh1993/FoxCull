@@ -3601,7 +3601,8 @@
     // a review of the rejects, back where the culling was.
     const failed = new Set(out.failed);
     const gone = new Set(paths.filter((p) => !failed.has(p)));
-    items = items.filter((i) => !gone.has(i.path));
+    // (Stopped half way: only reading the folder again tells which are left.)
+    if (!out.cancelled) items = items.filter((i) => !gone.has(i.path));
     if (flagFilter === "reject" && !items.some((i) => i.flag === "reject")) flagFilter = "all";
     if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
   }
