@@ -2015,7 +2015,9 @@
       const verb = copy ? "Copied" : "Moved";
       const open = { label: "Open folder", run: () => void openFolder(dest) };
       // "Try again" is for what is left, not for what went already.
-      const rest = paths.filter((p) => !r.files.some((f) => samePath(f.from, p)));
+      const plain = (p: string) => p.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").toLowerCase();
+      const went = new Set(r.files.map((f) => plain(f.from)));
+      const rest = paths.filter((p) => !went.has(plain(p)));
       activity.setAgain(job, () => movePathsTo(rest, dest, copy));
       if (r.stopped_by) {
         activity.finish(job, {

@@ -221,9 +221,8 @@ pub struct DriveState {
     free: Option<u64>,
 }
 
-/// Cheap enough to ask every few seconds: Windows and macOS answer both from
-/// memory, so it doesn't wake a drive that is asleep. `async`: one that hangs
-/// must not hold up the window.
+/// Asked every ten seconds while the window is in use. `async`: a drive that
+/// hangs must not hold up the window.
 #[tauri::command(async)]
 pub fn drive_state(state: State<'_, AppState>) -> Option<DriveState> {
     let root = state.root.lock().clone()?;

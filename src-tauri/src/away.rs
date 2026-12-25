@@ -72,7 +72,7 @@ pub fn drive_name(p: &Path) -> String {
 fn reason(err: &str) -> &'static str {
     let e = err.to_lowercase();
     match () {
-        _ if e.contains("locked") || e.contains("busy") => "another program is using its catalog",
+        _ if e.contains("locked") || e.contains("busy") => "its catalog is in use by another program",
         _ if e.contains("full") => "it is full",
         _ if e.contains("readonly") || e.contains("read-only") || e.contains("unable to open") => "it can't be written to",
         _ => "it doesn't answer",
@@ -98,7 +98,10 @@ pub fn catalog_trouble(state: State<'_, AppState>, catalog: State<'_, Catalog>, 
             crate::log::line(&format!("CATALOG couldn't be opened again: {e}"));
         }
     }
-    why.replacen("it ", &format!("{name} "), 1).replacen("its catalog", &format!("the catalog of {}", name.replacen("Drive", "drive", 1)), 1)
+    match why.strip_prefix("it ") {
+        Some(rest) => format!("{name} {rest}"),
+        None => why.replacen("its catalog", &format!("the catalog on {}", name.replacen("Drive ", "drive ", 1)), 1),
+    }
 }
 
 #[cfg(test)]
@@ -135,7 +138,7 @@ mod tests {
 
     #[test]
     fn reasons_in_words() {
-        assert_eq!(reason("database is locked"), "another program is using its catalog");
+        assert_eq!(reason("database is locked"), "its catalog is in use by another program");
         assert_eq!(reason("database or disk is full"), "it is full");
         assert_eq!(reason("attempt to write a readonly database"), "it can't be written to");
         assert_eq!(reason("disk I/O error"), "it doesn't answer");

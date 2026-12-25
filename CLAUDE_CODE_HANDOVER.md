@@ -1,5 +1,13 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (afternoon, 4) — moves on Windows keep their marks
+
+Nightly .33, one fix. `drive_root` didn't know the `\\?\P:\` form that `canonicalize` returns, answered `C:\`, and a move or
+copy wrote the marks to `<app data>\libraries\C\catalog.sqlite`. In .3 to .32, Windows only. Unit test
+`a_drive_is_the_same_in_the_long_form`; checked in the app within a drive and across two.
+**Lesson:** a test of a move must read the catalog afterwards, not only the folder.
+**Next:** quick leafing with Develop open (.34), marks that can't be saved, People, video moments.
+
 ## 2026-12-25 (afternoon, 3) — a folded stack is one thing
 
 Nightly .32. Ledger `docs/changes/2026-12-25-stacks.md`; rules in `src/lib/stacks.ts`, checked by

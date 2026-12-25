@@ -7792,7 +7792,8 @@ fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
     let mut n = 0usize;
     let mut done = Vec::new();
     for s in &stored {
-        if progress.stopped() {
+        // (On a drive that went, every file looks as if it were gone already.)
+        if progress.stopped() || !recycle.is_dir() {
             break;
         }
         if !known.contains(s) {
@@ -7814,7 +7815,11 @@ fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
     catalog.remove_trash(&done);
     crate::library::trash_lost(&catalog, &done);
     write_trash_index(&recycle, &catalog);
-    progress.end();
+    if n < stored.len() && progress.stopped() {
+        progress.end_with("cancelled", None, Some(format!("{n} of {} were deleted before that", stored.len())));
+    } else {
+        progress.end();
+    }
     n
 }
 
