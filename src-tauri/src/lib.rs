@@ -12,6 +12,7 @@ mod develop_cmds;
 mod developed;
 mod edit_screens;
 mod exif_write;
+mod frame;
 mod exports;
 mod films;
 mod folders;

@@ -4,7 +4,8 @@
 // commands are described in docs/design/develop.md.
 import { SvelteMap } from "svelte/reactivity";
 import { api } from "./api";
-import type { Develop, DevelopOpened, DevelopPicture, LookInfo, MediaItem } from "./types";
+import { largest, sameFrame, tidyFrame, turnedRatio, turnFrame, type Box } from "./frame";
+import type { Develop, DevelopOpened, DevelopPicture, Frame, LookInfo, MediaItem } from "./types";
 
 // ── the sliders ─────────────────────────────────────────────────────────────
 
@@ -49,6 +50,8 @@ export const DETAIL: SliderDef[] = [
   s("grain", "Grain", "The texture of film", { min: 0 }),
   s("vignette", "Vignette", "Left darkens the corners, right lightens them"),
 ];
+/** Turns a photo until its horizon is level. */
+export const STRAIGHTEN: SliderDef = { key: "exposure", label: "Straighten", min: -15, max: 15, step: 0.1, hint: "Tilts the photo until the horizon is level" };
 /** What Auto decides. */
 const AUTO_KEYS = [...LIGHT, ...COLOUR].map((d) => d.key);
 const ALL_KEYS = [...LIGHT, ...COLOUR, ...DETAIL].map((d) => d.key);
@@ -62,6 +65,8 @@ export function tidy(d: Develop | null | undefined): Develop | null {
     out.look = d.look;
     if (d.amount !== undefined && d.amount !== 1) out.amount = d.amount;
   }
+  const frame = tidyFrame(d.frame);
+  if (frame) out.frame = frame;
   if (!Object.keys(out).length) return null;
   if (d.auto) out.auto = true;
   return out;
@@ -70,8 +75,11 @@ export function tidy(d: Develop | null | undefined): Develop | null {
 export function same(a: Develop | null | undefined, b: Develop | null | undefined): boolean {
   const x = tidy(a) ?? {};
   const y = tidy(b) ?? {};
-  return ALL_KEYS.every((k) => Math.abs((x[k] ?? 0) - (y[k] ?? 0)) < 1e-4) && (x.look ?? null) === (y.look ?? null) && Math.abs((x.amount ?? 1) - (y.amount ?? 1)) < 1e-4 && !!x.auto === !!y.auto;
+  return ALL_KEYS.every((k) => Math.abs((x[k] ?? 0) - (y[k] ?? 0)) < 1e-4) && (x.look ?? null) === (y.look ?? null) && Math.abs((x.amount ?? 1) - (y.amount ?? 1)) < 1e-4 && !!x.auto === !!y.auto && sameFrame(x.frame, y.frame);
 }
+/** Settings `d` in the frame `f`: a crop belongs to its photo, so it stays when
+ *  settings move between photos. */
+const inFrame = (d: Develop | null | undefined, f: Frame | undefined): Develop | null => tidy({ ...(d ?? {}), frame: f });
 
 export const isPhoto = (i: MediaItem | null | undefined): i is MediaItem => !!i && (i.kind === "image" || i.kind === "raw");
 
@@ -111,8 +119,10 @@ class DevelopSession {
   looks = $state.raw<LookInfo[]>([]);
   /** This photo in every look, in the order of `looks`. */
   strip = $state.raw<DevelopPicture[]>([]);
-  /** Copied settings. */
+  /** Copied settings; with a crop only when that was asked for. */
   clip = $state.raw<Develop | null>(null);
+  /** The crop box is on the photo, to be dragged. */
+  cropping = $state(false);
   /** The photo worked on before this one. */
   previous = $state<string | null>(null);
 
@@ -140,9 +150,10 @@ class DevelopSession {
   private jobs = 0;
 
   path = $derived(this.item?.path ?? null);
-  /** What the picture should show right now; null for the photo as it came. */
+  /** What the picture should show right now; null for the photo as it came. The
+   *  frame stays for "before": the same picture, so that the light can be compared. */
   shown = $derived.by<Develop | null>(() => {
-    if (this.before) return null;
+    if (this.before) return inFrame(null, this.d.frame);
     if (this.hover !== null) return { ...this.d, look: this.hover, amount: this.hover === this.d.look ? (this.d.amount ?? 1) : 1 };
     return tidy(this.d);
   });
@@ -207,6 +218,7 @@ class DevelopSession {
     this.saveError = null;
     this.thinking = false;
     this.held = false;
+    this.cropping = false;
     this.adopt(next ? (this.saved.get(next.path) ?? null) : null);
   }
 
@@ -242,6 +254,47 @@ class DevelopSession {
     this.change({ ...this.d, look, amount: 1 }, look ? `Look: ${this.lookName(look)}` : "No look");
   }
   lookName = (id: string | null | undefined) => this.looks.find((l) => l.id === id)?.name ?? "";
+
+  // ── the frame ─────────────────────────────────────────────────────────────
+
+  /** Width over height of the open photo, after its quarter turns. */
+  ratio = $derived(turnedRatio(this.info ? this.info.width / this.info.height : 1.5, this.d.frame));
+
+  private setFrame(f: Frame, label: string) {
+    this.change({ ...this.d, frame: tidyFrame(f) }, label);
+  }
+  turn(right: boolean) {
+    const f = turnFrame({ ...this.d.frame, ratio: this.cropping ? this.shape : this.d.frame?.ratio }, right);
+    this.shape = f.ratio ?? "free";
+    this.setFrame(f, right ? "Turn right" : "Turn left");
+  }
+  straighten(v: number) {
+    const angle = Math.round(Math.min(STRAIGHTEN.max, Math.max(STRAIGHTEN.min, v)) * 10) / 10;
+    this.setFrame({ ...this.d.frame, angle }, "Straighten");
+  }
+  crop(box: Box) {
+    this.setFrame({ ...this.d.frame, crop: box, ratio: this.shape }, "Crop");
+  }
+  /** The shape the box is held to. Kept here too: without a box there is nothing
+   *  to save it with. */
+  shape = $state("free");
+  setShape(id: string) {
+    this.shape = id;
+    const angle = this.d.frame?.angle ?? 0;
+    const box = largest(id, this.ratio, angle);
+    this.setFrame({ ...this.d.frame, crop: box ?? this.d.frame?.crop ?? null, ratio: id }, "Crop");
+  }
+  startCrop(on = !this.cropping) {
+    if (on && (!this.path || this.failed)) return;
+    if (on) this.shape = this.d.frame?.ratio ?? "free";
+    this.cropping = on;
+    if (!on) this.save();
+  }
+  uncrop() {
+    this.shape = "free";
+    this.setFrame({}, "Whole photo");
+  }
+
   /** A slider is being dragged: one drag is one step for undo, and one save. */
   hold() {
     this.held = true;
@@ -317,16 +370,17 @@ class DevelopSession {
     if (!(await this.write(after)) && this.saveError) this.say(`Couldn't save: ${this.saveError}`);
   }
 
-  copy(from: string | null = this.path) {
+  copy(from: string | null = this.path, crop = false) {
     if (!from) return;
     this.save();
-    this.clip = this.saved.get(from) ?? {};
-    this.say(tidy(this.clip) ? "Settings copied" : "Copied: this photo has no settings, so pasting resets");
+    const d = this.saved.get(from) ?? {};
+    this.clip = inFrame(d, crop ? d.frame : undefined) ?? {};
+    this.say(crop ? "Settings and crop copied" : tidy(this.clip) ? "Settings copied" : "Copied: this photo has no settings, so pasting resets");
   }
   paste(paths: string[]) {
     const clip = this.clip;
     if (!clip) return this.say("Copy the settings of a photo first");
-    if (paths.length) void this.apply(paths, () => clip, `Paste settings to ${photos(paths.length)}`, `Settings pasted to ${photos(paths.length)}`);
+    if (paths.length) void this.apply(paths, (p) => inFrame(clip, clip.frame ?? this.saved.get(p)?.frame), `Paste settings to ${photos(paths.length)}`, `Settings pasted to ${photos(paths.length)}`);
   }
   /** The settings of the photo worked on before this one. */
   asPrevious(paths: string[]) {
@@ -334,13 +388,13 @@ class DevelopSession {
     if (!from) return this.say("There is no photo before this one yet");
     this.save();
     const d = this.saved.get(from) ?? null;
-    if (paths.length) void this.apply(paths, () => d, "Same as previous", "Same settings as the photo before");
+    if (paths.length) void this.apply(paths, (p) => inFrame(d, this.saved.get(p)?.frame), "Same as previous", "Same settings as the photo before");
   }
   /** The open photo's settings for all of `paths`. */
   spread(paths: string[]) {
     this.save();
     const d = tidy(this.d);
-    void this.apply(paths, () => d, `Same settings for ${photos(paths.length)}`, `${photos(paths.length)} now have this photo's settings`);
+    void this.apply(paths, (p) => inFrame(d, this.saved.get(p)?.frame), `Same settings for ${photos(paths.length)}`, `${photos(paths.length)} now have this photo's settings`);
   }
   look(paths: string[], look: string | null, amount = 1) {
     void this.apply(paths, (p) => ({ ...(this.saved.get(p) ?? {}), look, amount }), look ? `Look: ${this.lookName(look)}` : "No look", look ? `${this.lookName(look)} on ${photos(paths.length)}` : `Look removed from ${photos(paths.length)}`);

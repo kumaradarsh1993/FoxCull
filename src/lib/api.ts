@@ -213,8 +213,10 @@ export const api = {
   /** Auto, saved photo by photo. Progress under `job`; stop with `cancelJob`. */
   developAuto: (paths: string[], job: string) =>
     invoke<{ done: number; failed: FailedPhoto[]; cancelled: boolean }>("develop_auto", { paths, job }),
-  /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel. */
-  developOpen: (path: string, edge: number) => invoke<DevelopOpened>("develop_open", { path, edge }),
+  /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel.
+   *  `develop` is what it will be shown with: a cropped photo is read larger. The
+   *  sizes in the answer are the whole photo's. */
+  developOpen: (path: string, edge: number, develop: Develop | null = null) => invoke<DevelopOpened>("develop_open", { path, edge, develop }),
   /** The photo with these settings, or null when a newer request in the same
    *  `lane` overtook this one. `draft`: about half the size, for a slider on the
    *  move. */

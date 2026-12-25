@@ -2100,6 +2100,7 @@
         setTimeout(() => developLeaving === left && (developLeaving = null), 6000);
       }
       develop.open = false;
+      develop.cropping = false;
       return;
     }
     if (inTrashFolder || !currentDir) return;
@@ -2118,7 +2119,9 @@
       e.preventDefault();
       return true;
     }
-    if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
+    if (developing && develop.cropping && (k === "enter" || k === "escape")) develop.startCrop(false);
+    else if (developing && !mod && !e.altKey && e.shiftKey && k === "c") { if (!e.repeat) develop.startCrop(); }
+    else if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
     else if (mod && e.shiftKey && k === "v" && developTargets.length) develop.paste(paths());
     else if (mod && e.altKey && k === "v" && developTargets.length) develop.asPrevious(paths());
     else if (mod || e.altKey) return false;
@@ -5346,6 +5349,12 @@
                 tile={stripThumbTier}
                 onopened={(path, info) => path === develop.path && (develop.info = info)}
                 onfail={(path, reason) => path === develop.path && (develop.failed = reason)}
+                cropping={developing && develop.cropping}
+                shape={develop.shape}
+                oncrop={(box) => develop.crop(box)}
+                onhold={() => develop.hold()}
+                onrelease={() => develop.release()}
+                ondone={() => develop.startCrop(false)}
                 bind:this={developStage}
               />
             {/if}

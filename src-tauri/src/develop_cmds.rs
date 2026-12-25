@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::catalog::Catalog;
 use crate::commands::{emit_job, job_finished, job_token, rel_of, Activity, AppState};
 use crate::develop::{self, Channels, Develop, Picture};
+use crate::frame::Frame;
 use crate::raw_decode::{Opened, Size};
 use crate::{auto, looks, photo, thumbs};
 
@@ -87,8 +88,9 @@ pub struct AutoOutcome {
 /// its work; more would only make each take longer and use more memory.
 pub const AT_ONCE: usize = 3;
 
-/// Auto for every one of `paths`, saved photo by photo. A look, its strength and
-/// the finishing touches (vignette, grain, sharpening, noise) stay as they were.
+/// Auto for every one of `paths`, saved photo by photo. A look, its strength, the
+/// finishing touches (vignette, grain, sharpening, noise) and the crop stay as they
+/// were.
 /// Shows in the job list under `job`, and stops with `cancel_job(job)`.
 #[tauri::command]
 pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Result<AutoOutcome, String> {
@@ -107,10 +109,13 @@ pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Re
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let result = photo::open(Path::new(path), Size::Quick(960)).and_then(|o| {
+            // Only what the frame keeps counts: not the sky that was cut off.
+            let old = crate::developed::of(Path::new(path));
+            let result = photo::open_framed(Path::new(path), Size::Quick(960), old.as_ref().and_then(|d| d.frame())).and_then(|o| {
                 let mut d = auto::auto(&o.picture);
                 d.auto = true;
-                if let Some(old) = crate::developed::of(Path::new(path)) {
+                if let Some(old) = &old {
+                    d.frame = old.frame.clone();
                     (d.look, d.amount) = (old.look.clone(), old.amount);
                     (d.vignette, d.grain, d.sharpen, d.noise) = (old.vignette, old.grain, old.sharpen, old.noise);
                 }
@@ -168,16 +173,20 @@ struct Source {
     made: Mutex<Vec<(Want, Arc<Picture>)>>,
 }
 
-/// A step between the open photo and the engine that no slider changes: smaller,
-/// and with its noise taken out.
+/// A step between the open photo and the engine that few sliders change: cropped,
+/// smaller, and with its noise taken out.
 #[derive(Clone, PartialEq)]
 struct Want {
+    frame: Option<Frame>,
     /// Long side at most.
     edge: usize,
     noise: f32,
 }
-/// The picture on screen, the half-size one a drag uses, and one more.
-const MADE: usize = 3;
+/// The picture on screen, the half-size one a drag uses, and one more. At full size
+/// one is all that fits.
+fn keep_made(size: Size) -> usize {
+    if size == Size::Full { 1 } else { 3 }
+}
 
 /// An open photo or something made of it.
 enum Ready {
@@ -197,7 +206,7 @@ impl std::ops::Deref for Ready {
 /// The picture to run the engine on. `current` stops it when a newer request came
 /// while it waited for another one.
 fn ready(s: &Source, o: Arc<Opened>, want: Want, current: &impl Fn() -> Result<(), String>) -> Result<Ready, String> {
-    if o.picture.w.max(o.picture.h) <= want.edge && want.noise == 0.0 {
+    if want.frame.is_none() && o.picture.w.max(o.picture.h) <= want.edge && want.noise == 0.0 {
         return Ok(Ready::AsOpened(o));
     }
     let mut made = s.made.lock();
@@ -207,12 +216,15 @@ fn ready(s: &Source, o: Arc<Opened>, want: Want, current: &impl Fn() -> Result<(
         made.insert(0, hit);
         return Ok(Ready::Made(made[0].1.clone()));
     }
-    let small = (o.picture.w.max(o.picture.h) > want.edge).then(|| o.picture.shrunk(want.edge));
+    let small = match &want.frame {
+        Some(f) => Some(f.of(&o.picture, want.edge)),
+        None => (o.picture.w.max(o.picture.h) > want.edge).then(|| o.picture.shrunk(want.edge)),
+    };
     let p = small.as_ref().unwrap_or(&o.picture);
     let quiet = (want.noise > 0.0).then(|| develop::denoise(p, want.noise / 100.0));
-    let p = Arc::new(quiet.or(small).unwrap_or_else(|| unreachable!("one of the two was asked for")));
+    let p = Arc::new(quiet.or(small).unwrap_or_else(|| o.picture.shrunk(want.edge)));
     made.insert(0, (want, p.clone()));
-    made.truncate(MADE);
+    made.truncate(keep_made(s.size));
     Ok(Ready::Made(p))
 }
 
@@ -231,10 +243,38 @@ fn stamp(path: &Path) -> Result<(i64, u64), String> {
     Ok((t, m.len()))
 }
 
-/// `edge` 0 is every pixel.
-fn source(path: &Path, edge: u32) -> Result<(Arc<Source>, Arc<Opened>), String> {
+/// Shapes of the photos cropped lately: every step of a slider asks.
+static SHAPES: LazyLock<Mutex<HashMap<PathBuf, (i64, u64, Size, Frame, Size)>>> = LazyLock::new(Default::default);
+
+/// The size to read a photo at for a picture `edge` long; 0 is every pixel.
+fn size_for(path: &Path, stamp: (i64, u64), edge: u32, frame: Option<&Frame>) -> Size {
     let size = if edge == 0 { Size::Full } else { Size::Quick(edge as usize) };
+    let Some(f) = frame else { return size };
+    let mut known = SHAPES.lock();
+    if let Some((_, _, _, _, s)) = known.get(path).filter(|k| (k.0, k.1) == stamp && k.2 == size && k.3 == *f) {
+        return *s;
+    }
+    let s = photo::enlarged(path, size, f);
+    if known.len() > 64 {
+        known.clear();
+    }
+    known.insert(path.into(), (stamp.0, stamp.1, size, f.clone(), s));
+    s
+}
+
+/// The largest version of a photo that is open already, every pixel aside.
+fn at_hand(path: &Path) -> Option<(Arc<Source>, Arc<Opened>)> {
+    let stamp = stamp(path).ok()?;
+    let all = SOURCES.lock();
+    let open = all.iter().filter(|s| s.path == path && s.stamp == stamp && s.size != Size::Full);
+    open.filter_map(|s| s.opened.try_lock().and_then(|o| o.clone()).map(|o| (s.clone(), o))).max_by_key(|(_, o)| o.picture.w)
+}
+
+/// The photo, read so that what `frame` keeps of it is `edge` long. `edge` 0 is
+/// every pixel.
+fn source(path: &Path, edge: u32, frame: Option<&Frame>) -> Result<(Arc<Source>, Arc<Opened>), String> {
     let stamp = stamp(path)?;
+    let size = size_for(path, stamp, edge, frame);
     let s = {
         let mut all = SOURCES.lock();
         let at = all.iter().position(|s| s.path == path && s.stamp == stamp && s.size == size);
@@ -288,11 +328,14 @@ pub struct OpenedInfo {
 }
 
 /// Get a photo ready, so that its first preview comes at once: for the photo being
-/// opened, and for the next one while this one is looked at.
+/// opened, and for the next one while this one is looked at. `develop` is what it
+/// will be shown with: a cropped photo is read larger. The sizes in the answer are
+/// those of the whole photo as it came.
 #[tauri::command]
-pub async fn develop_open(path: String, edge: u32) -> Result<OpenedInfo, String> {
+pub async fn develop_open(path: String, edge: u32, develop: Option<Develop>) -> Result<OpenedInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (_, o) = source(Path::new(&path), edge)?;
+        let d = develop.unwrap_or_default().clean();
+        let (_, o) = source(Path::new(&path), edge, d.frame())?;
         let p = &o.picture;
         Ok(OpenedInfo { width: p.w, height: p.h, full_edge: p.full_edge, raw: p.rendering.is_some(), note: o.note.clone() })
     })
@@ -320,10 +363,13 @@ pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, 
     tauri::async_runtime::spawn_blocking(move || {
         current()?;
         let d = develop.unwrap_or_default().clean();
-        let (s, o) = source(Path::new(&path), edge)?;
+        let draft = draft == Some(true);
+        let at_hand = if draft && edge != 0 { at_hand(Path::new(&path)) } else { None };
+        let (s, o) = at_hand.map_or_else(|| source(Path::new(&path), edge, d.frame()), Ok)?;
         current()?;
-        let long = o.picture.w.max(o.picture.h);
-        let want = Want { edge: if draft == Some(true) { draft_edge(long) } else { long }, noise: d.noise };
+        let (w, h) = d.frame().map_or((o.picture.w, o.picture.h), |f| f.size(o.picture.w, o.picture.h));
+        let long = if edge == 0 { w.max(h) } else { w.max(h).min(edge as usize) };
+        let want = Want { frame: d.frame.clone().map(|f| Frame { ratio: None, ..f }), edge: if draft { draft_edge(long) } else { long }, noise: d.noise };
         let p = ready(&s, o, want, &current)?;
         current()?;
         let px = develop::render_quiet(&p, &d, Channels::Rgb, 0.0);
@@ -365,11 +411,15 @@ pub async fn look_strip(path: String, edge: u32, develop: Option<Develop>) -> Re
         // The preview's source is most likely open already; if not, a tile will do.
         let path = Path::new(&path);
         let ready = SOURCES.lock().iter().find(|s| s.path == path).and_then(|s| s.opened.try_lock().and_then(|o| o.clone()));
-        let p = match ready {
-            Some(o) => o.picture.shrunk(edge as usize),
-            None => photo::open_tile(path, crate::media::classify(path), edge as usize)?.picture,
-        };
         let mut base = develop.unwrap_or_default().clean();
+        let p = match (ready, base.frame()) {
+            (Some(o), Some(f)) => {
+                let more = edge as f64 * f.zoom(o.picture.w, o.picture.h);
+                f.of(&o.picture.shrunk(more.ceil() as usize), edge as usize)
+            }
+            (Some(o), None) => o.picture.shrunk(edge as usize),
+            (None, f) => photo::open_tile_framed(path, crate::media::classify(path), edge as usize, f)?.picture,
+        };
         // Too small to see, and slow or misleading at this size.
         (base.noise, base.sharpen, base.grain) = (0.0, 0.0, 0.0);
         let tiles: Vec<Vec<u8>> = looks::LOOKS

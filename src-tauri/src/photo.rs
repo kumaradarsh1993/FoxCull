@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::develop::Picture;
+use crate::frame::Frame;
 use crate::media::{self, Kind};
 use crate::raw_decode::{self, Opened, Size};
 use crate::{icc, raw, thumbs};
@@ -15,6 +16,43 @@ pub fn open(path: &Path, size: Size) -> Result<Opened, String> {
         Kind::Image => from_image(path, Kind::Image, size),
         _ => Err("this is not a photo".into()),
     }
+}
+
+/// Open `path` and keep only what its frame keeps, still as large as `size` asks:
+/// half of a photo is read twice as large.
+pub fn open_framed(path: &Path, size: Size, frame: Option<&Frame>) -> Result<Opened, String> {
+    let Some(f) = frame else { return open(path, size) };
+    framed(open(path, enlarged(path, size, f))?, size, f)
+}
+pub fn open_tile_framed(path: &Path, kind: Kind, edge: usize, frame: Option<&Frame>) -> Result<Opened, String> {
+    let Some(f) = frame else { return open_tile(path, kind, edge) };
+    let size = enlarged(path, Size::Quick(edge), f);
+    framed(open_tile(path, kind, size.edge().unwrap_or(edge))?, Size::Quick(edge), f)
+}
+fn framed(o: Opened, size: Size, f: &Frame) -> Result<Opened, String> {
+    Ok(Opened { picture: f.of(&o.picture, size.edge().unwrap_or(usize::MAX)), ..o })
+}
+
+/// The size to open a photo at so that what its frame keeps is `size`.
+pub fn enlarged(path: &Path, size: Size, f: &Frame) -> Size {
+    // Not known (a HEIC): 3 to 2 is close enough for this.
+    let (w, h) = shape(path).unwrap_or((3000, 2000));
+    let more = |e: usize| (e as f64 * f.zoom(w, h)).ceil() as usize;
+    match size {
+        Size::Full => Size::Full,
+        Size::Edge(e) => Size::Edge(more(e)),
+        Size::Quick(e) => Size::Quick(more(e)),
+    }
+}
+
+/// Width and height the right way up, from the start of the file.
+pub fn shape(path: &Path) -> Option<(usize, usize)> {
+    let (w, h) = match media::classify(path) {
+        Kind::Raw => raw::preview_size(path)?,
+        _ => image::image_dimensions(path).ok()?,
+    };
+    let (w, h) = (w as usize, h as usize);
+    Some(if media::orientation(path) >= 5 { (h, w) } else { (w, h) })
 }
 
 /// The same from the picture a RAW carries inside: for small tiles, where a real

@@ -242,6 +242,20 @@ export interface Develop {
   /** Auto chose the light and colour. Send it back without this once a light or
    *  colour slider moves; it changes nothing about the picture. */
   auto?: boolean;
+  /** Turned, straightened and cropped; left out for the whole photo. */
+  frame?: Frame;
+}
+
+/** Which part of a photo is kept (the sums are in `frame.ts`). */
+export interface Frame {
+  /** Quarter turns to the right. */
+  turn?: number;
+  /** Degrees to the right, -45..45. */
+  angle?: number;
+  /** Left, top, width and height as fractions of the turned photo. */
+  crop?: [number, number, number, number] | null;
+  /** The shape the box is held to while it is dragged; the picture doesn't need it. */
+  ratio?: string | null;
 }
 
 /** A photo that could not be done, and why (a sentence to show). */
