@@ -273,7 +273,7 @@
     const mine = ++visit;
     clearTimeout(rest);
     const now = performance.now();
-    const quick = now - lastTurn < 160;
+    const quick = now - lastTurn < 350;
     lastTurn = now;
     const same_ = on?.path === path;
     if (!same_) {
@@ -302,8 +302,9 @@
             if (im && waiting()) stand = { path, src: im.src };
           })
           .catch(() => {});
-      // Holding an arrow key: don't start reading photos nobody stops at.
-      if (quick) await pause(140);
+      // Leafing, or holding an arrow key: don't start reading photos nobody stops
+      // at. The one they do stop at would have to wait for them.
+      if (quick) await pause(220);
       if (!seen.has(path) && !whole.has(path)) await Promise.race([tile_, pause(400)]);
       if (mine !== visit) return;
     }

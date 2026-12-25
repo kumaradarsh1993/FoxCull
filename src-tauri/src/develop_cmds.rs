@@ -455,10 +455,17 @@ pub fn looks_list() -> Vec<LookInfo> {
 
 /// This photo, `edge` long, once with each look at full strength and otherwise with
 /// `develop`: 12 bytes (how many, width, height), then that many RGBA pictures in
-/// the order of `looks_list`.
+/// the order of `looks_list`. Asking again in the same `lane` makes this one "stale".
 #[tauri::command]
-pub async fn look_strip(path: String, edge: u32, develop: Option<Develop>) -> Result<Response, String> {
+pub async fn look_strip(path: String, edge: u32, develop: Option<Develop>, lane: Option<String>) -> Result<Response, String> {
+    let current = newest(format!("strip {}", lane.unwrap_or_default()));
     tauri::async_runtime::spawn_blocking(move || {
+        // One at a time. A core that waits for the rest of its photo takes up other
+        // work meanwhile, and with a new strip for every page turned it never got
+        // back to the photo: that took as long as somebody kept leafing.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _turn = ONE.lock();
+        current()?;
         // The preview's source is most likely open already; if not, a tile will do.
         let path = Path::new(&path);
         let ready = SOURCES.lock().iter().find(|s| s.path == path).and_then(|s| s.opened.try_lock().and_then(|o| o.clone()));

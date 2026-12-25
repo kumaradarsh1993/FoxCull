@@ -237,8 +237,8 @@ export const api = {
     }),
   looksList: () => invoke<LookInfo[]>("looks_list"),
   /** This photo once with each look, in the order of `looksList`. */
-  lookStrip: async (path: string, edge: number, develop: Develop | null = null): Promise<DevelopPicture[]> => {
-    const b = await invoke<ArrayBuffer>("look_strip", { path, edge, develop });
+  lookStrip: async (path: string, edge: number, develop: Develop | null = null, lane = "panel"): Promise<DevelopPicture[]> => {
+    const b = await invoke<ArrayBuffer>("look_strip", { path, edge, develop, lane });
     const v = new DataView(b);
     const [n, width, height] = [0, 4, 8].map((i) => v.getUint32(i, true));
     const size = width * height * 4;

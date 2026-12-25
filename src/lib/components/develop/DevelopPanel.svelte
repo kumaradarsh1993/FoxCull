@@ -35,12 +35,13 @@
   let off = $derived(!develop.path || !!develop.failed || !!item?.missing);
   let detailUsed = $derived(DETAIL.some((d) => develop.d[d.key]));
 
-  // The thumbnails follow the sliders, a moment after they stop.
+  // The thumbnails follow the sliders, a moment after they stop. They are made from
+  // the open photo, so they wait until it is.
   $effect(() => {
     void [develop.path, develop.d, develop.info];
     if (off) return;
     const edge = Math.round(150 * display.dpr);
-    const t = setTimeout(() => void develop.makeStrip(edge), develop.strip.length ? 220 : 30);
+    const t = setTimeout(() => void develop.makeStrip(edge), !develop.info ? 900 : develop.strip.length ? 220 : 30);
     return () => clearTimeout(t);
   });
 
