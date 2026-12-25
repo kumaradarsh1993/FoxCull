@@ -358,6 +358,8 @@ fn emit_activity(app: &AppHandle, id: &str, label: &str, done: u64, total: u64, 
             done,
             total,
             state: state.to_string(),
+            // Housekeeping nobody misses when it is stopped (see `cancel_job`).
+            cancellable: state == "running" && ["warm:", "strip:", "scrub:"].iter().any(|p| id.starts_with(p)),
             ..Default::default()
         },
     );
@@ -1614,10 +1616,10 @@ pub async fn list_folder_media(
     let walk_dirs = crate::folders::to_walk(&dirs.iter().map(PathBuf::from).collect::<Vec<_>>(), recursive);
     let gen_handle = state.scan_gen.clone();
     let scan_label = if dirs.len() > 1 {
-        format!("Scanning {} folders", dirs.len())
+        format!("Opening {} folders", dirs.len())
     } else {
         format!(
-            "Scanning {}",
+            "Opening {}",
             Path::new(&dir).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.clone())
         )
     };
@@ -2241,7 +2243,7 @@ pub async fn video_filmstrip(
         let cached = video::filmstrip_path(&cache_dir, &src).exists();
         let act_id = format!("strip:{}", src.to_string_lossy());
         if !cached {
-            emit_activity(&app, &act_id, "Building scrub filmstrip", 0, 0, "running");
+            emit_activity(&app, &act_id, "Making the filmstrip", 0, 0, "running");
         }
         let cancel = {
             let t = token.clone();
@@ -2252,7 +2254,7 @@ pub async fn video_filmstrip(
                 emit_activity(
                     &app,
                     &act_id,
-                    "Building scrub filmstrip",
+                    "Making the filmstrip",
                     done as u64,
                     total as u64,
                     "running",
@@ -2261,7 +2263,7 @@ pub async fn video_filmstrip(
         };
         let res = video::ensure_filmstrip(&cache_dir, ffmpeg.as_deref(), &src, &cancel, &progress);
         if !cached {
-            emit_activity(&app, &act_id, "Building scrub filmstrip", 1, 1, "done");
+            emit_activity(&app, &act_id, "Making the filmstrip", 1, 1, "done");
         }
         drop_sprite_token("f", &src.to_string_lossy(), &token);
         res.map(|(sprite, fs)| filmstrip_info(sprite, fs))
@@ -2306,7 +2308,7 @@ pub async fn video_scrubstrip(
         let cached = video::scrubstrip_path(&cache_dir, &src).exists();
         let act_id = format!("scrub:{}", src.to_string_lossy());
         if !cached {
-            emit_activity(&app, &act_id, "Building hover scrub", 0, 0, "running");
+            emit_activity(&app, &act_id, "Getting the clip ready to skim", 0, 0, "running");
         }
         let cancel = {
             let t = token.clone();
@@ -2314,12 +2316,12 @@ pub async fn video_scrubstrip(
         };
         let progress = |done: u32, total: u32| {
             if done % 4 == 0 || done == total {
-                emit_activity(&app, &act_id, "Building hover scrub", done as u64, total as u64, "running");
+                emit_activity(&app, &act_id, "Getting the clip ready to skim", done as u64, total as u64, "running");
             }
         };
         let res = video::ensure_scrubstrip(&cache_dir, ffmpeg.as_deref(), &src, &cancel, &progress);
         if !cached {
-            emit_activity(&app, &act_id, "Building hover scrub", 1, 1, "done");
+            emit_activity(&app, &act_id, "Getting the clip ready to skim", 1, 1, "done");
         }
         drop_sprite_token("s", &src.to_string_lossy(), &token);
         res.map(|(sprite, fs)| filmstrip_info(sprite, fs))
@@ -2420,7 +2422,7 @@ pub async fn warm_thumbnails(
     let announce = total >= 24;
     let act_id = format!("warm:{my_gen}");
     if announce {
-        emit_activity(&app, &act_id, "Rendering thumbnails", 0, total as u64, "running");
+        emit_activity(&app, &act_id, "Making thumbnails", 0, total as u64, "running");
     }
     let done = tauri::async_runtime::spawn_blocking(move || {
         let count = std::sync::atomic::AtomicUsize::new(0);
@@ -2453,7 +2455,7 @@ pub async fn warm_thumbnails(
                         emit_activity(
                             &app,
                             &act_id,
-                            "Rendering thumbnails",
+                            "Making thumbnails",
                             n as u64,
                             total as u64,
                             "running",
@@ -2464,7 +2466,7 @@ pub async fn warm_thumbnails(
         });
         if announce {
             let n = count.load(Ordering::Relaxed) as u64;
-            emit_activity(&app, &act_id, "Rendering thumbnails", n, total as u64, "done");
+            emit_activity(&app, &act_id, "Making thumbnails", n, total as u64, "done");
         }
         count.load(Ordering::Relaxed)
     })
@@ -2568,7 +2570,7 @@ pub async fn capture_dates(
         let act_id = format!("captures:{}", prefix);
         let act_total = pending.len() as u64;
         if announce {
-            emit_activity(&app, &act_id, "Reading capture dates", 0, act_total, "running");
+            emit_activity(&app, &act_id, "Reading when photos were taken", 0, act_total, "running");
         }
         let extracted: Vec<(CaptureDate, (String, i64, i64, i64))> =
             tauri::async_runtime::spawn_blocking(move || {
@@ -2591,7 +2593,7 @@ pub async fn capture_dates(
                                 emit_activity(
                                     &app,
                                     &act_id,
-                                    "Reading capture dates",
+                                    "Reading when photos were taken",
                                     n as u64,
                                     act_total,
                                     "running",
@@ -2608,7 +2610,7 @@ pub async fn capture_dates(
                         .collect()
                 });
                 if announce {
-                    emit_activity(&app, &act_id, "Reading capture dates", act_total, act_total, "done");
+                    emit_activity(&app, &act_id, "Reading when photos were taken", act_total, act_total, "done");
                 }
                 res
             })
@@ -6327,7 +6329,7 @@ pub async fn video_proxy(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "clip".into());
     let id = format!("proxy:{path}");
-    let label = format!("Converting {name} for playback");
+    let label = format!("Making {name} playable");
     tauri::async_runtime::spawn_blocking(move || {
         let tell = |frac: f64, state: &str, detail: Option<String>| {
             emit_job(&app, Activity { id: id.clone(), label: label.clone(), done: (frac * 100.0) as u64, total: 100, state: state.into(), detail, cancellable: state == "running", exact: Some(frac), ..Default::default() });

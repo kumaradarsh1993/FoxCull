@@ -181,6 +181,8 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
             Ok(None) => return, // stopped half way
             Err(reason) => {
                 crate::log::line(&format!("EXPORT-FAIL {path:?}: {reason}"));
+                // What the decoder says is for the log.
+                let reason = if reason.contains("decoding") { "it can't be read: the file is damaged, or isn't a photo".into() } else { reason };
                 let to = o.folder.as_deref().filter(|_| o.place == Place::Folder).map_or(src, Path::new);
                 if let Some(why) = crate::jobs::drive_fault(&reason, src, to) {
                     out.lock().stopped_by = Some(why);
@@ -212,7 +214,7 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
                     done,
                     total,
                     state: "error".into(),
-                    detail: Some(f.reason.clone()),
+                    detail: Some(format!("{}: {}", Path::new(&f.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), f.reason)),
                     ..Default::default()
                 },
             ),
