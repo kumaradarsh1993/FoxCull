@@ -568,10 +568,13 @@
     if (ids.length) {
       change(next);
       res.undo = undoer(ids);
-      sel = new Set(ids);
+      // Several don't stay selected: the next thing is to drag one of them, and
+      // that would take all along.
+      sel = takes.length + heard.length > 1 ? new Set() : new Set(ids);
       if (nothingIn(was)) seek(0);
       await line?.grew();
-      const all = everything(edit).filter((f) => sel.has(f.item.id));
+      const mine = new Set(ids);
+      const all = everything(edit).filter((f) => mine.has(f.item.id));
       res.end = Math.max(0, ...all.map((f) => endOf(f.item)));
       if (all.length) line?.reveal(Math.min(...all.map((f) => f.item.start)), Math.max(...all.map((f) => endOf(f.item))));
       if (!takes.length) tab = "sound";

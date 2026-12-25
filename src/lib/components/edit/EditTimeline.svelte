@@ -747,6 +747,8 @@
     drawn.set(key, d);
     return d;
   }
+  /** On a whole pixel of the screen: what is moved as a picture would blur. */
+  const sharp = (x: number) => Math.round(x * devicePixelRatio) / devicePixelRatio;
   const stem = (n: string) => n.replace(/\.[^.]+$/, "");
 </script>
 
@@ -765,7 +767,7 @@
     class:gone={lost}
     class:short={h < 30}
     data-id={c.id}
-    style="left:{HEAD + c.start * scale}px; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - ends) * scale)}px` : ''}"
+    style="{ghost ? `left:0; transform:translateX(${sharp(HEAD + c.start * scale)}px)` : `left:${HEAD + c.start * scale}px`}; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - ends) * scale)}px` : ''}"
     role="button"
     tabindex="-1"
     onpointerdown={(e) => down(e, kind, c.id, "move")}
@@ -959,7 +961,8 @@
   }
   .piece.on::after { content: ""; position: absolute; inset: 0; border: 2px solid var(--select); border-radius: 5px; pointer-events: none; }
   .piece.left { opacity: 0.3; }
-  .piece.ghost { z-index: 4; box-shadow: 0 3px 14px rgba(0, 0, 0, 0.4); pointer-events: none; }
+  /* Moved by the graphics card, not drawn anew at every step. */
+  .piece.ghost { z-index: 4; box-shadow: 0 3px 14px rgba(0, 0, 0, 0.4); pointer-events: none; will-change: transform; }
   .piece.gone { outline: 1px dashed var(--reject); outline-offset: -2px; }
   .piece.gone .pics, .piece.gone .wave { opacity: 0.35; }
   .razor .piece { cursor: crosshair; }
@@ -997,7 +1000,7 @@
   .audio .file { top: 3px; }
   .tag b { margin-left: 4px; color: #ffd27a; font-weight: var(--fw-semibold); }
   .lost { position: absolute; z-index: 2; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 2px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.7); color: #fff; font-size: var(--fs-sm); white-space: nowrap; pointer-events: none; }
-  .slip { position: absolute; z-index: 5; right: calc(var(--edge) + 3px); top: 4px; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--reject); color: #1a0505; font-size: var(--fs-xs); font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; cursor: pointer; }
+  .slip { position: absolute; z-index: 5; right: calc(var(--edge) + 3px); top: 4px; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--reject); color: var(--bg); font-size: var(--fs-xs); font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; cursor: pointer; }
 
   .edge { position: absolute; z-index: 3; top: 0; bottom: 0; width: var(--edge); cursor: ew-resize; }
   .edge.l { left: 0; }
@@ -1017,7 +1020,7 @@
     bottom: 1px;
     border-radius: 0 0 4px 4px;
     border: 1px solid var(--reject);
-    background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--reject) 62%, transparent) 0 5px, rgba(0, 0, 0, 0.45) 5px 10px);
+    background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--reject) 78%, transparent) 0 5px, rgba(0, 0, 0, 0.5) 5px 10px);
     pointer-events: none;
   }
   .gap { position: absolute; top: 1px; bottom: 1px; border: 1px dashed var(--select); border-radius: 4px; background: color-mix(in srgb, var(--select) 12%, transparent); pointer-events: none; }

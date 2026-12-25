@@ -54,7 +54,7 @@ instead of covering another one, unless you drop a sound itself.
 |---|---|
 | **Put down** (drop, paste, a drag let go) | Overwrites: what lies there on *that* track is cut away. A clip covered whole goes, with its sound; one covered in part keeps the rest; one covered in the middle becomes two. The covered clip's sound is cut away over the same time if the new clip brings sound of its own. If it brings none (drone, photo), the old sound goes on under it |
 | **with Ctrl** | The rest moves aside: a clip lying across the place is cut there, and everything that starts later, on every track, moves on by the length that comes in. On the other tracks nothing is cut |
-| **Several at once** | One after another, in the order they were filmed. A clip with marked parts brings those, in a row |
+| **Several at once** | One after another, in the order they were filmed. A clip with marked parts brings those, in a row. They aren't selected afterwards: the next thing is to drag one of them, and that would take all along. A single one is |
 | **Above V-last, below A-last** | A new track. Below V1 a picture can't go |
 | **Which sound track** | The one with the picture's number (V2, A2) if there is room |
 | **Drag a clip** | Everything selected moves by the same time; the kind you hold also changes track, all by the same number. Linked sounds come along (room). Never before 0. The place it left stays empty |

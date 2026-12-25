@@ -136,7 +136,7 @@ async function fromExplorer(files: File[]): Promise<ClipRef[]> {
   const got = await new Promise<ClipRef[]>((done, fail) => {
     const late = setTimeout(() => fail(new Error("Those files didn't arrive. Copy them in Explorer and paste them here.")), 8000);
     waiting.set(n, (list) => (clearTimeout(late), done(list)));
-    webview.postMessageWithAdditionalObjects!({ foxcullDrop: n }, files);
+    webview.postMessageWithAdditionalObjects!(`foxcull-drop ${n}`, files);
   }).finally(() => waiting.delete(n));
   if (!got.length) throw new Error("Folders can't be dropped here. Open the folder and drag the clips in it.");
   const ranges = await api.videoRanges(got.filter((c) => c.kind === "video").map((c) => c.path)).catch(() => ({}) as Record<string, ClipRef["ranges"]>);

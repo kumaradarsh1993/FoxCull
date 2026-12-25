@@ -3,8 +3,13 @@
 //! The page takes the drop itself (it has to: clips come in the same way from the
 //! library, and Tauri's own handler would swallow those), but a page never learns
 //! where a dropped file is. WebView2 tells the program instead: the page hands the
-//! dropped files over with `postMessageWithAdditionalObjects({foxcullDrop: n})`,
+//! dropped files over with `postMessageWithAdditionalObjects("foxcull-drop n")`,
 //! and their paths come back as the event `explorer-drop`, with the same `n`.
+//!
+//! The message has to be plain text. Tauri listens for messages first and fails on
+//! anything else, and WebView2 then doesn't call the next listener, which is this
+//! one. (Tauri also looks for a command in the text, finds none, and says "JSON
+//! error" in the page's console. That does no harm.)
 
 /// Told to the window that got the drop.
 #[cfg(windows)]
@@ -39,8 +44,8 @@ pub fn listen(win: &tauri::WebviewWindow) {
                 return Ok(());
             }
             let mut said = PWSTR::null();
-            args.WebMessageAsJson(&mut said)?;
-            let Some(n) = serde_json::from_str::<serde_json::Value>(&take_pwstr(said)).ok().and_then(|v| v["foxcullDrop"].as_u64()) else { return Ok(()) };
+            args.TryGetWebMessageAsString(&mut said)?;
+            let Some(n) = take_pwstr(said).strip_prefix("foxcull-drop ").and_then(|n| n.parse().ok()) else { return Ok(()) };
             let mut paths = Vec::new();
             for i in 0..count.min(2000) {
                 let Ok(f) = list.GetValueAtIndex(i).and_then(|o| o.cast::<ICoreWebView2File>()) else { continue };
