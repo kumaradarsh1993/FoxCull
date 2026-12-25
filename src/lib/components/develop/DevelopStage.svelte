@@ -155,9 +155,10 @@
         lastAsk = performance.now();
         try {
           const pic = await api.developPreview(r.path, r.develop, r.edge, lane);
+          if (!alive) return;
           if (pic && r.path === item.path && (r.edge === 0) === zoomed) paint(r.path, r.edge, pic);
         } catch (e) {
-          if (r.path === item.path) onfail(r.path, String(e));
+          if (alive && r.path === item.path) onfail(r.path, String(e));
         }
       }
     } finally {
@@ -168,6 +169,13 @@
   // ── another photo ─────────────────────────────────────────────────────────
 
   let visit = 0;
+  let alive = true;
+  $effect(() => () => {
+    alive = false;
+    visit++;
+    want = null;
+    ready.clear();
+  });
   let lastTurn = 0;
   const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -228,8 +236,8 @@
     }
     try {
       const info = await api.developOpen(path, edgeFor(path));
-      ratios.set(path, info.width / info.height);
       if (mine !== visit) return;
+      ratios.set(path, info.width / info.height);
       opened = { path, info };
       onopened(path, info);
     } catch (e) {
@@ -240,7 +248,7 @@
       want = { path, edge: zoomed ? 0 : edgeFor(path), develop };
       await pump();
     }
-    void prepare(mine);
+    if (alive) void prepare(mine);
   }
 
   // The settings changed, or the zoom.
@@ -270,6 +278,7 @@
         const have = ready.get(path);
         if (have && have.edge === edge && same(have.develop, n.develop)) continue;
         const pic = await api.developPreview(path, n.develop, edge, `${lane}-near`);
+        if (!alive) return;
         if (pic && (item.path === path || near.some((x) => x.item.path === path))) ready.set(path, { edge, develop: n.develop, pic });
       } catch {
         /* it says so itself when it's its turn */

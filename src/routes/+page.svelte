@@ -1980,8 +1980,9 @@
     else if (mod && e.shiftKey && k === "v" && developTargets.length) develop.paste(paths());
     else if (mod && e.altKey && k === "v" && developTargets.length) develop.asPrevious(paths());
     else if (mod || e.altKey) return false;
-    // E edits what is selected: videos on the Edit timeline, photos here.
-    else if (k === "e" && !actionTargets.some((i) => i.kind === "video") && (developTargets.length || develop.open)) { if (!e.repeat) toggleDevelop(); }
+    // E edits: a photo here, a video in the film. In a mixed selection the active
+    // one decides.
+    else if (k === "e" && !e.shiftKey && active?.kind !== "video" && (developTargets.length || develop.open)) { if (!e.repeat) toggleDevelop(); }
     else if (k === "a" && developTargets.length) { if (!e.repeat) void (developTargets.length === 1 && develop.path === developTargets[0].path ? develop.autoHere() : develop.autoMany(paths())); }
     else if (k === "z" && developing) developStage?.zoom();
     else if ((e.code === "Backslash" || e.key === "\\") && develop.open) develop.before = develop.changed;
@@ -3368,7 +3369,7 @@
                 { label: "Paste settings", icon: "⤓", keys: `${MOD}${isMac ? "⇧" : "Shift+"}V`, disabled: !develop.clip, action: () => develop.paste(developTargets.map((i) => i.path)) },
                 { label: "Reset", icon: "⟲", disabled: !ts.some((i) => develop.saved.has(i.path)), action: () => develop.resetMany(developTargets.map((i) => i.path)) },
                 { separator: true },
-                { label: develop.open ? "Close the panel" : "Open the panel", icon: "⛶", keys: videos ? undefined : "E", action: toggleDevelop },
+                { label: develop.open ? "Close the panel" : "Open the panel", icon: "⛶", keys: ctx.kind === "video" ? undefined : "E", action: toggleDevelop },
               ],
             } as MenuEntry,
             { label: stills > 1 ? `Export ${stills} photos…` : "Export photo…", icon: "⇩", keys: `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openExport(ts) } as MenuEntry,
@@ -4891,7 +4892,7 @@
             <div class="kbRow"><span class="keys"><kbd>6</kbd>–<kbd>9</kbd></span><span>Color label</span></div>
             <div class="kbRow"><span class="keys">{#if isMac}<kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd>+<kbd>Z</kbd>{:else}<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd>{/if}</span><span>Undo / redo marks</span></div>
             <div class="kbGroup">Develop (photos)</div>
-            <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Open / close Develop (a video goes to Edit)</span></div>
+            <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Develop a photo; a video goes into the film in Edit</span></div>
             <div class="kbRow"><span class="keys"><kbd>A</kbd></span><span>Auto, on everything selected</span></div>
             <div class="kbRow"><span class="keys"><kbd>\</kbd></span><span>Hold to see the photo as it came</span></div>
             <div class="kbRow"><span class="keys"><kbd>Z</kbd></span><span>100 % and back (or click the photo)</span></div>

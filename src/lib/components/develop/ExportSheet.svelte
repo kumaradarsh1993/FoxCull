@@ -84,6 +84,10 @@
   }
   let o = $derived(x.outcome);
   let doubtful = $derived(o ? o.fromPreview : []);
+  let freed = $derived.by(() => {
+    const gone = new Set(o?.rejected);
+    return x.photos.reduce((a, i) => a + (gone.has(i.path) ? i.size : 0), 0);
+  });
 </script>
 
 <button class="back" aria-label="Close" onclick={() => x.close()}></button>
@@ -169,8 +173,7 @@
     <h2>{o.cancelled ? `Stopped after ${n(o.made.length)}` : o.made.length ? `${n(o.made.length)} exported` : "Nothing was exported"}</h2>
     {#if o.made.length}
       <p class="sub">
-        {fmtBytes(o.bytes)} in all. Their originals take {fmtBytes(o.originalBytes)}{#if o.originalBytes > o.bytes}, so letting those go would free {fmtBytes(o.originalBytes)}{/if}.
-        Every file was opened again and checked.
+        {fmtBytes(o.bytes)} in all, from originals of {fmtBytes(o.originalBytes)}. Every file was opened again and checked.
       </p>
     {/if}
     {#if doubtful.length}
@@ -187,7 +190,7 @@
       </div>
     {/if}
     {#if o.rejected.length}
-      <p class="sub">{n(o.rejected.length, "RAW")} {o.rejected.length === 1 ? "is" : "are"} now marked as rejected. Look through them, then hold "Delete rejected" to free the space.</p>
+      <p class="sub">{n(o.rejected.length, "RAW")} {o.rejected.length === 1 ? "is" : "are"} now marked as rejected. Look through them, then hold "Delete rejected" to free {fmtBytes(freed)}.</p>
     {/if}
     <div class="end">
       {#if o.made.length}<button class="btn" onclick={() => void api.reveal(o!.made[0].to)}>{REVEAL}</button>{/if}
