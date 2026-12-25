@@ -4217,7 +4217,6 @@
         <span class="tr">
           {#if origins.sign(item.path)}<span class="chp gcopy" title="From Google Photos, usually compressed">{@html glyphSvg("☁", 13)}</span>{/if}
           {#if derivativeBadge(item.name)}<span class="chp deriv" title="Exported by FoxCull ({derivativeBadge(item.name)})">{derivativeBadge(item.name)}</span>{/if}
-          {#if item.missing}<span class="gonemark" title="File not found — right-click to relink">?</span>{/if}
           {#if item.label}<span class="lbl-dot" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
         </span></span>
         <span class="edge bottom"><span class="bl">
@@ -5956,7 +5955,6 @@
   @container tile (max-width: 150px) {
     .all { display: none; }
     .few { display: inline; }
-    .gonemark { display: none; } /* the tile says "?" itself */
   }
   /* A narrow portrait clip has room for its length and nothing beside it. */
   @container tile (max-width: 112px) {
@@ -6027,7 +6025,7 @@
   .scell { position: relative; width: 100%; height: 100%; border: 2px solid transparent; border-radius: var(--radius-xs); padding: 0; background: var(--viewport-bg); }
   .scell.selected { border-color: var(--select); }
   .scell.active { border-color: var(--accent); }
-  .scell.reject { opacity: 0.45; }
+  .scell.reject .cellclip { opacity: 0.45; } /* not the line of its stack */
   .scell > .stk { top: -9px; left: -2px; right: -2px; height: 8px; }
   .scell > .stk.folded::before { top: 4px; }
   .scell > .stk:not(.folded)::before { top: 4px; }
