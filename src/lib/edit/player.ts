@@ -592,7 +592,10 @@ export class Player {
     // Keep the old picture up until the new one has any: no black flash. One
     // that is still seeking shows at once and catches up (a drone clip can need
     // a third of a second to reach a frame; the right clip shouldn't wait).
-    const blank = photo ? !this.ready(clip) : !!s && !s.lit;
+    // A clip whose drive is unplugged is black at once: there's nothing to wait
+    // for, and the picture before it would look like it.
+    const lost = !!clip && this.where(clip.path) === null;
+    const blank = !lost && (photo ? !this.ready(clip) : !!s && !s.lit);
     this.due = blank ? s : null;
     if (blank && this.shown >= 0 && (photo ? clip.id !== this.shownClip?.id : i !== this.shown)) return;
     if (i === this.shown && clip === this.shownClip) return;

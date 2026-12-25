@@ -115,7 +115,7 @@
         <strong>Make a film from your clips</strong>
         <ol>
           <li><b>Choose.</b> In the library, select videos or photos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste here with <kbd>{MOD}V</kbd>.</li>
-          <li><b>Shape it.</b> Drag the clips into order, pull their ends to trim, pick a look, add a song.</li>
+          <li><b>Shape it.</b> Drag clips to where you want them, pull their ends to trim, pick a look, add a song.</li>
           <li><b>Export.</b> For Instagram, for WhatsApp, or in full quality.</li>
         </ol>
         <p>You never have to save: a film is kept as you work and is here when you come back.</p>
