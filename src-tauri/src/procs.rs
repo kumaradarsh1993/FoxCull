@@ -134,6 +134,12 @@ pub fn register(child: &Child, partial: Option<&Path>, job: &str) -> u64 {
     id
 }
 
+/// Track an ffmpeg that only reads (Faces looking at a video): it ends when
+/// FoxCull does, and is no reason to ask before that.
+pub fn register_quiet(child: &Child) -> u64 {
+    register(child, None, "")
+}
+
 /// FoxCull is on its way out. A child that dies now was stopped, it didn't
 /// fail: starting the next encoder in its place would leave that one running
 /// with nobody to wait for it.
@@ -200,6 +206,12 @@ pub fn output(cmd: &mut Command) -> std::io::Result<Output> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    output_as_set(cmd)
+}
+
+/// The same for a command that brings its own creation flags: Faces runs its
+/// ffmpeg below normal priority, and `output` would take that away.
+pub fn output_as_set(cmd: &mut Command) -> std::io::Result<Output> {
     if quitting() {
         return Err(std::io::Error::other("FoxCull is closing"));
     }

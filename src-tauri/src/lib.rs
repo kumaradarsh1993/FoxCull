@@ -15,6 +15,7 @@ mod edit_screens;
 mod exif_write;
 mod frame;
 mod exports;
+pub mod faces;
 mod films;
 mod folders;
 mod icc;
@@ -147,6 +148,7 @@ pub fn run() {
             // protocol. The library root is added later in set_library_root.
             let _ = app.asset_protocol_scope().allow_directory(&cache_dir, true);
 
+            faces::cmds::init(app.handle(), &data_dir, video::ffmpeg_path());
             app.manage(AppState {
                 root: Mutex::new(None),
                 cache_dir: Mutex::new(cache_dir),
@@ -173,6 +175,26 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            faces::cmds::faces_status,
+            faces::cmds::faces_turn_on,
+            faces::cmds::faces_set,
+            faces::cmds::faces_learn,
+            faces::cmds::faces_import,
+            faces::cmds::faces_delete_all,
+            faces::cmds::faces_people,
+            faces::cmds::faces_view,
+            faces::cmds::faces_in_file,
+            faces::cmds::faces_questions,
+            faces::cmds::faces_say,
+            faces::cmds::faces_deny,
+            faces::cmds::faces_unsay,
+            faces::cmds::faces_not_person,
+            faces::cmds::faces_name,
+            faces::cmds::faces_join,
+            faces::cmds::faces_cover,
+            faces::cmds::faces_of,
+            faces::cmds::faces_where,
+            faces::cmds::faces_pictures,
             updates::update_status,
             updates::download_and_install,
             commands::set_library_root,
@@ -376,6 +398,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             // However the app ends, no ffmpeg is left writing behind it.
             procs::kill_all_and_clean();
+            faces::cmds::quit();
             window_state::save(app);
             // Tauri ends the process without dropping the connection, so
             // SQLite never got its closing checkpoint: the last ~1 MB of marks
