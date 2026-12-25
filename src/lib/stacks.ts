@@ -366,6 +366,20 @@ export function expandTargets<T extends { readonly path: string }>(
   return out;
 }
 
+/** What an export leaves out of a folded stack: a RAW and its JPEG are one photo,
+ *  so it is saved once. From the RAW, unless the RAW is rejected and the JPEG kept. */
+export function twins(stack: Stack, files: readonly Marked[]): string[] {
+  const flag = new Map(files.map((f) => [f.path, f.flag]));
+  const out: string[] = [];
+  for (const raw of stack.entries.filter((e) => e.role === "raw")) {
+    const jpegs = stack.entries.filter((e) => e.role === "jpeg" && e.shot === raw.shot);
+    const kept = jpegs.some((e) => flag.get(e.path) !== "reject");
+    if (flag.get(raw.path) === "reject" && kept) out.push(raw.path);
+    else out.push(...jpegs.map((e) => e.path));
+  }
+  return out;
+}
+
 /** "Keep this one, reject the rest": the files of `stack` to reject. In a burst
  *  a frame is kept whole, its RAW with its JPEG. */
 export function theRest(stack: Stack, keep: string): string[] {

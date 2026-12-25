@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const src = readFileSync(new URL("../src/lib/stacks.ts", import.meta.url), "utf8");
 const js = ts.transpileModule(src, { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
-const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
+const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
 
 const kindOf = (e) => ({ nef: "raw", dng: "raw", arw: "raw", mp4: "video", mov: "video" })[e] ?? "image";
 const file = (path) => {
@@ -106,6 +106,11 @@ assert.equal(names(expandTargets([], of)), "");
 assert.deepEqual(theRest(mixed, "D/b.JPG"), ["D/a.NEF", "D/a.JPG", "D/c.NEF", "D/c.JPG", "D/c_crop.jpg"], "a frame is kept with its RAW");
 assert.deepEqual(theRest(stacks(none("D/a.JPG", "D/a.NEF"))[0], "D/a.JPG"), ["D/a.NEF"]);
 assert.deepEqual(theRest(mixed, "D/other.jpg"), []);
+const pair = stacks(none("D/a.JPG", "D/a.NEF"))[0];
+assert.deepEqual(twins(pair, [m("D/a.NEF"), m("D/a.JPG")]), ["D/a.JPG"], "one photo is exported once, from the RAW");
+assert.deepEqual(twins(pair, [m("D/a.NEF", "reject"), m("D/a.JPG")]), ["D/a.NEF"], "unless only the JPEG is kept");
+assert.deepEqual(twins(pair, [m("D/a.NEF", "reject"), m("D/a.JPG", "reject")]), ["D/a.JPG"]);
+assert.deepEqual(twins(mixed, []), ["D/a.JPG", "D/b.JPG", "D/c.JPG"], "each frame of a burst, crops stay");
 
 // ── speed ──────────────────────────────────────────────────────────────────
 const big = {};

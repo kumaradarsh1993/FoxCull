@@ -1806,7 +1806,7 @@
   }
   /** Every way to export photos leads to the one window. */
   function openExport(ts: MediaItem[]) {
-    const photos = ts.filter((i) => isPhoto(i) && !i.missing);
+    const photos = stacks.once(ts.filter((i) => isPhoto(i) && !i.missing));
     if (!photos.length) return showUndoToast("Nothing to export here: this is for photos");
     closeAllPopovers();
     photoExport.open(photos);

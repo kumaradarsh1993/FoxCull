@@ -3,7 +3,7 @@
 import { api } from "$lib/api";
 import { origins } from "$lib/origins.svelte";
 import { settings } from "$lib/settings.svelte";
-import { coverOf, expandTargets, findStacks, partlyRejected, theRest, unitsOf, type Stack, type StackEntry } from "$lib/stacks";
+import { coverOf, expandTargets, findStacks, partlyRejected, theRest, twins, unitsOf, type Stack, type StackEntry } from "$lib/stacks";
 import type { MediaItem } from "$lib/types";
 
 /** A stack as far as the filters let it through: two files or more. */
@@ -201,6 +201,13 @@ class StackView {
   // ── the rest of a burst; taken apart for good ─────────────────────────────
 
   /** The shown files to reject when `path` is the one to keep. */
+  /** The same for an export: each photo once, not its RAW and its JPEG. */
+  once(files: readonly MediaItem[]): MediaItem[] {
+    const out = new Set<string>();
+    for (const s of new Set(files.map((i) => this.byPath.get(i.path)))) if (s && this.folded(s)) for (const p of twins(s.stack, s.items)) out.add(p);
+    return files.filter((i) => !out.has(i.path));
+  }
+
   rest(path: string): MediaItem[] {
     const s = this.byPath.get(path);
     if (!s) return [];
