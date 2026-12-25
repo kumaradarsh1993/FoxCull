@@ -337,6 +337,15 @@ export interface MoveOutcome {
   cross_drive: boolean;
   /** Stopped from the job centre; `files` lists what got through. */
   cancelled: boolean;
+  /** A drive that is full or gone ended it: what happened, what to do. */
+  stopped_by: string | null;
+}
+
+/** How the open drive is doing (jobs.rs). */
+export interface DriveState {
+  name: string;
+  connected: boolean;
+  free: number | null;
 }
 
 export interface EditClip {

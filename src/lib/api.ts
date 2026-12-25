@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ViewerInfo } from "$lib/second-screen";
+import type { WorkReport } from "$lib/activity.svelte";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   TreeDir,
@@ -23,6 +24,7 @@ import type {
   PhotoExportOptions,
   PhotosExported,
   MoveOutcome,
+  DriveState,
   EditExportRequest,
   ExportEnded,
   ExportNow,

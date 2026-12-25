@@ -246,6 +246,7 @@ class ActivityStore {
   private ticker: ReturnType<typeof setInterval> | null = null;
   private ticked = 0;
   private agains = new Map<string, () => void>();
+  private standing = new Map<string, () => void>();
   /** Jobs to start again as soon as their Stop has gone through. */
   private restart = new Set<string>();
   /** Set by the library window: takes what the system should know. */
@@ -278,7 +279,7 @@ class ActivityStore {
   }
   actionsOf(j: Job): JobAction[] {
     const out = [...j.actions, ...this.providers.flatMap((p) => p(j))];
-    if (this.agains.has(j.id) && !j.stopping && (j.state === "error" || this.stalledFor(j) > 0)) {
+    if (this.againOf(j.id) && !j.stopping && (j.state === "error" || this.stalledFor(j) > 0)) {
       out.unshift({ label: "Try again", run: () => this.tryAgain(j.id) });
     }
     if (j.state === "done" && j.path && !out.some((a) => a.label === "Show in folder")) {
@@ -399,7 +400,6 @@ class ActivityStore {
     this.reapers.delete(j.id);
     if (j.state !== "running") {
       this.cancels.delete(j.id);
-      if (j.state === "done") this.agains.delete(j.id);
       if (this.restart.delete(j.id)) setTimeout(() => this.runAgain(j.id));
       if (j.quiet) {
         const wait = j.state === "error" ? QUIET_ERROR_MS : QUIET_LINGER_MS;
@@ -529,6 +529,14 @@ class ActivityStore {
     });
   }
 
+  /** The same for every job of this id: one another window starts. */
+  always(id: string, run: () => void) {
+    this.standing.set(id, run);
+  }
+  private againOf(id: string) {
+    return this.agains.get(id) ?? this.standing.get(id);
+  }
+
   /** What "Try again" does for a job, running or failed. */
   setAgain(id: string, run: () => void) {
     this.agains.set(id, run);
@@ -544,7 +552,7 @@ class ActivityStore {
     } else this.runAgain(id);
   }
   private runAgain(id: string) {
-    const run = this.agains.get(id);
+    const run = this.againOf(id);
     if (!run) return;
     this.dismiss(id);
     run();

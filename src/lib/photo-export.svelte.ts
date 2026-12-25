@@ -96,16 +96,15 @@ class PhotoExport {
       const o: Outcome = { ...r, asked: photos.length, rejected, folder };
       this.outcome = o;
       await after(o);
-      if (this.stage === "running") this.stage = "done";
-      else if (r.failed.length || r.fromPreview.length || rejected.length)
-        activity.notify(`${job}-result`, r.failed.length ? `${r.failed.length} of ${photos.length} photos could not be exported` : `Exported ${r.made.length} photos`, {
-          kind: "export",
-          actions: [{ label: "See the result", run: () => (this.stage = "done") }],
-        });
+      if (this.stage === "running") {
+        // He is looking at the result here: no second one in the job centre.
+        this.stage = "done";
+        activity.dismiss(job);
+      } else activity.setActions(job, [{ label: "See the result", run: () => (this.stage = "done") }]);
     } catch (e) {
       this.error = String(e);
       if (this.stage === "running") this.stage = "done";
-      else activity.error(`${job}-result`, `Export failed: ${this.error}`);
+      else activity.error(job, "The photos couldn't be exported", this.error);
     } finally {
       this.job = "";
     }

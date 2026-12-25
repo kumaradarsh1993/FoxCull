@@ -17,6 +17,8 @@
   //     and never kept once it ends.
   import { activity, FRESH_MS, fmtBytes, fmtDuration, fmtEta, type Job } from "$lib/activity.svelte";
 
+  import { closeLater } from "$lib/close-later.svelte";
+
   let expanded = $state(false);
   let dockEl = $state<HTMLElement | null>(null);
   /** The open list floats above the card, wider than the sidebar (a 230 px
@@ -259,6 +261,9 @@
 
     <!-- The headline. Always at the bottom so it doesn't jump when the list opens. -->
     <div class="head" role="status" aria-live="polite">
+      {#if closeLater.on}
+        <div class="closing"><span>FoxCull closes when this is done</span><button class="act" onclick={() => closeLater.stay()}>Keep it open</button></div>
+      {/if}
       {#if fg.length > 1}
         <button class="main" onclick={() => toggle()} title="Show every task">
           <span class="stackIco" aria-hidden="true">{fg.length}</span>
@@ -457,6 +462,7 @@
   .head { padding: 8px 10px 9px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   /* A column of rows that must never be squeezed (see the layout audit). */
   .head > *, .panel > * { flex-shrink: 0; }
+  .closing { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--text-dim); }
   .one { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .main {
     flex: 1;
