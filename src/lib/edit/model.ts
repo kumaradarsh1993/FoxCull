@@ -178,6 +178,13 @@ export function filmLength(e: Edit): number {
   const seen = Math.max(0, ...e.video.filter((t) => !t.off).flatMap((t) => t.items.slice(-1).map(endOf)));
   return seen || extent(e);
 }
+/** Where it starts: with its first picture, for the same reason. Pulling in the
+ *  start of the first clip leaves nothing before it, and nobody wants a film that
+ *  begins black. (A mark before it says that this one does.) */
+export function filmStart(e: Edit): number {
+  const first = Math.min(...e.video.filter((t) => !t.off && t.items.length).map((t) => t.items[0].start));
+  return Number.isFinite(first) ? Math.min(first, e.markIn ?? first) : 0;
+}
 /** How far anything reaches, heard after the last picture or not. */
 export const extent = (e: Edit) => Math.max(0, ...[...e.video, ...e.audio].flatMap((t) => (t.items as Piece[]).slice(-1).map(endOf)));
 
@@ -1148,11 +1155,13 @@ export function untouched(e: Edit, silent: (path: string) => boolean): boolean {
   return k === heard.length;
 }
 
+/** What is exported: the film from its start to its end, as one that starts at 0. */
+export const wholeFilm = (e: Edit): Edit => markedPart({ ...e, markIn: filmStart(e), markOut: undefined });
 /** The marked part as a film of its own. */
 export function markedPart(e: Edit): Edit {
-  const a = clamp(e.markIn ?? 0, 0, filmLength(e));
+  const a = clamp(e.markIn ?? filmStart(e), 0, filmLength(e));
   const b = clamp(e.markOut ?? filmLength(e), 0, filmLength(e));
-  if (b - a < MIN_S || (a < EPS && b > filmLength(e) - EPS)) return { ...e, markIn: undefined, markOut: undefined };
+  if (b - a < MIN_S - EPS || (a < EPS && b > filmLength(e) - EPS)) return { ...e, markIn: undefined, markOut: undefined };
   const crop = <T extends Piece>(items: T[]) => hole(hole(items, b, Infinity, 0.001), -Infinity, a, 0.001).map((c) => ({ ...c, start: q(c.start - a) }));
   return { ...tidy(mapTracks(e, crop, crop)), markIn: undefined, markOut: undefined };
 }

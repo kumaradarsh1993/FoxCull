@@ -60,6 +60,7 @@
     everything,
     extent,
     filmLength,
+    filmStart,
     find,
     inARow,
     inStep,
@@ -240,7 +241,13 @@
 
   // ── what is known about the files ───────────────────────────────────────
   let probes = $state<Record<string, MediaProbe>>({});
-  let urls = $state<Record<string, string>>({});
+  /** Where each file is loaded from. Not there: not known yet; null: it can't be
+   *  had, so the film runs on without it. */
+  let urls = $state<Record<string, string | null>>({});
+  /** How often a file has come back: a page doesn't ask for an address again that
+   *  has failed once. */
+  const returns: Record<string, number> = {};
+  const address = (path: string, file = path) => api.fileSrc(file) + (returns[path] ? `#${returns[path]}` : "");
   let posters = $state<Record<string, string | null>>({});
   let strips = $state<Record<string, FilmstripInfo | null>>({});
   /** Songs: how loud, and where the beats are. */
@@ -267,7 +274,7 @@
    *  of up to 3840 pixels that FoxCull makes from the file: RAW and HEIC too. */
   const photos = new Set(clipsOf(first.edit).filter((c) => c.still).map((c) => c.path));
   async function photo(path: string): Promise<MediaProbe | null> {
-    const src = api.fileSrc(await api.loupeSrc(path, 3840));
+    const src = address(path, await api.loupeSrc(path, 3840));
     const pic = new Image();
     pic.src = src;
     await pic.decode();
@@ -307,7 +314,7 @@
     if (urls[path]) return;
     if (photos.has(path)) return void photo(path).catch((e) => note(`${baseName(path)} can't be shown here: ${e}`, { warn: true }));
     const proxy = await api.videoProxyCached(path).catch(() => null);
-    urls[path] = api.fileSrc(proxy ?? path);
+    if (!gone.has(path)) urls[path] = address(path, proxy ?? path);
   }
 
   // Are they there? Asked once for each file, all of a film's in one go; the
@@ -318,9 +325,9 @@
     const paths = [...new Set([...videoPaths, ...soundPaths])].filter((p) => !asking.has(p));
     if (!paths.length) return;
     paths.forEach((p) => asking.add(p));
-    untrack(() => void look(paths));
+    untrack(() => void look(paths, true));
   });
-  async function look(paths: string[], again = false): Promise<string[]> {
+  async function look(paths: string[], opening = false): Promise<string[]> {
     const got = await films.files(paths);
     if (!alive) return [];
     const there: string[] = [];
@@ -338,18 +345,29 @@
       facts[p] = { ...f, probe: same ? had.probe : null };
     });
     if (there.length) {
+      for (const p of there.filter((p) => gone.has(p))) {
+        returns[p] = (returns[p] ?? 0) + 1;
+        // What was cut short is made after all.
+        for (const made of [strips, posters, waves]) if (!made[p]) delete made[p];
+        if (AUDIO.test(p) && waves[p]) urls[p] = address(p);
+        else delete urls[p];
+      }
+      gone = new Set([...gone].filter((p) => !there.includes(p)));
       ready = new Set([...ready, ...there]);
-      if (there.some((p) => gone.has(p))) gone = new Set([...gone].filter((p) => !there.includes(p)));
     }
-    if (lost.length && !again) {
-      gone = new Set([...gone, ...lost]);
-      void hunt(lost);
+    const news = lost.filter((p) => !gone.has(p));
+    if (news.length) {
+      gone = new Set([...gone, ...news]);
+      for (const p of news) urls[p] = null;
+      void hunt(news, opening);
     }
     return there;
   }
-  /** A catalog may know where they went; else say so, once. */
-  async function hunt(lost: string[]) {
-    const found = await films.find(lost.map((path) => ({ path, size: facts[path]?.size ?? 0 })));
+  /** A catalog may know where they went; else say so, once. A file whose drive is
+   *  away didn't go anywhere: only when a film is opened may its drive have got
+   *  another letter since. */
+  async function hunt(lost: string[], opening: boolean) {
+    const found = await films.find(lost.map((path) => ({ path, size: facts[path]?.size ?? 0 })), opening);
     if (!alive) return;
     const pairs = lost.flatMap((p, i): [string, string][] => (found[i] ? [[p, found[i]]] : []));
     if (pairs.length) {
@@ -360,6 +378,7 @@
     if (left.length)
       note(`${left.length === 1 ? `${baseName(left[0])} isn't` : `${left.length} files aren't`} where ${left.length === 1 ? "it was" : "they were"}. If ${left.length === 1 ? "its" : "their"} drive is unplugged, plug it in and ${left.length === 1 ? "it comes" : "they come"} back by ${left.length === 1 ? "itself" : "themselves"}.`, {
         warn: true,
+        about: "away",
         action: { label: "Find it…", run: () => void findFile(left[0]) },
       });
   }
@@ -389,11 +408,28 @@
     follow(pairs);
     note(pairs.length === 1 ? `${baseName(to)} is back in the film.` : `${pairs.length} files are back: the others were in the same folder.`);
   }
-  /** A drive was plugged in, perhaps: look again for what is missing. */
-  export async function recheck() {
-    if (!gone.size) return;
-    const back = await look([...gone], true);
-    if (back.length) note(`${back.length === 1 ? `${baseName(back[0])} is` : `${back.length} files are`} back.`);
+  /** A drive was plugged in, or unplugged: looks for what is missing and at one
+   *  file of each drive (`all`: at every file). */
+  let checking = false;
+  export async function recheck(all = false) {
+    if (checking) return;
+    checking = true;
+    try {
+      const here = [...ready].filter((p) => !gone.has(p));
+      const drives = new Map(here.map((p) => [driveOf(p), p]));
+      const missed = new Set(gone);
+      const there = await look([...gone, ...(all ? here : drives.values())]);
+      const left = here.filter((p) => !gone.has(p));
+      // One is gone: are the others on its drive?
+      if (!all && here.some((p) => gone.has(p))) await look(left.filter((p) => gone.has(drives.get(driveOf(p))!)));
+      back(there.filter((p) => missed.has(p)));
+    } finally {
+      checking = false;
+    }
+  }
+  const driveOf = (p: string) => /^([a-z]:|\\\\[^\\]+\\[^\\]+|\/Volumes\/[^/]+)/i.exec(p)?.[0].toLowerCase() ?? "";
+  function back(back: string[]) {
+    if (back.length) note(`${back.length === 1 ? `${baseName(back[0])} is` : `${back.length} files are`} back.`, { about: "away" });
   }
   onMount(() => {
     const every = setInterval(() => void recheck(), 5000);
@@ -467,7 +503,7 @@
           .then((b) => {
             songs[p] = b;
             waves[p] = { wave: Float32Array.from(b.wave), rate: b.wave_rate, top: 1, beats: b.major };
-            urls[p] = api.fileSrc(p);
+            urls[p] = address(p);
           })
           .catch((e) => {
             bad[p] = `${e}`;
@@ -478,12 +514,16 @@
   });
   /** A file the window can't play as it is gets a playable copy, once. */
   async function makePlayable(path: string) {
-    if (making || photos.has(path) || gone.has(path) || bad[path] || urls[path] !== api.fileSrc(path)) return;
+    if (making || photos.has(path) || gone.has(path) || bad[path] || urls[path] !== address(path)) return;
+    // Its drive may have been unplugged this moment.
+    if (!(await look([path])).length) return void recheck(true);
     making = `Making a copy of ${baseName(path)} this window can play…`;
     try {
-      urls[path] = api.fileSrc(await api.videoProxy(path));
+      urls[path] = address(path, await api.videoProxy(path));
     } catch (e) {
+      if (gone.has(path)) return;
       bad[path] = `${baseName(path)} can't be shown here`;
+      urls[path] = null;
       note(`${baseName(path)} can't be shown here: ${e}`, { warn: true });
     } finally {
       making = null;
@@ -797,7 +837,7 @@
       framesOn: () => stepFrames(5),
       cutBefore: () => toCut(-1),
       cutAfter: () => toCut(1),
-      start: () => seek(0),
+      start: () => seek(t > filmStart(edit) || t < 0.001 ? filmStart(edit) : 0),
       end: () => seek(film),
       select: () => (tool = "select"),
       razor: () => (tool = "razor"),
@@ -1060,7 +1100,7 @@
         <input class="name" type="text" bind:value={naming} use:take spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => nameDone(true)} onkeydown={(e) => { if (e.key === "Enter") nameDone(true); else if (e.key === "Escape") nameDone(false); }} />
       {:else}
         <button class="name" onclick={() => (naming = name)} title="Rename the film">{name}</button>
-        <span>{empty ? "Nothing in it yet" : `${clips.length} clip${clips.length === 1 ? "" : "s"} · ${runtime(film)}`}</span>
+        <span>{empty ? "Nothing in it yet" : `${clips.length} clip${clips.length === 1 ? "" : "s"} · ${runtime(film - filmStart(edit))}`}</span>
       {/if}
     </div>
     <div class="grp">

@@ -330,7 +330,7 @@ pub struct Lost {
 /// wherever a FoxCull catalog on a connected drive knows the same name. Size
 /// has to match; with no size known, only a single candidate will do.
 #[tauri::command]
-pub async fn film_find(state: State<'_, AppState>, lost: Vec<Lost>) -> Result<Vec<Option<String>>, String> {
+pub async fn film_find(state: State<'_, AppState>, lost: Vec<Lost>, letters: bool) -> Result<Vec<Option<String>>, String> {
     let data_root = state.data_root.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let roots: Vec<PathBuf> = crate::commands::list_drives().into_iter().map(|d| PathBuf::from(d.path)).collect();
@@ -341,7 +341,7 @@ pub async fn film_find(state: State<'_, AppState>, lost: Vec<Lost>) -> Result<Ve
                 known[i].push(root.join(rel));
             }
         }
-        lost.iter().zip(known).map(|(l, k)| pick(l, &roots, k).map(|p| p.to_string_lossy().to_string())).collect()
+        lost.iter().zip(known).map(|(l, k)| pick(l, &roots, k, drive_there(&l.path), letters).map(|p| p.to_string_lossy().to_string())).collect()
     })
     .await
     .map_err(|e| e.to_string())
@@ -351,15 +351,37 @@ fn file_name(p: &str) -> String {
     p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()
 }
 
-fn pick(l: &Lost, roots: &[PathBuf], known: Vec<PathBuf>) -> Option<PathBuf> {
+/// Is the drive this file is on connected?
+fn drive_there(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    let end = |after: usize, parts: usize| p[after..].match_indices('/').nth(parts - 1).map_or(p.len(), |(i, _)| after + i);
+    if p.as_bytes().get(1) == Some(&b':') {
+        Path::new(&format!("{}\\", &path[..2])).exists()
+    } else if p.starts_with("//") {
+        Path::new(&format!("{}\\", &path[..end(2, 2)])).exists()
+    } else if p.starts_with("/Volumes/") {
+        Path::new(&p[..end(9, 1)]).exists()
+    } else {
+        true
+    }
+}
+
+/// `here`: its drive is connected, so the file itself was moved. When the drive is
+/// away, a copy somewhere else is not what the film was made of (it may be an old
+/// backup): then only the same place on a drive with another letter counts, and
+/// only if `letters` (a film being opened).
+fn pick(l: &Lost, roots: &[PathBuf], known: Vec<PathBuf>, here: bool, letters: bool) -> Option<PathBuf> {
     let fits = |p: &Path| facts(p).is_some_and(|f| l.size == 0 || f.size == l.size);
     // "P:\Trip\a.mp4" is now "Q:\Trip\a.mp4": the card got another letter.
-    if l.path.as_bytes().get(1) == Some(&b':') {
+    if (here || letters) && l.path.as_bytes().get(1) == Some(&b':') {
         let rest = l.path[2..].trim_start_matches(['/', '\\']);
         let moved: Vec<PathBuf> = roots.iter().map(|r| r.join(rest)).filter(|p| fits(p)).collect();
         if moved.len() == 1 || (l.size > 0 && !moved.is_empty()) {
             return moved.into_iter().next();
         }
+    }
+    if !here {
+        return None;
     }
     let mut hits: Vec<PathBuf> = known.into_iter().filter(|p| fits(p)).collect();
     hits.sort();
@@ -524,14 +546,19 @@ mod tests {
         std::fs::write(b.join("v.mp4"), b"123").unwrap();
         let known = vec![a.join("v.mp4"), b.join("v.mp4"), d.join("gone.mp4")];
         let lost = |size| Lost { path: "/x/v.mp4".into(), size };
-        assert_eq!(pick(&lost(3), &[], known.clone()), Some(b.join("v.mp4")));
-        assert_eq!(pick(&lost(9), &[], known.clone()), None);
+        assert_eq!(pick(&lost(3), &[], known.clone(), true, false), Some(b.join("v.mp4")));
+        // Its drive is unplugged: a copy elsewhere isn't it.
+        assert_eq!(pick(&lost(3), &[], known.clone(), false, true), None);
+        assert_eq!(pick(&lost(9), &[], known.clone(), true, true), None);
         // Two of that name and no size to tell them apart: ask, don't guess.
-        assert_eq!(pick(&lost(0), &[], known.clone()), None);
-        assert_eq!(pick(&lost(0), &[], known[..1].to_vec()), Some(a.join("v.mp4")));
+        assert_eq!(pick(&lost(0), &[], known.clone(), true, true), None);
+        assert_eq!(pick(&lost(0), &[], known[..1].to_vec(), true, true), Some(a.join("v.mp4")));
         // Another drive letter.
         let l = Lost { path: "Q:\\one/v.mp4".into(), size: 5 };
-        assert_eq!(pick(&l, &[d.clone()], vec![]), Some(d.join("one/v.mp4")));
+        assert_eq!(pick(&l, &[d.clone()], vec![], false, true), Some(d.join("one/v.mp4")));
+        assert_eq!(pick(&l, &[d.clone()], vec![], false, false), None);
+        assert!(drive_there(&a.join("v.mp4").to_string_lossy()));
+        assert!(!drive_there("/Volumes/no such drive/v.mp4"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

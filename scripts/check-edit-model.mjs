@@ -137,6 +137,12 @@ for (const [what, e, k = probes] of [
   ["two that match, end to end", film([take("a.mp4", 2, 9), take("b.mp4", 0, 4)])],
   ["silent ones", film([take("drone.mp4", 2, 9), take("drone.mp4", 0, 1)])],
   ["on different tracks", M.putDown(film([take("a.mp4", 0, 6)]), M.inARow([take("b.mp4", 0, 4)], 6, 1))],
+  // Pulling in the start leaves nothing before it: that isn't black in the film.
+  ["one clip trimmed at both ends by hand", (() => {
+    const e = film([take("a.mp4", 0, 12)]);
+    const id = M.clipsOf(e)[0].id;
+    return M.wholeFilm(M.trim(M.trim(e, id, "in", 3).edit, id, "out", -4).edit);
+  })()],
   ["a clip on V2 only, from the start", M.putDown(M.emptyEdit("original"), M.inARow([take("b.mp4", 0, 4)], 0, 1))],
 ]) {
   const { p, r } = asks(e, best, k);

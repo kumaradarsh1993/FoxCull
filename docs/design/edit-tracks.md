@@ -36,6 +36,10 @@ Sound  { id, path, name, start, inS, outS, duration, link?, volume, fadeIn, fade
 - **The film ends with its last picture.** Sound after that is drawn dimmed and not
   exported (a song is nearly always longer than the film). It can be played: put
   the playhead there.
+- **The film starts with its first picture**, for the same reason: pulling in the
+  start of a single clip leaves an empty stretch before it, and that must not
+  become black at the front (Premiere exports it). Play starts there, the export
+  too. A mark (I) before it says that the black is meant.
 - Nothing is shorter than 0.04 s. What an overwrite leaves of a clip below that
   goes.
 

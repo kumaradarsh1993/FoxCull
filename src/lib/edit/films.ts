@@ -37,7 +37,7 @@ export const films = {
   /** Size and time of each file that is there; also lets the window play them. */
   files: (paths: string[]) => invoke<({ size: number; mtime: number } | null)[]>("film_files", { paths }).catch(() => paths.map(() => null)),
   /** Where these went, if a catalog on a connected drive knows. */
-  find: (lost: { path: string; size: number }[]) => invoke<(string | null)[]>("film_find", { lost }).catch(() => lost.map(() => null)),
+  find: (lost: { path: string; size: number }[], letters: boolean) => invoke<(string | null)[]>("film_find", { lost, letters }).catch(() => lost.map(() => null)),
   /** How loud it is along the way, 0..100, `wave_rate` times a second. */
   wave: (path: string) => invoke<{ wave: number[]; wave_rate: number }>("clip_wave", { path }),
   /** Files copied in Explorer since the last copy in FoxCull. */

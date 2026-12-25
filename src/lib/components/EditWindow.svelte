@@ -491,7 +491,7 @@
 </script>
 
 <!-- A close within half a second of a change must not lose it. -->
-<svelte:window {onkeydown} ondragend={() => (dropHot = false)} onpagehide={leave} onblur={() => void keep()} onfocus={() => { if (studio) void studio.recheck(); else if (phase === "shelf") void refresh(); }} />
+<svelte:window {onkeydown} ondragend={() => (dropHot = false)} onpagehide={leave} onblur={() => void keep()} onfocus={() => { if (studio) void studio.recheck(true); else if (phase === "shelf") void refresh(); }} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- dropcapture: a drop on a track stops propagation (it's handled there),

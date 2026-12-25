@@ -14,7 +14,7 @@
 // mixer and `static/limiter.js`, which does what the export's limiter does.
 //
 // A photo needs no element: the page shows its picture by itself.
-import { extent, filmLength, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
+import { extent, filmLength, filmStart, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
 
 /** A stretch of the film, and the one it goes on from in the same file. */
 type Part = Picture & { key: string; run: number };
@@ -77,6 +77,8 @@ export class Player {
   private own = new Map<number, Voice[]>();
   private others: Tune[] = [];
   private film = 0;
+  /** Where its first picture is: playing starts there. */
+  private first = 0;
   private end = 0;
   private t = 0;
   private rate = 0;
@@ -110,7 +112,8 @@ export class Player {
 
   constructor(
     videos: HTMLVideoElement[],
-    private url: (path: string) => string,
+    /** Where a file is loaded from: "" = not known yet, null = it can't be had. */
+    private where: (path: string) => string | null,
     private say: PlayerEvents,
   ) {
     this.mixer();
@@ -141,6 +144,9 @@ export class Player {
     });
   }
 
+  private url(path: string): string {
+    return this.where(path) ?? "";
+  }
   get time() {
     return this.t;
   }
@@ -221,6 +227,7 @@ export class Player {
       return (last = { ...p, key: `${id}#${n}`, run });
     });
     this.film = filmLength(e);
+    this.first = filmStart(e);
     this.end = extent(e);
     // Which sounds come out of the picture's own element.
     this.own.clear();
@@ -273,7 +280,7 @@ export class Player {
     if (this.rate === rate) return;
     this.peek = null;
     if (rate > 0) {
-      if (this.t >= this.end - 0.02 || Math.abs(this.t - this.film) < 0.02) this.setTime(0);
+      if (this.t >= this.end - 0.02 || Math.abs(this.t - this.film) < 0.02 || this.t < this.first) this.setTime(this.first);
       this.until = this.t < this.film - 1e-3 ? this.film : this.end;
     } else if (this.t <= 0.001) return;
     const was = this.rate;
@@ -399,6 +406,8 @@ export class Player {
   private waits(now: number): boolean {
     const p = this.partAt(this.t);
     if (!p?.clip || this.stepping) return false;
+    // Its drive is unplugged: the film runs on without this picture.
+    if (this.where(p.clip.path) === null) return false;
     if (p.clip.still) return !this.ready(p.clip);
     const s = this.slotOf(p);
     if (!s || s.want != null || s.v.seeking || s.v.readyState < 2) return true;

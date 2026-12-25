@@ -23,6 +23,7 @@
     everything,
     extent,
     filmLength,
+    filmStart,
     finishMove,
     gapAt,
     lengthOf,
@@ -684,6 +685,7 @@
   let makesRoom = $derived(!!after && (plan?.m.aside || landing?.at.aside));
   let base = $derived(makesRoom && after ? after : edit);
   let ends = $derived(filmLength(after ?? edit));
+  let begins = $derived(filmStart(after ?? edit));
   let hits = $derived(plan?.hits ?? landing?.hits ?? []);
   const itemsOn = <K extends Kind>(kind: K, track: number) => {
     const items = (base[kind][track]?.items ?? []) as (Clip | Sound)[];
@@ -767,7 +769,7 @@
     class:gone={lost}
     class:short={h < 30}
     data-id={c.id}
-    style="{ghost ? `left:0; transform:translateX(${sharp(HEAD + c.start * scale)}px)` : `left:${HEAD + c.start * scale}px`}; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - ends) * scale)}px` : ''}"
+    style="{ghost ? `left:0; transform:translateX(${sharp(HEAD + c.start * scale)}px)` : `left:${HEAD + c.start * scale}px`}; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - ends) * scale)}px; --early:${Math.max(0, (begins - c.start) * scale)}px` : ''}"
     role="button"
     tabindex="-1"
     onpointerdown={(e) => down(e, kind, c.id, "move")}
@@ -975,8 +977,8 @@
   .piece.audio { background: color-mix(in srgb, var(--accent) 20%, var(--bg-elev)); }
   .wave { position: absolute; left: 0; top: 0; }
   .wave path { fill: color-mix(in srgb, var(--accent) 62%, transparent); }
-  /* The part after the last picture isn't in the film. */
-  .piece.audio::before { content: ""; position: absolute; z-index: 1; top: 0; bottom: 0; right: 0; width: min(100%, var(--out)); background: color-mix(in srgb, var(--bg) 70%, transparent); pointer-events: none; }
+  /* Before the first picture and after the last it isn't in the film. */
+  .piece.audio::before { content: ""; position: absolute; z-index: 1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 70%, transparent) var(--early), transparent 0 calc(100% - var(--out)), color-mix(in srgb, var(--bg) 70%, transparent) 0); }
 
   /* On pictures: always light on dark, whatever the scheme. */
   .tag, .file {

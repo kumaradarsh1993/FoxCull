@@ -4,7 +4,7 @@
 // No Svelte and no Tauri: scripts/check-edit-model.mjs opens what it writes.
 // 4 = tracks (25 December 2026), 3 = one line of clips with covers and songs.
 import type { MediaProbe } from "../types";
-import { PLAIN, SHAPES, clipsOf, emptyEdit, filmLength, fromOld, goodOld, loadOld, mend, newId, newTrack, pictures, soundsOf, type Clip, type Edit, type Look, type OldClip, type ShapeId, type Sound, type Track } from "./model";
+import { PLAIN, SHAPES, clipsOf, emptyEdit, filmLength, filmStart, fromOld, goodOld, loadOld, mend, newId, newTrack, pictures, soundsOf, type Clip, type Edit, type Look, type OldClip, type ShapeId, type Sound, type Track } from "./model";
 
 /** Where you were in it. Kept with the film, but no part of undo. */
 export type FilmView = {
@@ -96,7 +96,7 @@ export function pack(f: Film): string {
     created: f.created,
     edited: f.edited,
     // For the list of films, which reads nothing else.
-    head: { clips: clipsOf(e).length, seconds: r(filmLength(e)) },
+    head: { clips: clipsOf(e).length, seconds: r(filmLength(e) - filmStart(e)) },
     shape: e.shape,
     in: e.markIn == null ? undefined : r(e.markIn),
     out: e.markOut == null ? undefined : r(e.markOut),

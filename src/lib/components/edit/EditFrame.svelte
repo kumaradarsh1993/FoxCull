@@ -30,7 +30,7 @@
     /** False = the picture is shown whole ("Original"). */
     crops: boolean;
     /** What to load for a file (its playable copy when it has one). */
-    urls: Record<string, string>;
+    urls: Record<string, string | null>;
     /** Upright size of each file, until its element says so itself. */
     sizes: Record<string, { w: number; h: number }>;
     busy?: string | null;
@@ -66,7 +66,7 @@
   });
 
   onMount(() => {
-    const p = new Player(els, (path) => urls[path] ?? "", {
+    const p = new Player(els, (path) => (path in urls ? urls[path] : ""), {
       time: (s) => {
         now = s;
         ontime(s);

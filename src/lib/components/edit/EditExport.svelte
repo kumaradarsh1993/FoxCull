@@ -5,7 +5,7 @@
   import { onMount } from "svelte";
   import { api } from "$lib/api";
   import type { EditExportRequest, MediaProbe } from "$lib/types";
-  import { SHAPES, clipsOf, filmLength, markedPart, pictures, type Edit } from "$lib/edit/model";
+  import { SHAPES, clipsOf, filmLength, markedPart, pictures, wholeFilm, type Edit } from "$lib/edit/model";
   import { PURPOSES, plan, request, suggestName, type Choices, type Plan, type Purpose, type Quality } from "$lib/edit/export";
 
   let {
@@ -35,8 +35,9 @@
   /** Only what is between the marks, when there are any. */
   let part = $state(true);
   let marked = $derived(markedPart(all));
-  let cuts = $derived(marked.markIn === undefined && filmLength(marked) < filmLength(all) - 1e-3);
-  let edit = $derived(cuts && part ? marked : all);
+  let entire = $derived(wholeFilm(all));
+  let cuts = $derived(filmLength(marked) < filmLength(entire) - 1e-3);
+  let edit = $derived(cuts && part ? marked : entire);
 
   const KEY = "foxcull-export-choice-v1";
   const saved = (() => {
@@ -135,7 +136,7 @@
       {#if cuts}
         <div class="scope" role="radiogroup" aria-label="How much of the film">
           <button role="radio" aria-checked={part} class:on={part} onclick={() => (part = true)}>The marked part ({film(filmLength(marked))})</button>
-          <button role="radio" aria-checked={!part} class:on={!part} onclick={() => (part = false)}>The whole film ({film(filmLength(all))})</button>
+          <button role="radio" aria-checked={!part} class:on={!part} onclick={() => (part = false)}>The whole film ({film(filmLength(entire))})</button>
         </div>
       {/if}
       {#if p.gaps}

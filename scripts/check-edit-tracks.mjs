@@ -364,8 +364,18 @@ for (let s = 0; s < sessions; s++) {
       next = M.setMark(M.setMark(e, "in", rnd(0, film)), "out", rnd(0, film));
       const part = M.markedPart(next);
       check(part, 0.001);
-      const a = next.markIn ?? 0;
+      const a = next.markIn ?? M.filmStart(next);
       for (const m of moments(part)) if (m < M.filmLength(part) && !sameSeen(seen(part, m), seen(next, m + a)) && Math.min(next.markOut ?? 1e9, M.filmLength(next)) - a >= M.MIN_S) fail("the marked part is another film", part, { m, a, b: next.markOut });
+    }
+    if (k % 9 === 4) {
+      // The film to export: starts with a picture, and is what is seen from there.
+      const film = M.wholeFilm(next);
+      const from = M.filmStart(next);
+      check(film, 0.001);
+      const first = M.pictures(film)[0];
+      if (first && !first.clip && next.markIn == null && M.pictures(film).some((p) => p.clip) && M.filmLength(next) - from >= M.MIN_S) fail("the film starts black", film);
+      if (Math.abs(M.filmLength(film) - (M.filmLength(next) - from)) > 0.002 && M.filmLength(next) - from >= M.MIN_S) fail("the whole film has another length", film, { from });
+      for (const m of moments(film)) if (m < M.filmLength(film) && !sameSeen(seen(film, m), seen(next, m + from))) fail("the whole film is another film", film, { m, from });
     }
     check(next);
     h.push(next, "", k * 5000);
