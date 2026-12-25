@@ -2020,6 +2020,8 @@
           detail: r.moved ? `${r.moved} of ${paths.length} ${copy ? "copied" : "moved"} before stopping` : "Nothing was changed",
           actions: r.moved ? [open] : [],
         });
+      } else if (r.moved && !r.failed.length && r.errors.length) {
+        activity.finish(job, { state: "error", label: `${verb} ${what} to ${where}`, detail: r.errors[0], actions: [open] });
       } else if (r.moved && !r.failed.length) {
         activity.finish(job, {
           label: `${verb} ${what} to ${where}`,

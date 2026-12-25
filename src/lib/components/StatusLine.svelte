@@ -32,7 +32,8 @@
     if (lost?.trying) return "Saving the marks again…";
     if (lost) return `${lost.files === 1 ? "The mark on 1 file wasn't" : `The marks on ${lost.files.toLocaleString()} files weren't`} saved and ${lost.files === 1 ? "was" : "were"} taken back: ${lost.why}.`;
     if (info?.marks === "none") return `${drive} can't be written to: you can look, but marks won't be saved.`;
-    if (info?.marks === "here") return `${drive} can't be written to. Marks are kept on this computer, not on the drive.`;
+    // (On the computer's own disk marks are always kept elsewhere: nothing to say.)
+    if (info?.marks === "here" && !writable) return `${drive} can't be written to. Marks are kept on this computer, not on the drive.`;
     if (!writable) return "This folder can't be written to: nothing can be deleted from it.";
     return "";
   });
