@@ -1849,7 +1849,10 @@
   });
   onMount(() => {
     const offs = [
-      hear("viewer-hello", () => viewerShow && tell("viewer", "viewer-show", viewerShow)),
+      hear("viewer-hello", () => {
+        if (viewerShow) tell("viewer", "viewer-show", viewerShow);
+        tell("viewer", "viewer-live", developLive);
+      }),
       hear("viewer-closed", onViewerClosed),
       hear("viewer-player", (s) => (viewerPlayer = s)),
       hear("viewer-pick", (path) => activatePath(path)),
@@ -2052,6 +2055,12 @@
       develop.show(it);
     });
   });
+  // On the second screen the picture follows the sliders too.
+  let developLive = $derived(develop.open && develop.item && !develop.item.missing ? { path: develop.item.path, develop: develop.shown, before: develop.before } : null);
+  $effect(() => {
+    if (viewerOn) tell("viewer", "viewer-live", developLive);
+  });
+  let beforeTimer: ReturnType<typeof setTimeout> | undefined;
   // Which photos of this folder have settings (the marks on the tiles).
   $effect(() => {
     void [items, items.length, currentDir];
@@ -2116,7 +2125,12 @@
     else if (k === "e" && !e.shiftKey && active?.kind !== "video" && (developTargets.length || develop.open)) { if (!e.repeat) toggleDevelop(); }
     else if (k === "a" && developTargets.length) { if (!e.repeat) void (developTargets.length === 1 && develop.path === developTargets[0].path ? develop.autoHere() : develop.autoMany(paths())); }
     else if (k === "z" && developing) developStage?.zoom();
-    else if ((e.code === "Backslash" || e.key === "\\") && develop.open) develop.before = develop.changed;
+    else if ((e.code === "Backslash" || e.key === "\\") && develop.open) {
+      develop.before = develop.changed;
+      // Pressed over on the second screen, the key is never heard to come up.
+      clearTimeout(beforeTimer);
+      if (viewerOn) beforeTimer = setTimeout(() => (develop.before = false), 900);
+    }
     else return false;
     e.preventDefault();
     return true;

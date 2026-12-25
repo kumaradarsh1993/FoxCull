@@ -443,6 +443,7 @@
     return { w: stageH * aspect, h: stageH };
   });
 
+  let shownFor: string | null = null; // the photo `curSrc` is of
   let look = $derived(item && !covered ? developVersion(item.path) : 0);
   $effect(() => {
     const it = item;
@@ -598,11 +599,13 @@
     vsrc = null;
     if (covered) {
       curSrc = null;
+      shownFor = null;
       return;
     }
     let sharpDone = false;
     const slow = setTimeout(() => {
       if (my !== epoch || sharpDone) return;
+      if (shownFor === it.path) return; // developed anew: what's there stays until it's made
       loadThumb(it.path, 320).then((s) => {
         if (my === epoch && !sharpDone && s) {
           lowSrc = s;
@@ -632,6 +635,7 @@
         curEdge = edge;
         showLow = false;
         lowSrc = null;
+        shownFor = it.path;
         onshown();
       } catch {
         if (my === epoch) {
