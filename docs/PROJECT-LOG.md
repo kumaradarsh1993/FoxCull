@@ -613,7 +613,7 @@ straight in.
 ### Events
 
 The second feature is a virtual collection sitting at the same level as tags -
-"Monar trip", "Rashi's birthday" - and the important word in the request was
+"Monar trip", "Mum's birthday" - and the important word in the request was
 *virtual*. It is emphatically not a folder. The photos stay wherever they are
 filed; the event is metadata, so a trip whose shots are scattered across ten
 subfolders still renders as one block.

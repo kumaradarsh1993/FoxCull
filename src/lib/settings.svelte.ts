@@ -119,7 +119,7 @@ export interface AppSettings {
   /** Photos in their own shape, in even lines, or every tile a square. */
   tileShape: "natural" | "square";
   /** His own names for cameras, by the name they'd have ("Galaxy S23" →
-   *  "Papa's phone"). */
+   *  "Dad's phone"). */
   cameraNames: Record<string, string>;
   /** Folders pinned to the sidebar's Pinned section (absolute paths). */
   pinned: string[];

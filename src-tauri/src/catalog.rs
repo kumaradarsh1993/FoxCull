@@ -61,7 +61,7 @@ pub struct TrashRow {
 }
 
 /// An **event** — a virtual collection sitting at the same level as tags
-/// ("Monar trip", "Rashi's birthday"). Membership is metadata, not a folder, so
+/// ("Monar trip", "Mum's birthday"). Membership is metadata, not a folder, so
 /// the same event spans any number of directories; the grid groups by it.
 #[derive(Serialize, Clone)]
 pub struct EventInfo {

@@ -12,7 +12,7 @@ copies of something that is already there.
 ## What changed for the user
 
 - **Filters → Camera**: every camera and phone in the open folder with its count, most used
-  first. Several can be chosen. The pencil renames one ("Papa's phone"), everywhere.
+  first. Several can be chosen. The pencil renames one ("Dad's phone"), everywhere.
 - **Arrange**: sort by camera, group by camera.
 - **Google copies**: a small cloud on files that came out of Google Photos (in a folder
   called `Takeout` or `Google Photos`, or with a Takeout note beside them). Hidden in

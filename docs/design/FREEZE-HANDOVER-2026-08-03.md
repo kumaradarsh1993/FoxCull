@@ -354,7 +354,7 @@ does.
   Stable promotion only on the owner's explicit "ship it".
 - **No heavy local builds** (RAM/LTO). Local gates: `npm run check` (0/0) and
   `cargo check`. `cargo test` is CI-only (GNU 65k export limit).
-- Commit author `kumar.adarsh.cse12@itbhu.ac.in`; trailer
+- Commit author as in CLAUDE.md; trailer
   `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
 - Single-writer per repo: `git fetch`/reconcile before work; commit code+docs and
   push at session end. Per-push change ledger in `docs/changes/`.
