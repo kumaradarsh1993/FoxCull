@@ -1,5 +1,12 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (afternoon) — Develop: RAW conversion, Auto, 24 looks, photo export
+
+Nightly .30. Engine contract in `docs/design/develop.md`, ledgers `docs/changes/2026-12-25-develop-engine.md` and
+`-panel.md`. Checked in the merged app on eight files: Auto on all, export with "mark the RAWs", sizes, dates, colour
+profile, and one unreadable high efficiency RAW kept back. **Next:** faster sliders at 4K, crop and rotate, the same looks
+for video, a notice when a drive can't be written to.
+
 ## 2026-12-25 (midday) — nothing personal in a public repo
 
 The docs were cleaned of an email address, names and home paths, and commits now use GitHub's
