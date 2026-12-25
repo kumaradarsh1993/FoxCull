@@ -190,6 +190,9 @@ export class Skimmer {
   /** A decoded frame: kept as a small picture and given back at once. Holding on
    *  to frames leaves the decoder nothing to decode into. */
   private got(f: VideoFrame) {
+    // Frames come in the order they are shown. One from before this that never
+    // came (cut off at the start of a group) won't, and isn't waited for.
+    for (const t of this.wanted.keys()) if (t < f.timestamp) this.wanted.delete(t);
     const w = this.wanted.get(f.timestamp);
     if (!w || this.over) return f.close();
     this.wanted.delete(f.timestamp);

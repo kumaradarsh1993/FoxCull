@@ -7,6 +7,7 @@
     if (open != null) openIns.set(path, open);
     else openIns.delete(path);
   }
+  export const openIn = (path: string) => openIns.get(path) ?? null;
 </script>
 
 <script lang="ts">
@@ -291,6 +292,7 @@
   /** How the last one went, for looking at from outside. */
   export const skimStats = () => ({ skim, by: skimmer ? "frames" : skim ? "player" : null, ...(skimmer ?? lastSkim)?.stats });
   let lastSkim: Skimmer | null = null;
+  if (import.meta.env.DEV) Object.assign(window, { __skim: skimStats });
 
   /** Ends what is moving, without saying what comes next. */
   function endSkimmer() {
@@ -398,6 +400,10 @@
     if (vid) vid.playbackRate = 1;
     if (nextVideo && nextVideo !== item?.path) return onnext(nextVideo, why);
     stopSkim(false);
+    if (vid && canvasHold) {
+      vid.currentTime = cur;
+      releaseHoldSoon();
+    }
     if (said && nextVideo === null) toast("That was the last video");
   }
 
@@ -902,7 +908,7 @@
   let lit = $state({ part: -1, n: 0 });
   const PART_MS = 6000;
   function partStays() {
-    return onLabel || bottomHover || !!markDrag;
+    return onLabel || !!markDrag;
   }
   function showPart(i: number | null, stay = false) {
     clearTimeout(partTimer);
@@ -1318,6 +1324,7 @@
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {}
+    if (markDrag.seg >= 0) showPart(markDrag.seg); // corrected, and now its stars
     markDrag = null;
     persistMarks("Move a marker");
   }

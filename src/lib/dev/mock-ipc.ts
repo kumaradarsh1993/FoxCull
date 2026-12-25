@@ -549,7 +549,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     for (const it of byPath.values()) if ((a.rels as string[]).includes(it.rel)) forgotten.add(it.path);
     return (a.rels as string[]).length;
   },
-  catalog_scan: () => ({ tracked: 0, missing: 0, relinked: 0, still_missing: 0, scanned_files: 0, elapsed_ms: 3 }),
+  catalog_scan: () => ({ tracked: 0, missing: 0, relinked: 0, still_missing: 0, scanned_files: 0, elapsed_ms: 3, moved: [] }),
   get_trim: () => null,
   // Segments persist per tab in localStorage, starting from the item's ranges,
   // so the Merge tab sees what the library tab marked.
@@ -562,6 +562,15 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     if (it) it.ranges = a.segments;
     return null;
   },
+  export_clips: async (a) => {
+    const n = a.clips.length;
+    const ok = await fakeJob(a.job, 100, 4000, { label: `Exporting ${n === 1 ? "1 clip" : `${n} clips`}`, detail: (d: number) => `${Math.min(n, 1 + Math.floor((d / 100) * n))} of ${n}` });
+    if (!ok) return { made: 0, left: a.clips.map((_: unknown, i: number) => i) };
+    const { activity } = await import("$lib/activity.svelte");
+    activity.ingest({ id: a.job, label: `Saved ${n === 1 ? "1 clip" : `${n} clips`} in FoxCull Clips`, done: 100, total: 100, state: "done", detail: "164 MB" });
+    return { made: n, left: [] };
+  },
+  clip_items: () => [],
   video_scrubstrip_cached: () => null,
   video_filmstrip_cached: () => null,
   video_filmstrip: () => ({ src: "/dev-sprite.jpg", cols: 8, rows: 5, count: 40, tile_w: 160, tile_h: 90, duration: 40 }),

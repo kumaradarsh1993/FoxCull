@@ -45,6 +45,8 @@ jobs:
         run: node scripts/check-library.mjs
       - name: Stacks
         run: node scripts/check-stacks.mjs
+      - name: Moments, skim, crop, undo after a move
+        run: node scripts/check-moments.mjs
       - name: Marks that can't be saved
         run: node scripts/check-saves.mjs
       - name: Nothing private in a public repo

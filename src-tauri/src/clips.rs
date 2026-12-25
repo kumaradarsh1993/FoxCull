@@ -103,7 +103,7 @@ fn items(root: &Path, catalog: &Catalog, files: Vec<(String, Option<String>)>) -
 }
 
 /// `a/b.mp4` on `E:\` as the library writes it: `E:\a\b.mp4`.
-fn join(root: &Path, rel: &str) -> PathBuf {
+pub(crate) fn join(root: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(root.to_path_buf(), |p, part| p.join(part))
 }
 
@@ -138,7 +138,8 @@ pub(crate) fn link(root: &Path, catalog: &Catalog, list: &mut Vec<MediaItem>) {
 pub fn clip_items(state: State<'_, AppState>, catalog: State<'_, Catalog>, paths: Vec<String>) -> Vec<MediaItem> {
     let Some(root) = state.root.lock().clone() else { return Vec::new() };
     let of: HashMap<String, String> = catalog.clip_sources().into_iter().collect();
-    let rels = paths.iter().map(|p| rel_under(&root, Path::new(p)));
+    // Another drive may be open by now: its clips are none of this list.
+    let rels = paths.iter().map(Path::new).filter(|p| p.starts_with(&root)).map(|p| rel_under(&root, p));
     items(&root, &catalog, rels.map(|r| (r.clone(), of.get(&r).cloned())).collect())
 }
 
@@ -192,7 +193,8 @@ fn edit_crop(frame: CropFrame, src: (u32, u32), out: (u32, u32)) -> (f64, f64, f
 fn name_for(dir: &Path, date: &str, src: &Path, ext: &str, taken: &mut HashSet<String>) -> PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "clip".into());
     let date: String = date.chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect();
-    let head = if date.is_empty() { stem } else { format!("{date} {stem}") };
+    // A clip of a clip has the date already.
+    let head = if date.is_empty() || stem.starts_with(&date) { stem } else { format!("{date} {stem}") };
     if taken.is_empty() {
         taken.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| Path::new(&e.file_name()).with_extension("").to_string_lossy().to_lowercase()));
         taken.insert(String::new());
@@ -322,6 +324,7 @@ fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str,
     let root = canonical_active_root(&state.root.lock().clone())?;
     let shown_root = state.root.lock().clone().unwrap_or_else(|| root.clone());
     let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
+    let own_catalog = state.catalog_path.lock().clone();
     let out_size = size_of(shape);
 
     let mut sources: HashMap<String, Result<Source, String>> = HashMap::new();
@@ -353,7 +356,7 @@ fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str,
                     let s = s.clone();
                     todo.push((at, c, s, a, b));
                 } else {
-                    report.errors.push(format!("A part of {} has no length", name_of(&s.path)));
+                    report.errors.push(format!("{} ends before this part begins", name_of(&s.path)));
                 }
             }
             Err(e) => report.errors.push(e.clone()),
@@ -365,7 +368,7 @@ fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str,
     }
 
     let dir = folder_on(&root);
-    std::fs::create_dir_all(&dir).map_err(|e| crate::jobs::drive_fault(&e.to_string(), &dir, &dir).unwrap_or_else(|| format!("{} can't be made: {e}", dir.display())))?;
+    std::fs::create_dir_all(&dir).map_err(|e| crate::jobs::drive_fault(&e.to_string(), &dir, &dir).unwrap_or_else(|| format!("The folder {FOLDER} can't be made on {}: {e}", crate::away::drive_name(&root))))?;
     crate::exports::sweep(&dir);
     if out_size.is_none() {
         // Copied as they are, so their size is known before anything is written.
@@ -424,8 +427,11 @@ fn run(app: &AppHandle, clips: Vec<Wanted>, shape: &str, job: &str, label: &str,
         match res {
             Ok(early) => {
                 let rel = rel_under(&root, &dest);
-                let kept = catalog.set_clip(&rel, &src.rel, a, b).and_then(|()| if c.stars > 0 { catalog.set_rating(&rel, c.stars.min(5) as i64) } else { Ok(()) });
-                if let Err(e) = kept {
+                let keep = |cat: &Catalog| cat.set_clip(&rel, &src.rel, a, b).and_then(|()| if c.stars > 0 { cat.set_rating(&rel, c.stars.min(5) as i64) } else { Ok(()) });
+                // This can take minutes. Is it still the catalog of this drive
+                // that is open?
+                let still = *state.catalog_path.lock() == own_catalog;
+                if let Err(e) = if still { keep(&catalog) } else { Catalog::open(&own_catalog).and_then(|cat| keep(&cat)) } {
                     crate::log::line(&format!("CLIPS not linked: {e}"));
                 }
                 report.made += 1;
@@ -522,6 +528,7 @@ mod tests {
         assert_eq!(next("E:/a/DJI_0679.MP4"), "2026-10-12 DJI_0679 2.mp4");
         assert_eq!(next("E:/a/DJI_0679.MP4"), "2026-10-12 DJI_0679 3.mp4");
         assert_eq!(next("E:/a/DJI_0680.MP4"), "2026-10-12 DJI_0680 1.mp4");
+        assert_eq!(next("E:/FoxCull Clips/2026-10-12 DJI_0680 1.mp4"), "2026-10-12 DJI_0680 1 1.mp4");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -139,10 +139,14 @@ export interface ScanReport {
   still_missing: number;
   scanned_files: number;
   elapsed_ms: number;
+  /** Old path, new path. */
+  moved: [string, string][];
 }
 
 export interface RelinkOutcome {
   relinked: number;
+  /** Old path, new path. */
+  moved: [string, string][];
   unresolved: string[];
 }
 

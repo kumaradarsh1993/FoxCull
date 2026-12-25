@@ -4530,6 +4530,7 @@ pub fn get_video_segments(
 /// the catalog of the drive the clip is on, whichever drive the library is
 /// showing now. For the Merge and Reel windows, which outlive the library's
 /// folder: "nothing marked" must mean nothing is marked, not "another drive".
+/// Without the rejected parts: nothing is made from those.
 #[tauri::command]
 pub fn video_ranges(
     state: State<'_, AppState>,
@@ -4544,7 +4545,7 @@ pub fn video_ranges(
         let droot = drive_root(&p);
         // Same drive, not just "under the root": the Mac's own disk is "/",
         // which every /Volumes path is under too.
-        let ranges = match &root {
+        let mut ranges = match &root {
             Some(r) if r.to_string_lossy().trim_end_matches(['/', '\\']).eq_ignore_ascii_case(droot.to_string_lossy().trim_end_matches(['/', '\\'])) => {
                 let rel = rel_under(r, path);
                 catalog.ranges_under(&rel).remove(&rel).unwrap_or_default()
@@ -4562,6 +4563,7 @@ pub fn video_ranges(
                 cat.as_ref().map(|c| c.ranges_under(&rel).remove(&rel).unwrap_or_default()).unwrap_or_default()
             }
         };
+        ranges.retain(|s| !s.more.reject);
         out.insert(p, ranges);
     }
     out
@@ -6761,6 +6763,15 @@ pub struct ScanReport {
     /// needed because nothing was missing — the fast, common path).
     pub scanned_files: usize,
     pub elapsed_ms: u64,
+    /// Those it resolved: old path, new path, as the library shows them.
+    pub moved: Vec<(String, String)>,
+}
+
+/// For the undo list, which goes by path.
+fn shown_pairs(root: &Option<PathBuf>, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let Some(root) = root else { return Vec::new() };
+    let at = |rel: &str| crate::clips::join(root, rel).to_string_lossy().to_string();
+    pairs.iter().map(|(a, b)| (at(a), at(b))).collect()
 }
 
 /// Directory part of a rel-path ("" for a file at the library root).
@@ -6949,6 +6960,7 @@ pub async fn catalog_scan(
         .map_err(|e| format!("could not record missing files: {e}"))?;
 
     let report = ScanReport {
+        moved: shown_pairs(&root_state, &relinked),
         tracked: tracked_count,
         missing: missing_before,
         relinked: relinked.len(),
@@ -7010,6 +7022,8 @@ pub fn relink_missing(
 pub struct RelinkOutcome {
     pub relinked: usize,
     pub unresolved: Vec<String>,
+    /// Old path, new path.
+    pub moved: Vec<(String, String)>,
 }
 
 /// Relink every missing entry that used to live under `rel_dir` by looking for
@@ -7068,6 +7082,7 @@ pub fn relink_folder(
     Ok(RelinkOutcome {
         relinked: pairs.len(),
         unresolved,
+        moved: shown_pairs(&root_state, &pairs),
     })
 }
 

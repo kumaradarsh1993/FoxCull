@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const src = readFileSync(new URL("../src/lib/stacks.ts", import.meta.url), "utf8");
 const js = ts.transpileModule(src, { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
-const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
+const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins, ownFiles } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
 
 const kindOf = (e) => ({ nef: "raw", dng: "raw", arw: "raw", mp4: "video", mov: "video" })[e] ?? "image";
 const file = (path) => {
@@ -47,6 +47,19 @@ assert.equal(say(stacks({ "D/RAW/a.NEF": 5000, "D/a.JPG": 5400 })), "a.NEF+a.JPG
 assert.equal(say(stacks({ "D/a.NEF": 5000, "D/Exports/a.jpg": 5000 })), "a.NEF+a.jpg", "exported into a folder inside");
 assert.equal(say(stacks({ "D/a.NEF": 5000, "D/Exports/a.jpg": 9000000 })), "", "the counter came round again");
 assert.equal(say(stacks({ "D/a.NEF": null, "D/Exports/a.jpg": null })), "", "times not known: wait");
+
+// ── clips exported from a video ─────────────────────────────────────────────
+{
+  const list = ["T/DJI_1.MP4", "T/DJI_2.MP4"].map(file);
+  const clip = (name, of) => ({ ...file(`FoxCull Clips/${name}`), clip_of: of });
+  const all = [...list, clip("2026-10-12 DJI_1 1.mp4", "T/DJI_1.MP4"), clip("2026-10-12 DJI_1 2.mp4", "T/DJI_1.MP4"), clip("2026-10-12 DJI_9 1.mp4", "T/DJI_9.MP4")];
+  const found = (files, apart = []) => say(findStacks(unitsOf(files, new Set(apart)), new Map()));
+  assert.equal(found(all), "DJI_1.MP4+2026-10-12 DJI_1 1.mp4+2026-10-12 DJI_1 2.mp4", "with their video, in another folder");
+  assert.equal(found(all.slice(2)), "", "in their own folder each is on its own");
+  assert.equal(found(all, ["FoxCull Clips/2026-10-12 DJI_1 1.mp4"]), "DJI_1.MP4+2026-10-12 DJI_1 2.mp4", "taken out for good");
+  assert.deepEqual(ownFiles(all).map((f) => f.name), ["DJI_1.MP4", "DJI_2.MP4", "2026-10-12 DJI_9 1.mp4"], "a video and its clips: the video");
+  assert.equal(ownFiles(all.slice(2)).length, 3, "only the clips chosen: the clips");
+}
 
 // ── bursts ─────────────────────────────────────────────────────────────────
 const run = (n, gap, dir = "D", at = 1e6) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${dir}/p${String(i).padStart(3, "0")}x.jpg`, at + i * gap]));

@@ -12,9 +12,11 @@
   import CropFrame from "./CropFrame.svelte";
 
   let {
+    writable,
     day,
     onremember,
   }: {
+    writable: boolean;
     /** The day a video was filmed, as 2026-10-12. */
     day: (i: MediaItem) => string;
     /** Frames that were placed here, for the parts to keep. */
@@ -100,7 +102,7 @@
     x.at = Math.max(0, Math.min(x.shown.length - 1, x.at + d));
     requestAnimationFrame(() => list?.querySelector(".row.cur")?.scrollIntoView({ block: "nearest" }));
   }
-  const start = () => x.chosen.length && x.run(day, onremember);
+  const start = () => writable && x.chosen.length && x.run(day, onremember);
   function key(e: KeyboardEvent) {
     e.stopPropagation(); // nothing here may mark the videos behind it
     const on = (e.target as HTMLElement).tagName;
@@ -207,13 +209,14 @@
 
   <footer>
     <span class="sum">
-      {#if x.chosen.length}
+      {#if !writable}This drive is read-only, so clips can't be saved on it.
+      {:else if x.chosen.length}
         <strong>{x.chosen.length} clip{x.chosen.length === 1 ? "" : "s"}</strong>{total ? ` · ${secs(total)}` : ""}{x.bytes != null ? ` · about ${fmtBytes(x.bytes)}` : ""}
         {#if whole}<em>{whole === 1 ? "1 is a whole video: no part of it is marked" : `${whole} are whole videos: no part of them is marked`}</em>{/if}
       {:else}Nothing chosen{/if}
     </span>
     <button class="btn" onclick={() => x.close()}>Cancel</button>
-    <button class="btn accent" disabled={!x.chosen.length} onclick={start}>Export{x.chosen.length ? ` ${x.chosen.length} clip${x.chosen.length === 1 ? "" : "s"}` : ""}</button>
+    <button class="btn accent" disabled={!writable || !x.chosen.length} onclick={start}>Export{x.chosen.length ? ` ${x.chosen.length} clip${x.chosen.length === 1 ? "" : "s"}` : ""}</button>
   </footer>
 </div>
 

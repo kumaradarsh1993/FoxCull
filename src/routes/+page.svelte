@@ -21,7 +21,7 @@
   } from "$lib/types";
   import TreeNode from "$lib/components/TreeNode.svelte";
   import Thumb from "$lib/components/Thumb.svelte";
-  import Loupe, { rememberOpen } from "$lib/components/Loupe.svelte";
+  import Loupe, { openIn, rememberOpen } from "$lib/components/Loupe.svelte";
   import PhotoGrid from "$lib/components/PhotoGrid.svelte";
   import type { GridSection } from "$lib/grid-layout";
   import VirtualStrip from "$lib/components/VirtualStrip.svelte";
@@ -56,7 +56,7 @@
   import ExportClips from "$lib/components/ExportClips.svelte";
   import { clipExport } from "$lib/clip-export.svelte";
   import { kept, type Cuts, type CutStep } from "$lib/segments";
-  import { followed, plainPath, renamer, wayBack, type Moved } from "$lib/undo-follow";
+  import { bareMoves, filesOf, followed, plainPath, renamer, wayBack, type Moved } from "$lib/undo-follow";
   import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
   import { openFilm } from "$lib/edit/open-film.svelte";
@@ -1906,7 +1906,7 @@
     if (!it?.ranges) return;
     const was = $state.snapshot(it.ranges);
     const next = was.map((s) => ({ ...s, frame: frames.find((f) => Math.abs(f.in_s - s.in_s) < 0.001)?.frame ?? s.frame }));
-    putCuts(path, { segments: next, open: null }, { segments: was, open: null });
+    putCuts(path, { segments: next, open: openIn(path) }, { segments: was, open: null });
   }
   async function afterExport(o: Outcome) {
     if (currentDir && (o.made.length || o.rejected.length)) await refreshAfterMediaOutput(active?.path ?? null);
@@ -2086,10 +2086,12 @@
       // A queued move isn't known to the backend yet: remember to skip it.
       cancel: () => {
         skipMoves.add(job);
-        if (activity.jobs[job]?.queued) activity.finish(job, { state: "cancelled", detail: "Nothing was changed" });
-        else void api.cancelJob(job);
+        if (!activity.jobs[job]?.queued) return void api.cancelJob(job);
+        activity.finish(job, { state: "cancelled", detail: "Nothing was changed" });
+        arrived(job);
       },
     });
+    if (!copy) setOff(job, list);
     draggingPaths = [];
     mediaDrag.count = 0;
     moveQueue = moveQueue.then(() => runMove(job, list, dest, copy, what, where));
@@ -2146,8 +2148,8 @@
       }
       if (r.moved && !copy) {
         // The steps before go along with the files; then the move is one itself.
-        followFiles(r.files);
-        const files = r.files.map((f) => ({ from: f.from.replace(/^\\\\\?\\/, ""), to: f.to.replace(/^\\\\\?\\/, "") }));
+        const files = bareMoves(r.files);
+        followFiles(files);
         undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "move", label: `Move ${r.moved} file${r.moved === 1 ? "" : "s"} to ${where}`, files }];
         redoStack = [];
       }
@@ -2166,6 +2168,7 @@
       activity.finish(job, { state: "error", label: `Couldn't ${copy ? "copy" : "move"} ${what} to ${where}`, detail: String(e) });
     } finally {
       movingFiles = false;
+      arrived(job);
     }
   }
 
@@ -2211,9 +2214,10 @@
     const [clip] = await api.clipItems([path]).catch(() => [] as MediaItem[]);
     countsGen++;
     if (!clip || key !== openKey || inTrashFolder || items.some((i) => i.path === path)) return;
-    const source = clip.clip_of && items.some((i) => i.path === clip.clip_of);
+    const source = clip.clip_of && items.find((i) => samePath(i.path, clip.clip_of!));
     if (!source && !(currentDir && shownIn(openDirs, parentOf(path), settings.s.includeSub))) return;
-    if (!source) delete clip.clip_of;
+    if (source) clip.clip_of = source.path;
+    else delete clip.clip_of;
     items.push(clip);
     stacks.add([items[items.length - 1]]);
     void api.videoDurations(scopeDir, [path]).then((r) => key === openKey && r[0] && (durations = { ...durations, [path]: r[0].duration })).catch(() => {});
@@ -2617,33 +2621,57 @@
   }
 
   /** Files have another path: every step that is about them goes along. */
-  function followFiles(files: Moved[], but?: UndoEntry) {
+  function followFiles(files: Moved[]) {
     const now = renamer(files);
     if (!now) return;
-    const all = (l: UndoEntry[]) => l.map((e) => (e === but ? e : followed(e, now)));
+    const all = (l: UndoEntry[]) => l.map((e) => followed(e, now));
     undoStack = all(undoStack);
     redoStack = all(redoStack);
+  }
+  const pairsOf = (moved: [string, string][]) => moved.map(([from, to]) => ({ from, to }));
+  /** Files on their way to another folder, or waiting for it. */
+  const onTheWay = new Map<string, string>();
+  const setOff = (job: string, paths: string[]) => paths.forEach((p) => onTheWay.set(plainPath(p), job));
+  const arrived = (job: string) => onTheWay.forEach((j, p) => j === job && onTheWay.delete(p));
+  /** The next step, once its files are where they are going: a mark written on the
+   *  way would land on the old place. Null = there is nothing to do with it now. */
+  async function nextStep(top: () => UndoEntry | undefined, none: string): Promise<UndoEntry | null> {
+    while (filesOf(top()).some((p) => onTheWay.has(plainPath(p)))) {
+      showUndoToast("Those files are being moved. This comes right after");
+      await moveQueue;
+      await new Promise((r) => setTimeout(r)); // never a loop that holds up the window
+    }
+    const e = top();
+    if (!e) showUndoToast(none);
+    else if (e.kind === "cuts" || e.kind === "move") {
+      const root = rootForDir(parentOf(filesOf(e)[0]));
+      if (samePath(root, libInfo?.root ?? "")) return e;
+      showUndoToast(`${e.label}: that is on ${driveLabelOf(root)}. Open a folder there first`);
+      return null;
+    }
+    return e ?? null;
   }
   /** Files back to the folders they were moved from, under the names they had. A
    *  job like any other, with Stop; what didn't go stays a step to undo. */
   function takeBack(e: MoveEntry, back: boolean) {
-    const here = e.files[0]?.to;
-    if (!here || !libInfo) return;
-    if (!samePath(rootForDir(parentOf(here)), libInfo.root)) {
-      return showUndoToast(`Those files are on ${driveLabelOf(rootForDir(parentOf(here)))} now. Open a folder there, then press ${MOD}Z`);
-    }
+    const put = (x: MoveEntry, undo: boolean) => (undo ? (undoStack = [...undoStack, x]) : (redoStack = [...redoStack, x]));
     if (back) undoStack = undoStack.filter((x) => x !== e);
     else redoStack = redoStack.filter((x) => x !== e);
     const ways = wayBack(e.files);
     const n = e.files.length;
     const what = `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
-    const where = `${basename(ways[0].dir) || driveLabelOf(ways[0].dir)}${ways.length > 1 ? ` and ${ways.length - 1} more folder${ways.length > 2 ? "s" : ""}` : ""}`;
+    const where = `${back ? "back " : ""}to ${basename(ways[0].dir) || driveLabelOf(ways[0].dir)}${ways.length > 1 ? ` and ${ways.length - 1} more folder${ways.length > 2 ? "s" : ""}` : ""}`;
     const job = `move-${++moveSeq}`;
-    activity.start(job, { label: `Moving ${what} back to ${where}`, detail: movingFiles ? "Starts when the one before it is done" : undefined, queued: movingFiles, kind: "move", cancel: () => {
+    activity.start(job, { label: `Moving ${what} ${where}`, detail: movingFiles ? "Starts when the one before it is done" : undefined, queued: movingFiles, kind: "move", cancel: () => {
       skipMoves.add(job);
-      void api.cancelJob(job);
+      if (!activity.jobs[job]?.queued) return void api.cancelJob(job);
+      activity.finish(job, { state: "cancelled", detail: "Nothing was changed" });
+      arrived(job);
+      put(e, back);
     } });
+    setOff(job, e.files.map((m) => m.to));
     const run = async () => {
+      if (skipMoves.delete(job)) return;
       movingFiles = true;
       activity.update(job, { detail: undefined, queued: false });
       const went: Moved[] = [];
@@ -2652,7 +2680,7 @@
         for (const w of ways) {
           if (skipMoves.has(job)) break;
           const r = await api.moveMediaFiles(w.paths, w.dir, { job, names: w.names });
-          went.push(...r.files);
+          went.push(...bareMoves(r.files));
           why ||= r.stopped_by ?? r.errors[0] ?? "";
           if (r.cancelled || r.stopped_by) break;
         }
@@ -2664,31 +2692,26 @@
       const left = e.files.filter((m) => !done.has(plainPath(m.to)));
       followFiles(went);
       // A step the other way, and what is left as a step this way again.
-      if (went.length) {
-        const other: MoveEntry = { kind: "move", label: e.label, files: went };
-        if (back) redoStack = [...redoStack, other];
-        else undoStack = [...undoStack, other];
-      }
-      if (left.length) {
-        const same: MoveEntry = { ...e, files: left };
-        if (back) undoStack = [...undoStack, same];
-        else redoStack = [...redoStack, same];
-      }
-      const said = `Moved ${went.length === n ? what : `${went.length} of ${what}`} back to ${where}`;
+      if (went.length) put({ kind: "move", label: e.label, files: went }, !back);
+      if (left.length) put({ ...e, files: left }, back);
+      arrived(job);
+      const said = `Moved ${went.length === n ? what : `${went.length} of ${what}`} ${where}`;
       if (!left.length) {
         activity.finish(job, { label: said });
         showUndoToast(said);
       } else if (stopped) activity.finish(job, { state: "cancelled", detail: went.length ? `${went.length} of ${n} moved before stopping` : "Nothing was changed" });
-      else activity.finish(job, { state: "error", label: went.length ? said : `Couldn't move ${what} back to ${where}`, detail: why || "They aren't where they were any more" });
+      else activity.finish(job, { state: "error", label: went.length ? said : `Couldn't move ${what} ${where}`, detail: why || "They aren't where they were any more" });
       api.logEvent(`${back ? "UNDO" : "REDO"} ${e.label}: ${went.length} of ${n}`);
-      movingFiles = false;
       countsGen++;
       if (currentDir && went.length) {
-        const first = went[0].to.replace(/^\\\\\?\\/, "");
+        const first = went[0].to;
         await openFolder(currentDir, { selectPath: shownIn(openDirs, parentOf(first), settings.s.includeSub) ? first : (active?.path ?? null), selectIndex: activeIndex });
       }
     };
-    moveQueue = moveQueue.then(run);
+    moveQueue = moveQueue.then(run).catch((err) => api.logEvent(`UNDO of a move: ${err}`)).then(() => {
+      movingFiles = false;
+      arrived(job);
+    });
   }
   /** The delete that is going on. It is a step to undo from its first moment:
    *  Ctrl+Z ends it after the file it is at, and brings back what went. */
@@ -2794,11 +2817,8 @@
     r.done ? `${what}: ${label}${r.away ? `, in ${basename(r.away)}` : ""}` : `${label}: the file isn't here any more`;
   async function undoLast() {
     develop.save(); // a slider moved a moment ago is the last thing done
-    const e = undoStack.at(-1);
-    if (!e) {
-      showUndoToast("Nothing to undo");
-      return;
-    }
+    const e = await nextStep(() => undoStack.at(-1), "Nothing to undo");
+    if (!e) return;
     if (e.kind === "delete" && deleting?.run === e.run) return undoRunningDelete(deleting);
     if ((e.kind === "marks" || e.kind === "cuts") && noMarks()) return;
     if (e.kind === "move") return takeBack(e, true);
@@ -2835,11 +2855,8 @@
     api.logEvent(`UNDO ${e.label}`);
   }
   async function redoLast() {
-    const e = redoStack.at(-1);
-    if (!e) {
-      showUndoToast("Nothing to redo");
-      return;
-    }
+    const e = await nextStep(() => redoStack.at(-1), "Nothing to redo");
+    if (!e) return;
     if ((e.kind === "marks" || e.kind === "cuts") && noMarks()) return;
     if (e.kind === "move") return takeBack(e, false);
     redoStack = redoStack.slice(0, -1);
@@ -3218,6 +3235,7 @@
     activity.start(job, { label: "Looking for moved files" });
     try {
       const r = await api.catalogScan(true);
+      followFiles(pairsOf(r.moved));
       missingRels = r.still_missing ? await api.listMissing().catch(() => []) : [];
       activity.finish(job);
       api.logEvent(
@@ -3304,7 +3322,9 @@
       let more = 0;
       // Not from the drive root: there "the same folder" is the whole drive,
       // and a filename match could pick up an unrelated IMG_0001.
-      if (oldDir) more = (await api.relinkFolder(oldDir, parentOf(picked)).catch(() => null))?.relinked ?? 0;
+      const rest = oldDir ? await api.relinkFolder(oldDir, parentOf(picked)).catch(() => null) : null;
+      if (rest) followFiles(pairsOf(rest.moved));
+      more = rest?.relinked ?? 0;
       if (more) showUndoToast(`${item.name} is back, and ${more} more from its folder`);
       missingRels = await api.listMissing().catch(() => []);
       if (currentDir) await openFolder(currentDir, { selectPath: picked });
@@ -3321,6 +3341,7 @@
     const relDir = item.rel.includes("/") ? item.rel.slice(0, item.rel.lastIndexOf("/")) : "";
     try {
       const r = await api.relinkFolder(relDir, dir);
+      followFiles(pairsOf(r.moved));
       missingRels = await api.listMissing().catch(() => []);
       if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
       openAsk({
@@ -5308,7 +5329,7 @@
       <ExportSheet {writable} ondone={afterExport} onrejects={showRejects} />
     {/if}
     {#if clipExport.open}
-      <ExportClips day={dayOf} onremember={rememberFrames} />
+      <ExportClips {writable} day={dayOf} onremember={rememberFrames} />
     {/if}
 
     <!-- Confirm/notice modal: filesystem actions that undo can trigger, and
