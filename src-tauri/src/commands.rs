@@ -6710,6 +6710,12 @@ pub async fn move_media_files(
     if !copy_mode {
         crate::films::moved(&app, out.files.iter().map(|f| (f.from.clone(), f.to.clone())).collect());
     }
+    // As the library spells them: it finds its files by path.
+    let spell = root_state.map(|r| (r, root));
+    for f in &mut out.files {
+        f.from = crate::films::spelled(&f.from, spell.as_ref());
+        f.to = crate::films::spelled(&f.to, spell.as_ref());
+    }
     Ok(out)
 }
 

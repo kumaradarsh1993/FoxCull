@@ -1877,6 +1877,7 @@
   function exportChosen() {
     const vids = ownFiles(actionTargets.filter((i) => i.kind === "video" && !i.missing));
     const photos = developTargets;
+    if (!vids.length && !photos.length) return;
     if (!vids.length) return openExport(photos);
     if (!photos.length) return openClips(vids);
     openAsk({
@@ -2652,7 +2653,8 @@
     return e ?? null;
   }
   /** Files back to the folders they were moved from, under the names they had. A
-   *  job like any other, with Stop; what didn't go stays a step to undo. */
+   *  job like any other. What was stopped stays a step to undo; what can't be
+   *  moved (deleted since) doesn't, or it would block every step before it. */
   function takeBack(e: MoveEntry, back: boolean) {
     const put = (x: MoveEntry, undo: boolean) => (undo ? (undoStack = [...undoStack, x]) : (redoStack = [...redoStack, x]));
     if (back) undoStack = undoStack.filter((x) => x !== e);
@@ -2676,13 +2678,15 @@
       activity.update(job, { detail: undefined, queued: false });
       const went: Moved[] = [];
       let why = "";
+      let again = false;
       try {
         for (const w of ways) {
           if (skipMoves.has(job)) break;
           const r = await api.moveMediaFiles(w.paths, w.dir, { job, names: w.names });
           went.push(...bareMoves(r.files));
           why ||= r.stopped_by ?? r.errors[0] ?? "";
-          if (r.cancelled || r.stopped_by) break;
+          again = r.cancelled || !!r.stopped_by;
+          if (again) break;
         }
       } catch (err) {
         why = String(err);
@@ -2693,7 +2697,7 @@
       followFiles(went);
       // A step the other way, and what is left as a step this way again.
       if (went.length) put({ kind: "move", label: e.label, files: went }, !back);
-      if (left.length) put({ ...e, files: left }, back);
+      if (left.length && (again || stopped)) put({ ...e, files: left }, back);
       arrived(job);
       const said = `Moved ${went.length === n ? what : `${went.length} of ${what}`} ${where}`;
       if (!left.length) {
