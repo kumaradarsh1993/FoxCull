@@ -474,6 +474,11 @@ pub fn scrubstrip_path(cache_dir: &Path, src: &Path) -> PathBuf {
     sprite_path(cache_dir, src, "s")
 }
 
+/// How loud a clip is along the way (film_sound.rs).
+pub fn wave_path(cache_dir: &Path, src: &Path) -> PathBuf {
+    sprite_path(cache_dir, src, "w").with_extension("wave")
+}
+
 fn sprite_path(cache_dir: &Path, src: &Path, prefix: &str) -> PathBuf {
     let (mtime, size) = meta(src);
     let abs = src.to_string_lossy();

@@ -81,6 +81,7 @@ pub async fn open_tool_window(app: AppHandle, kind: String, payload: Option<Stri
         // Windows it opened at laptop size on the primary screen, even with
         // the library on the 4K one.
         if label == crate::edit_screens::LABEL {
+            crate::film_drops::listen(&win);
             crate::edit_screens::place(&app, &win);
         } else if let Some(m) = app.get_webview_window("main").and_then(|m| m.current_monitor().ok().flatten()) {
             crate::window_state::apply(&win, &crate::window_state::centred(&m, 0.72, (w, h)));

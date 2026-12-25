@@ -5,15 +5,16 @@
   import { onMount } from "svelte";
   import { api } from "$lib/api";
   import type { EditExportRequest, MediaProbe } from "$lib/types";
-  import { SHAPES, filmLength, type Edit } from "$lib/edit/model";
+  import { SHAPES, clipsOf, filmLength, markedPart, pictures, type Edit } from "$lib/edit/model";
   import { PURPOSES, plan, request, suggestName, type Choices, type Plan, type Purpose, type Quality } from "$lib/edit/export";
 
   let {
-    edit,
+    edit: all,
     probes,
     reading,
     title,
     behind,
+    onclosegaps,
     onclose,
     onexport,
   }: {
@@ -25,9 +26,17 @@
     title: string | null;
     /** Exports that go before this one. */
     behind: number;
+    /** Close every stretch of black in the film. */
+    onclosegaps: () => void;
     onclose: () => void;
     onexport: (r: EditExportRequest, p: Plan, keepHdr: boolean) => void;
   } = $props();
+
+  /** Only what is between the marks, when there are any. */
+  let part = $state(true);
+  let marked = $derived(markedPart(all));
+  let cuts = $derived(marked.markIn === undefined && filmLength(marked) < filmLength(all) - 1e-3);
+  let edit = $derived(cuts && part ? marked : all);
 
   const KEY = "foxcull-export-choice-v1";
   const saved = (() => {
@@ -47,7 +56,7 @@
     encoder: saved.encoder ?? "auto",
   });
   function smaller(short: number) {
-    const sizes = [...edit.clips, ...edit.covers].map((c) => probes[c.path]).filter((p) => p?.width);
+    const sizes = clipsOf(edit).filter((c) => !c.still).map((c) => probes[c.path]).filter((p) => p?.width);
     return sizes.every((p) => Math.min(p.width, p.height) <= short);
   }
   // svelte-ignore state_referenced_locally
@@ -56,7 +65,8 @@
   let named = $state<string | null>(null);
   let name = $derived(named ?? title ?? suggestName(edit, c.purpose));
   let folder = $state<string | null>(null);
-  let first = $derived(edit.clips[0]?.path ?? "");
+  let shown = $derived(pictures(edit).filter((x) => x.clip));
+  let first = $derived(shown[0]?.clip?.path ?? "");
   let home = $derived(folder ?? first.replace(/[\\/][^\\/]*$/, ""));
   let shortHome = $derived(home.split(/[\\/]/).filter(Boolean).slice(-2).join(" › "));
   let taken = $state(false);
@@ -81,7 +91,7 @@
   ];
 
   function go() {
-    if (!edit.clips.length || reading) return;
+    if (!shown.length || reading) return;
     try {
       localStorage.setItem(KEY, JSON.stringify({ purpose: c.purpose, encoder: c.encoder }));
     } catch {
@@ -122,6 +132,16 @@
         {/each}
       </div>
 
+      {#if cuts}
+        <div class="scope" role="radiogroup" aria-label="How much of the film">
+          <button role="radio" aria-checked={part} class:on={part} onclick={() => (part = true)}>The marked part ({film(filmLength(marked))})</button>
+          <button role="radio" aria-checked={!part} class:on={!part} onclick={() => (part = false)}>The whole film ({film(filmLength(all))})</button>
+        </div>
+      {/if}
+      {#if p.gaps}
+        <p class="warn top">{p.gaps.n === 1 ? "There is a gap" : `There are ${p.gaps.n} gaps`} between the clips: {p.gaps.seconds.toFixed(1)} s of black. <button class="link" onclick={onclosegaps}>{p.gaps.n === 1 ? "Close it" : "Close them"}</button></p>
+      {/if}
+
       <div class="grid">
         <span class="h"></span><span class="h">Filmed</span><span class="h">Exported</span>
         <span class="k">Size</span><span class="f">{p.filmed.size}</span>
@@ -139,6 +159,7 @@
           </select>
         {/if}
       </div>
+      {#if p.mixed}<p class="say">{p.mixed}</p>{/if}
       {#if p.soft}
         <p class="warn">{p.soft.name} has fewer pixels than this size: it's enlarged {p.soft.by.toFixed(1)}×{p.soft.by > 1.6 ? " and will look soft" : ", a little soft"}. {c.size > 720 || !c.size ? "A smaller size hides it." : ""}</p>
       {/if}
@@ -165,10 +186,10 @@
       <div class="sum">
         {#if reading}<strong>Reading the clips…</strong>
         {:else if p.reasons.length}<strong>About {time(p.takes)}{behind ? `, after the ${behind === 1 ? "one" : behind} before it` : ""}</strong><span>Re-encoded because of {list(p.reasons)}.</span>
-        {:else}<strong>An exact copy, in a moment</strong><span>Nothing is re-encoded. {edit.clips.some((x) => x.inS > 0.05) ? "Each cut can start up to a second early, at the nearest full frame." : ""}</span>{/if}
+        {:else}<strong>An exact copy, in a moment</strong><span>Nothing is re-encoded. {shown.some((x) => x.inS > 0.05) ? "Each cut can start up to a second early, at the nearest full frame." : ""}</span>{/if}
       </div>
       <button class="soft" onclick={onclose}>Cancel</button>
-      <button class="go" onclick={go} disabled={!edit.clips.length || reading}>Export</button>
+      <button class="go" onclick={go} disabled={!shown.length || reading}>Export</button>
     </footer>
   </div>
 </div>
@@ -196,6 +217,11 @@
   .grid .f { color: var(--text-dim); font-size: var(--fs-md); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   select { width: 100%; height: 32px; padding: 0 8px; }
   .warn { margin: 12px 0 0; padding-left: 10px; border-left: 2px solid var(--star); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
+  .warn.top { margin: 0 0 16px; }
+  .say { margin: 10px 0 0; color: var(--text-faint); font-size: var(--fs-sm); line-height: 1.5; }
+  .scope { display: flex; gap: 2px; padding: 2px; margin-bottom: 16px; border-radius: var(--radius-md); border: 1px solid var(--border-soft); background: var(--bg); }
+  .scope button { flex: 1; height: 28px; border-radius: var(--radius-sm); color: var(--text-dim); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+  .scope button.on { color: var(--text); background: var(--bg-elev); box-shadow: 0 0 0 1px var(--border); font-weight: var(--fw-medium); }
   .where { margin-top: 18px; }
   .where label { display: grid; grid-template-columns: 84px 1fr; gap: 14px; align-items: center; color: var(--text-dim); font-size: var(--fs-md); }
   .nm { display: flex; align-items: center; gap: 6px; }

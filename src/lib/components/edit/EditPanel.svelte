@@ -3,7 +3,7 @@
   // shows at once in the film; nothing has an "apply".
   import type { BeatInfo, EditAdjustments, MediaProbe } from "$lib/types";
   import { LOOKS, LOOK_GROUPS, lookCss, lookOf, needsSvg, type LookId } from "$lib/edit/looks";
-  import { NEUTRAL, PLAIN, STILL_FILE, isPlain, lengthOf, type Clip, type Edit, type Look, type Song } from "$lib/edit/model";
+  import { NEUTRAL, PLAIN, STILL_FILE, clipsOf, isPlain, lengthOf, soundsOf, type Clip, type Edit, type Look, type Sound } from "$lib/edit/model";
   import LookFilter from "./LookFilter.svelte";
 
   type Tab = "look" | "clip" | "sound";
@@ -12,22 +12,25 @@
     tab = $bindable(),
     whole = $bindable(),
     clip,
-    isCover,
+    sounds,
     count,
     crops,
     poster,
     probe,
     differs,
-    waves,
+    songs,
+    keys,
     onlook,
     onclip,
     ontrim,
     onlasts,
     onhere,
     onframing,
-    onclips,
-    onsong,
+    ontrack,
+    onsound,
     onslip,
+    onbring,
+    onselect,
     onremove,
     onaddsong,
   }: {
@@ -37,16 +40,20 @@
     whole: boolean;
     /** The selected clip, or the one playing. */
     clip: Clip | null;
-    isCover: boolean;
+    /** The selected sounds, or the sound of the clip playing. */
+    sounds: Sound[];
     /** How many clips a change to "this clip" reaches. */
     count: number;
     crops: boolean;
     poster: string | null;
     probe: MediaProbe | null;
     differs: string | null;
-    waves: Record<string, BeatInfo | null>;
+    /** Songs: their beats. */
+    songs: Record<string, BeatInfo | null>;
+    /** The keys that cut away what is before and after the playhead. */
+    keys: { before: string; after: string };
     onlook: (l: Look, key: string) => void;
-    onclip: (p: Partial<Pick<Clip, "cropX" | "cropY" | "zoom" | "volume" | "drift">>, key: string) => void;
+    onclip: (p: Partial<Pick<Clip, "cropX" | "cropY" | "zoom" | "drift">>, key: string) => void;
     ontrim: (edge: "in" | "out", v: number) => void;
     /** A photo shows this long (every selected one). */
     onlasts: (s: number) => void;
@@ -54,16 +61,26 @@
     onhere: (edge: "in" | "out") => void;
     /** Give every clip this one's framing. */
     onframing: () => void;
-    onclips: (v: number) => void;
-    onsong: (id: string, p: Partial<Pick<Song, "volume" | "fadeOut">>, key: string) => void;
+    /** The volume of a sound track. */
+    ontrack: (id: string, gain: number) => void;
+    onsound: (ids: Set<string>, p: Partial<Pick<Sound, "volume" | "fadeIn" | "fadeOut">>, key: string) => void;
     onslip: (id: string, inS: number) => void;
+    /** The clip's own sound was removed: bring it back. */
+    onbring: () => void;
+    onselect: (id: string) => void;
     onremove: (id: string) => void;
     onaddsong: () => void;
   } = $props();
 
   const order: LookId[] = LOOK_GROUPS.flatMap((g) => g.looks);
   let look = $derived(clip?.look ?? PLAIN);
-  let many = $derived(edit.clips.length + edit.covers.length > 1);
+  let many = $derived(clipsOf(edit).length > 1);
+  /** The clip's own sound, when it still has it. */
+  let own = $derived(clip?.link ? soundsOf(edit).filter((s) => s.link === clip.link && s.path === clip.path) : []);
+  let ids = $derived(new Set(sounds.map((s) => s.id)));
+  /** What added sounds there are: the ones without a picture. */
+  let added = $derived(soundsOf(edit).filter((s) => !s.link));
+  const FADES = 5; // seconds at most
 
   const SLIDERS: { k: keyof EditAdjustments; label: string; min: number; max: number }[] = [
     { k: "brightness", label: "Brightness", min: -0.5, max: 0.5 },
@@ -130,10 +147,10 @@
       {#if clip}
         <div class="card">
           <span class="pic" style={poster ? `background-image:url("${poster}")` : ""}></span>
-          <span class="txt"><strong title={clip.path}>{clip.name}</strong><span>{lengthOf(clip).toFixed(1)} s{clip.still ? "" : ` of ${clock(clip.duration)}`}{isCover ? " · cover" : ""}</span></span>
+          <span class="txt"><strong title={clip.path}>{clip.name}</strong><span>{lengthOf(clip).toFixed(1)} s{clip.still ? "" : ` of ${clock(clip.duration)}`}</span></span>
         </div>
         {#if facts}<p class="note">{facts}</p>{/if}
-        {#if differs}<p class="note warn">Differs from the rest: {differs}. The export fits it in.</p>{/if}
+        {#if differs}<p class="note warn">Differs from most of the film: {differs}. The export fits it in.</p>{/if}
 
         {#if clip.still}
         <div class="head"><h3>Time</h3></div>
@@ -146,8 +163,8 @@
         <div class="cut">
           <label><span>Starts at</span><input type="number" min="0" step="0.1" value={clip.inS.toFixed(2)} onchange={(e) => ontrim("in", num(e))} /></label>
           <label><span>Ends at</span><input type="number" min="0" step="0.1" value={clip.outS.toFixed(2)} onchange={(e) => ontrim("out", num(e))} /></label>
-          <button class="soft" onclick={() => onhere("in")} title="Drop what comes before the playhead">Start here <kbd>[</kbd></button>
-          <button class="soft" onclick={() => onhere("out")} title="Drop what comes after the playhead">End here <kbd>]</kbd></button>
+          <button class="soft" onclick={() => onhere("in")} title="Cut away what comes before the playhead, and close up">Start here <kbd>{keys.before}</kbd></button>
+          <button class="soft" onclick={() => onhere("out")} title="Cut away what comes after the playhead, and close up">End here <kbd>{keys.after}</kbd></button>
         </div>
         {/if}
 
@@ -168,30 +185,42 @@
         <div class="head"><h3>Its sound</h3></div>
         {#if probe?.audio === false}
           <p class="note">This clip was filmed without sound.</p>
+        {:else if own.length}
+          <label class="row"><span>Volume <em>{own[0].volume < 0.001 ? "off" : pct(own[0].volume)}</em></span><input type="range" min="0" max="1" step="0.01" value={own[0].volume} oninput={(e) => onsound(new Set(own.map((s) => s.id)), { volume: num(e) }, "vol")} ondblclick={() => onsound(new Set(own.map((s) => s.id)), { volume: 1 }, "")} /></label>
         {:else}
-          <label class="row"><span>Volume <em>{clip.volume < 0.001 ? "off" : pct(clip.volume)}</em></span><input type="range" min="0" max="1" step="0.01" value={clip.volume} oninput={(e) => onclip({ volume: num(e) }, "vol")} ondblclick={() => onclip({ volume: 1 }, "")} /></label>
-          {#if isCover}<p class="note">A cover is silent until you raise this: the film's own sound goes on under it.</p>{/if}
+          <p class="note">Its sound was removed, or isn't linked to it any more.</p>
+          <button class="soft wide" onclick={onbring}>Bring its sound back</button>
         {/if}
         {/if}
       {:else}
         <p class="note">Bring in a clip and its cut, framing and sound are here.</p>
       {/if}
     {:else}
-      <div class="head first"><h3>The clips</h3></div>
-      <label class="row"><span>Volume of all of them <em>{edit.clipSound < 0.001 ? "off" : pct(edit.clipSound)}</em></span><input type="range" min="0" max="1" step="0.01" value={edit.clipSound} disabled={!edit.clips.length} oninput={(e) => onclips(num(e))} ondblclick={() => onclips(1)} /></label>
-      <p class="note">One clip on its own: select it, then the Clip tab.</p>
-      <div class="head"><h3>Songs</h3></div>
-      {#each edit.songs as s (s.id)}
-        {@const b = waves[s.path]}
-        <div class="song">
-          <div class="sh"><strong title={s.path}>{s.name.replace(/\.[^.]+$/, "")}</strong><button class="x" onclick={() => onremove(s.id)} aria-label="Remove this song" title="Remove this song">×</button></div>
-          <label class="row"><span>Volume <em>{pct(s.volume)}</em></span><input type="range" min="0" max="1" step="0.01" value={s.volume} oninput={(e) => onsong(s.id, { volume: num(e) }, "vol")} ondblclick={() => onsong(s.id, { volume: 1 }, "")} /></label>
-          <label class="row"><span>Play it from <em>{clock(s.inS)}</em></span><input type="range" min="0" max={Math.max(0.1, s.duration - 1)} step="0.05" value={s.inS} oninput={(e) => onslip(s.id, num(e))} /></label>
-          <label class="tick"><input type="checkbox" checked={s.fadeOut > 0} onchange={(e) => onsong(s.id, { fadeOut: (e.currentTarget as HTMLInputElement).checked ? 1 : 0 }, "")} /> Fade out at the end</label>
-          {#if b?.bpm}<p class="note">{Math.round(b.bpm)} beats a minute. Edges you drag catch on its strong beats.</p>{/if}
+      {#if sounds.length}
+        {@const s = sounds[0]}
+        <div class="head first"><h3>{sounds.length > 1 ? `These ${sounds.length} sounds` : s.name.replace(/\.[^.]+$/, "")}</h3></div>
+        <label class="row"><span>Volume <em>{s.volume < 0.001 ? "off" : pct(s.volume)}</em></span><input type="range" min="0" max="1" step="0.01" value={s.volume} oninput={(e) => onsound(ids, { volume: num(e) }, "vol")} ondblclick={() => onsound(ids, { volume: 1 }, "")} /></label>
+        <label class="row"><span>Comes in over <em>{s.fadeIn ? `${s.fadeIn.toFixed(1)} s` : "at once"}</em></span><input type="range" min="0" max={FADES} step="0.1" value={s.fadeIn} oninput={(e) => onsound(ids, { fadeIn: num(e) }, "in")} ondblclick={() => onsound(ids, { fadeIn: 0 }, "")} /></label>
+        <label class="row"><span>Fades out over <em>{s.fadeOut ? `${s.fadeOut.toFixed(1)} s` : "at once"}</em></span><input type="range" min="0" max={FADES} step="0.1" value={s.fadeOut} oninput={(e) => onsound(ids, { fadeOut: num(e) }, "out")} ondblclick={() => onsound(ids, { fadeOut: 0 }, "")} /></label>
+        {#if sounds.length === 1 && !s.link}
+          <label class="row"><span>Play it from <em>{clock(s.inS)}</em></span><input type="range" min="0" max={Math.max(0.1, s.duration - lengthOf(s))} step="0.05" value={s.inS} disabled={s.duration - lengthOf(s) < 0.1} oninput={(e) => onslip(s.id, num(e))} /></label>
+          {#if songs[s.path]?.bpm}<p class="note">{Math.round(songs[s.path]!.bpm)} beats a minute. What you drag catches on its strong beats.</p>{/if}
+        {/if}
+      {:else}
+        <p class="note">Click a sound on the timeline to change it.</p>
+      {/if}
+      <div class="head"><h3>Whole tracks</h3></div>
+      {#each edit.audio as track, i (track.id)}
+        <label class="row"><span>A{i + 1} <em>{track.off ? "silenced" : pct(track.gain ?? 1)}</em></span><input type="range" min="0" max="1" step="0.01" value={track.gain ?? 1} disabled={!track.items.length || track.off} oninput={(e) => ontrack(track.id, num(e))} ondblclick={() => ontrack(track.id, 1)} /></label>
+      {/each}
+      <div class="head"><h3>Songs and other sounds</h3></div>
+      {#each added as s (s.id)}
+        <div class="song" class:on={ids.has(s.id)}>
+          <button class="sn" onclick={() => onselect(s.id)} title={s.path}><strong>{s.name.replace(/\.[^.]+$/, "")}</strong><span>{clock(lengthOf(s))}</span></button>
+          <button class="x" onclick={() => onremove(s.id)} aria-label="Remove {s.name}" title="Remove it">×</button>
         </div>
       {/each}
-      <button class="soft wide" onclick={onaddsong} disabled={!edit.clips.length}>Add a song…</button>
+      <button class="soft wide" onclick={onaddsong}>Add a song…</button>
     {/if}
   </div>
 </aside>
@@ -254,9 +283,11 @@
   .soft:disabled { opacity: 0.5; }
   .soft.wide { width: 100%; margin-top: 4px; }
   kbd { margin-left: 4px; color: var(--text-faint); font-family: var(--font-mono); font-size: var(--fs-xs); }
-  .song { padding: 10px 11px 3px; margin-bottom: 9px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: color-mix(in srgb, var(--bg-elev) 60%, transparent); }
-  .sh { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
-  .sh strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); font-weight: var(--fw-medium); }
+  .song { display: flex; align-items: center; gap: 4px; padding: 3px 4px 3px 0; margin-bottom: 5px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+  .song.on { border-color: var(--select); }
+  .sn { display: flex; flex: 1; min-width: 0; align-items: baseline; gap: 8px; padding: 4px 4px 4px 11px; text-align: left; }
+  .sn strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); font-weight: var(--fw-medium); }
+  .sn span { color: var(--text-faint); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
   .x { flex: none; width: 24px; height: 24px; border-radius: var(--radius-sm); color: var(--text-faint); font-size: 16px; line-height: 1; }
   .x:hover { color: var(--text); background: var(--bg-hover); }
   .tick { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; color: var(--text-dim); font-size: var(--fs-sm); }

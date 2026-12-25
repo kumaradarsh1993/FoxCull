@@ -1,11 +1,12 @@
 <script lang="ts">
   // The film, in the shape it will be exported in. Click plays, dragging moves
   // the picture inside the frame, a pinch (or Ctrl + scroll) zooms it. There is
-  // no other preview: what isn't in here isn't in the file.
+  // no other preview: what isn't in here isn't in the file. Where no clip lies
+  // it is black, as in the file.
   import { onMount, untrack } from "svelte";
   import { lookCss, needsSvg } from "$lib/edit/looks";
   import { Player } from "$lib/edit/player";
-  import { driftAt, placeClips, placeCovers, type Clip, type Edit } from "$lib/edit/model";
+  import { clipsOf, driftAt, endOf, soundsOf, type Clip, type Edit } from "$lib/edit/model";
   import { ZOOM } from "$lib/platform";
   import LookFilter from "./LookFilter.svelte";
 
@@ -35,7 +36,8 @@
     busy?: string | null;
     gone?: string | null;
     ontime: (t: number) => void;
-    onplaying: (on: boolean) => void;
+    /** `rate`: 1 as filmed, 2 twice as fast, -1 backwards. */
+    onplaying: (on: boolean, rate: number) => void;
     /** `done` = the drag ended (or a pinch step), one step for undo. */
     onreframe: (id: string, p: { cropX?: number; cropY?: number; zoom?: number }, done: boolean) => void;
     onlength: (path: string, seconds: number) => void;
@@ -50,7 +52,7 @@
   let boxW = $state(0);
   let boxH = $state(0);
 
-  const all = $derived(new Map<string, Clip>([...edit.clips, ...edit.covers].map((c) => [c.id, c])));
+  const all = $derived(new Map<string, Clip>(clipsOf(edit).map((c) => [c.id, c])));
   /** Which clip each element holds: the one shown now, and the last each showed. */
   let holds = $state<Record<number, string>>({});
   let shown = $derived(held.id ? (all.get(held.id) ?? null) : null);
@@ -60,8 +62,7 @@
   /** How far a slowly zooming photo is in: 1 = not at all. */
   let grown = $derived.by(() => {
     if (!shown?.still || !shown.drift) return 1;
-    const at = [...placeCovers(edit), ...placeClips(edit)].find((p) => p.item.id === shown.id);
-    return at ? driftAt(shown, shown.inS + Math.max(0, Math.min(now, at.end) - at.start)) : 1;
+    return driftAt(shown, shown.inS + Math.max(0, Math.min(now, endOf(shown)) - shown.start));
   });
 
   onMount(() => {
@@ -89,14 +90,18 @@
   $effect(() => {
     // Again when a file's address arrives, or becomes its playable copy's.
     const e = edit;
-    for (const c of [...e.clips, ...e.covers, ...e.songs]) void urls[c.path];
+    for (const c of [...clipsOf(e), ...soundsOf(e)]) void urls[c.path];
     untrack(() => player?.set(e));
   });
 
   export const play = () => player?.play();
   export const pause = () => player?.pause();
   export const toggle = () => (player?.playing ? player.pause() : player?.play());
+  /** J and L: backwards or forwards, faster with each press. */
+  export const shuttle = (way: 1 | -1) => player?.shuttle(way);
   export const seek = (t: number) => player?.seek(t);
+  /** How playing went, for looking at from outside. */
+  export const stats = () => player?.stats;
   export const peek = (at: { clip: Clip; at: number } | null) => player?.look(at);
 
   // ── the frame, and the picture inside it ────────────────────────────────

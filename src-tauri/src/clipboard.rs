@@ -21,8 +21,8 @@ pub fn copied_here() {
     AT_LAST_COPY.store(sys::count(), Ordering::SeqCst);
 }
 
-/// A copied file, as the Edit window takes them (`ClipRef` in types.ts).
-#[derive(Serialize)]
+/// A copied (or dropped) file, as the Edit window takes them (`ClipRef` in types.ts).
+#[derive(Serialize, Clone)]
 pub struct Copied {
     path: String,
     name: String,
@@ -46,6 +46,16 @@ fn describe(p: &Path) -> Option<Copied> {
     })
 }
 
+/// These files for the Edit window, which may play them from now on. A folder
+/// isn't one.
+pub fn described(app: &AppHandle, paths: &[PathBuf]) -> Vec<Copied> {
+    let out: Vec<Copied> = paths.iter().filter_map(|p| describe(p)).collect();
+    for c in out.iter().filter(|c| c.kind != "other") {
+        let _ = app.asset_protocol_scope().allow_file(&c.path);
+    }
+    out
+}
+
 /// The files copied in Explorer, if that was after the last copy in FoxCull.
 #[tauri::command]
 pub async fn copied_files(app: AppHandle) -> Result<Vec<Copied>, String> {
@@ -53,11 +63,7 @@ pub async fn copied_files(app: AppHandle) -> Result<Vec<Copied>, String> {
         if sys::count() == AT_LAST_COPY.load(Ordering::SeqCst) {
             return Vec::new();
         }
-        let out: Vec<Copied> = sys::files().iter().filter_map(|p| describe(p)).collect();
-        for c in out.iter().filter(|c| c.kind != "other") {
-            let _ = app.asset_protocol_scope().allow_file(&c.path);
-        }
-        out
+        described(&app, &sys::files())
     })
     .await
     .map_err(|e| e.to_string())

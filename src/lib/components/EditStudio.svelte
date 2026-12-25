@@ -7,6 +7,10 @@
     photos: number;
     missing: number;
     other: number;
+    /** What they cut away where they landed: seconds, and of what. */
+    covered: string;
+    /** Where the last of them ends. */
+    end: number;
     paths: string[];
     /** Where they went, in words. */
     where: string;
@@ -20,61 +24,96 @@
   // The Edit window's studio. It holds the edit (every change goes through
   // `change`, so every change can be undone) and what is known about its files;
   // the picture, the timeline, the panel and the export sheet each have their
-  // own component. Design: docs/design/edit-from-the-ground-up.md.
+  // own component. Design: docs/design/edit-tracks.md.
   import { onMount, untrack } from "svelte";
   import { api } from "$lib/api";
   import { loadVideoFilmstrip } from "$lib/thumbnail-loader";
   import type { BeatInfo, ClipRef, EditExportRequest, ExportNow, FilmstripInfo, MediaProbe } from "$lib/types";
   import {
-    EMPTY,
     History,
     MIN_S,
     PLAIN,
     SHAPES,
     STILL_FILE,
     STILL_S,
-    addCovers,
-    addSong,
-    clipAt,
+    addTrack,
+    allAt,
+    anyLinked,
+    bringSound,
+    clipById,
+    clipsOf,
+    closeAllGaps,
+    closeBlack,
+    closeGap,
     copyOf,
-    dropIntoFilm,
+    covered,
+    cutAt,
+    cutAway,
+    cuts,
+    dropEmptyTracks,
+    dropSilent,
+    dropTrack,
     duplicate,
+    emptyEdit,
+    endOf,
+    endOfTrack,
+    everything,
+    extent,
     filmLength,
-    insertClips,
+    find,
+    inARow,
+    inStep,
+    isEmpty as nothingIn,
+    isLinked,
     lengthOf,
-    liftToCover,
-    nearestCut,
+    link,
+    move,
+    moving,
     newId,
     pasteInto,
     patch,
-    patchSong,
+    patchSound,
+    patchTrack,
     pictures,
-    placeClips,
-    placeCovers,
-    placeSongs,
+    piecesLength,
+    putDown,
     remove,
+    removeAndClose,
     sameLook,
+    seenAt,
     setDuration,
-    slipSong,
-    split,
+    setMark,
+    slip,
+    slips,
+    soundsOf,
+    trackNames,
     trim,
+    under,
+    unlink,
+    withLinked,
+    type Changed,
     type Clip,
     type Edit,
+    type Kind,
     type Look,
     type Pieces,
+    type Put,
     type ShapeId,
-    type Song,
+    type Sound,
+    type Stop,
+    type Take,
   } from "$lib/edit/model";
-  import { baseName, difference, frameAspect, type Plan } from "$lib/edit/export";
+  import { keyOf, type KeyId } from "$lib/edit/keys";
+  import { baseName, difference, frameAspect, norm, type Plan } from "$lib/edit/export";
   import { repath, type FileFacts, type Film } from "$lib/edit/film-file";
-  import { clipsFromDrop, films, isClipDrag, runtime, samePath } from "$lib/edit/films";
+  import { clipsDragged, clipsFromDrop, films, isClipDrag, runtime, samePath } from "$lib/edit/films";
   import { MOD, REVEAL, ZOOM, isMac } from "$lib/platform";
   import ContextMenu, { type MenuEntry } from "./ContextMenu.svelte";
   import EditExport from "./edit/EditExport.svelte";
   import ExportBar from "./edit/ExportBar.svelte";
   import EditFrame from "./edit/EditFrame.svelte";
   import EditPanel from "./edit/EditPanel.svelte";
-  import EditTimeline, { type DropPlace } from "./edit/EditTimeline.svelte";
+  import EditTimeline, { type DropPlace, type GapPick, type MenuOn, type Outline } from "./edit/EditTimeline.svelte";
 
   let {
     start,
@@ -115,8 +154,8 @@
     /** Clips were dropped on the timeline (the window says what happened). */
     onadded: (r: AddResult) => void;
     /** "Paste" in a menu (the window knows what was copied). */
-    onpaste: () => void;
-    /** Clips, covers or songs were copied (or cut). */
+    onpaste: (at?: DropPlace) => void;
+    /** Clips or sounds were copied (or taken out). */
     oncopied: (p: Pieces) => void;
     note: Note;
   } = $props();
@@ -136,13 +175,17 @@
   function settled() {
     canUndo = history.canUndo;
     canRedo = history.canRedo;
-    const ids = new Set([...edit.clips, ...edit.covers, ...edit.songs].map((c) => c.id));
-    if ([...sel].some((id) => !ids.has(id))) sel = new Set([...sel].filter((id) => ids.has(id)));
-    if (t > film) seek(film);
+    if (sel.size) {
+      const ids = new Set(everything(edit).map((f) => f.item.id));
+      if ([...sel].some((id) => !ids.has(id))) sel = new Set([...sel].filter((id) => ids.has(id)));
+    }
+    gap = null;
+    if (t > extent(edit)) seek(extent(edit));
   }
   /** Mid-drag: shown, but not a step until `commit`. */
   const preview = (next: Edit) => (edit = next);
   const commit = () => change(edit);
+  const key = (id: KeyId) => keyOf(id, isMac);
   const revert = () => {
     edit = history.now;
   };
@@ -167,11 +210,16 @@
   }
 
   let film = $derived(filmLength(edit));
-  let empty = $derived(!edit.clips.length);
-  let sel = $state.raw<Set<string>>(new Set(first.view.sel.filter((id) => [...first.edit.clips, ...first.edit.covers, ...first.edit.songs].some((c) => c.id === id))));
+  let empty = $derived(nothingIn(edit));
+  let clips = $derived(clipsOf(edit));
+  let sel = $state.raw<Set<string>>(new Set(first.view.sel.filter((id) => find(first.edit, id))));
+  /** The gap that is selected, when one is. */
+  let gap = $state.raw<GapPick | null>(null);
   let t = $state(0);
   let playing = $state(false);
+  let speed = $state(1);
   let snap = $state(true);
+  let tool = $state<"select" | "razor">("select");
   let tab = $state<"look" | "clip" | "sound">("look");
   let whole = $state(true);
   let panelOpen = $state(true);
@@ -181,25 +229,24 @@
   let frame = $state<ReturnType<typeof EditFrame> | null>(null);
   let line = $state<ReturnType<typeof EditTimeline> | null>(null);
 
-  const stillsOf = (ids: Set<string>) => new Set([...edit.clips, ...edit.covers].filter((c) => c.still && ids.has(c.id)).map((c) => c.id));
-  /** The clip the panel talks about: the selected one, else the one playing. */
-  let current = $derived.by<Clip | null>(() => {
-    const picked = [...edit.clips, ...edit.covers].find((c) => sel.has(c.id));
-    if (picked) return picked;
-    const cover = placeCovers(edit).find((p) => t >= p.start && t < p.end);
-    return cover?.item ?? clipAt(placeClips(edit), t)?.item ?? null;
-  });
+  const stillsOf = (ids: Set<string>) => new Set(clips.filter((c) => c.still && ids.has(c.id)).map((c) => c.id));
+  /** The clip the panel talks about: the selected one, else the one you see. */
+  let current = $derived<Clip | null>(clips.find((c) => sel.has(c.id)) ?? seenAt(edit, t));
   let reach = $derived.by(() => {
-    const picked = [...edit.clips, ...edit.covers].filter((c) => sel.has(c.id)).map((c) => c.id);
+    const picked = clips.filter((c) => sel.has(c.id)).map((c) => c.id);
     return new Set(picked.length ? picked : current ? [current.id] : []);
   });
+  let slipped = $derived(slips(edit));
 
   // ── what is known about the files ───────────────────────────────────────
   let probes = $state<Record<string, MediaProbe>>({});
   let urls = $state<Record<string, string>>({});
   let posters = $state<Record<string, string | null>>({});
   let strips = $state<Record<string, FilmstripInfo | null>>({});
-  let waves = $state<Record<string, BeatInfo | null>>({});
+  /** Songs: how loud, and where the beats are. */
+  let songs = $state<Record<string, BeatInfo | null>>({});
+  /** How loud every file with sound in the film is. */
+  let waves = $state<Record<string, Outline | null>>({});
   /** Files that aren't where they were, and files that are but can't be used. */
   let gone = $state.raw<Set<string>>(new Set());
   let bad = $state<Record<string, string>>({});
@@ -208,7 +255,8 @@
   const facts: Record<string, FileFacts> = { ...first.files };
   let making = $state<string | null>(null);
   let sizes = $derived(Object.fromEntries(Object.entries(probes).map(([p, x]) => [p, { w: x.width, h: x.height }]).filter(([, s]) => (s as { w: number }).w)) as Record<string, { w: number; h: number }>);
-  let videoPaths = $derived([...new Set([...edit.clips, ...edit.covers].map((c) => c.path))]);
+  let videoPaths = $derived([...new Set(clips.map((c) => c.path))]);
+  let soundPaths = $derived([...new Set(soundsOf(edit).map((s) => s.path))]);
   let reading = $derived(videoPaths.some((p) => !probes[p] && !gone.has(p)));
 
   // Every probe is an ffmpeg process: a few at a time, or a big drop pins the
@@ -216,7 +264,7 @@
   const asked = new Map<string, Promise<MediaProbe | null>>();
   /** The photos among them. They are shown, and exported, as an upright picture
    *  of up to 3840 pixels that FoxCull makes from the file: RAW and HEIC too. */
-  const photos = new Set([...first.edit.clips, ...first.edit.covers].filter((c) => c.still).map((c) => c.path));
+  const photos = new Set(clipsOf(first.edit).filter((c) => c.still).map((c) => c.path));
   async function photo(path: string): Promise<MediaProbe | null> {
     const src = api.fileSrc(await api.loupeSrc(path, 3840));
     const pic = new Image();
@@ -236,6 +284,11 @@
       try {
         const info = photos.has(path) ? await photo(path) : await api.probeMediaInfo(path);
         if (info) probes[path] = info;
+        // Filmed without sound, and only known now: it has none on the timeline.
+        if (info?.audio === false && !photos.has(path) && soundsOf(edit).some((s) => s.path === path)) {
+          history.rewrite((e) => dropSilent(e, path));
+          edit = history.now;
+        }
         return info;
       } catch {
         asked.delete(path);
@@ -261,7 +314,7 @@
   const asking = new Set<string>();
   let alive = true;
   $effect(() => {
-    const paths = [...new Set([...edit.clips, ...edit.covers, ...edit.songs].map((c) => c.path))].filter((p) => !asking.has(p));
+    const paths = [...new Set([...videoPaths, ...soundPaths])].filter((p) => !asking.has(p));
     if (!paths.length) return;
     paths.forEach((p) => asking.add(p));
     untrack(() => void look(paths));
@@ -356,7 +409,7 @@
   $effect(() => {
     const paths = videoPaths;
     const there = ready;
-    for (const c of [...edit.clips, ...edit.covers]) if (c.still) photos.add(c.path);
+    for (const c of clips) if (c.still) photos.add(c.path);
     untrack(() => {
       for (const p of paths) {
         if (!there.has(p)) continue;
@@ -389,17 +442,28 @@
     }
     stripping = false;
   }
-  // A song's outline and beats. Asking for them also lets the window play it.
+  // How loud each sound is, for its outline. A song's beats come with that, and
+  // asking for them also lets the window play it.
+  const AUDIO = /\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|aiff?|wma)$/i;
   $effect(() => {
-    const paths = [...new Set(edit.songs.map((s) => s.path))].filter((p) => ready.has(p));
+    const paths = soundPaths.filter((p) => ready.has(p));
     untrack(() => {
       for (const p of paths) {
         if (p in waves) continue;
         waves[p] = null;
+        if (!AUDIO.test(p)) {
+          void locate(p);
+          films
+            .wave(p)
+            .then((w) => (waves[p] = { wave: w.wave, rate: w.wave_rate, top: 100 }))
+            .catch(() => {}); // it plays without a picture of it
+          continue;
+        }
         api
           .analyzeBeats(p)
           .then((b) => {
-            waves[p] = b;
+            songs[p] = b;
+            waves[p] = { wave: b.wave, rate: b.wave_rate, top: 1, beats: b.major };
             urls[p] = api.fileSrc(p);
           })
           .catch((e) => {
@@ -423,20 +487,21 @@
     }
   }
 
-  let ref = $derived(edit.clips.filter((c) => !c.still).map((c) => probes[c.path]).find((p) => p?.width));
-  const differs = (path: string) => (!photos.has(path) && edit.clips.length > 1 || edit.covers.length ? difference(probes[path], ref) : null);
+  /** What most of the film was shot in. */
+  let usual = $derived(norm(edit, probes));
+  let fps = $derived(Math.min(60, usual?.fps || 30));
+  const differs = (path: string) => (!photos.has(path) && videoPaths.length > 1 ? difference(probes[path], usual) : null);
 
   // ── bringing clips in ───────────────────────────────────────────────────
   /** Library clips as clips of the film: each in/out range marked there is a
-   *  piece of its own, a photo shows for a few seconds. Missing files are
-   *  counted, not lost quietly. */
-  async function toClips(refs: ClipRef[]): Promise<{ made: Clip[]; res: AddResult }> {
-    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, paths: [], where: "", undo: () => {} };
+   *  piece of its own, a photo shows for a few seconds. In the order they were
+   *  filmed. Missing files are counted, not lost quietly. */
+  async function toTakes(refs: ClipRef[]): Promise<{ takes: Take[]; res: AddResult }> {
+    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, covered: "", end: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
-    const all = [...edit.clips, ...edit.covers];
-    const look = all.length && all.every((c) => sameLook(c.look, all[0].look)) ? all[0].look : PLAIN;
+    const look = clips.length && clips.every((c) => sameLook(c.look, clips[0].look)) ? clips[0].look : PLAIN;
     const usable = refs.filter((r) => {
-      if (r.kind === "audio") return false; // addClips takes those
+      if (r.kind === "audio") return false; // songsFrom takes those
       if (r.missing) res.missing++;
       else if (r.kind !== "video" && !isPhoto(r)) res.other++;
       else return true;
@@ -444,60 +509,86 @@
     });
     for (const r of usable) if (isPhoto(r)) photos.add(r.path);
     const infos = await Promise.all(usable.map((r) => probe(r.path)));
-    const made: Clip[] = [];
-    usable.forEach((r, i) => {
+    const when = usable.map((r, i) => infos[i]?.captured ?? r.mtime ?? 0);
+    const takes: Take[] = [];
+    for (const i of usable.map((_, i) => i).sort((a, b) => when[a] - when[b] || a - b)) {
+      const r = usable[i];
+      res.paths.push(r.path);
+      const about = { path: r.path, name: r.name, start: 0 };
+      const framed = { cropX: 0.5, cropY: 0.5, zoom: 1, look };
       if (isPhoto(r)) {
         const from = STILL_FILE / 2;
-        made.push({ id: newId(), path: r.path, name: r.name, inS: from, outS: from + STILL_S, duration: STILL_FILE, cropX: 0.5, cropY: 0.5, zoom: 1, look, volume: 1, still: true });
+        takes.push({ clip: { id: newId(), ...about, inS: from, outS: from + STILL_S, duration: STILL_FILE, ...framed, still: true }, sound: null });
         res.photos++;
-        res.paths.push(r.path);
-        return;
+        continue;
       }
-      const whole = Math.max(MIN_S, infos[i]?.duration || 1);
-      let cuts = (r.ranges ?? [])
-        .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, whole - MIN_S)), outS: Math.min(whole, Math.max(x.out_s, 0)) }))
+      const duration = Math.max(MIN_S, infos[i]?.duration || 1);
+      let ranges = (r.ranges ?? [])
+        .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, duration - MIN_S)), outS: Math.min(duration, Math.max(x.out_s, 0)) }))
         .filter((x) => x.outS - x.inS >= MIN_S);
-      if (!cuts.length) cuts = [{ inS: 0, outS: whole }];
-      for (const cut of cuts) made.push({ id: newId(), path: r.path, name: r.name, ...cut, duration: whole, cropX: 0.5, cropY: 0.5, zoom: 1, look, volume: 1 });
+      if (!ranges.length) ranges = [{ inS: 0, outS: duration }];
+      const silent = infos[i]?.audio === false;
+      for (const cut of ranges)
+        takes.push({
+          clip: { id: newId(), ...about, ...cut, duration, ...framed },
+          sound: silent ? null : { id: newId(), ...about, ...cut, duration, volume: 1, fadeIn: 0, fadeOut: 0 },
+        });
       res.clips++;
-      res.segments += cuts.length;
-      res.paths.push(r.path);
-    });
-    return { made, res };
+      res.segments += ranges.length;
+    }
+    return { takes, res };
   }
   const isPhoto = (r: ClipRef) => r.kind === "image" || r.kind === "raw";
+  /** Add at a place, or (E in the library) at the end of the first track. */
   export async function addClips(refs: ClipRef[], at: DropPlace | null = null): Promise<AddResult> {
-    const { made, res } = await toClips(refs);
-    const ids = made.map((c) => c.id);
+    const { takes, res } = await toTakes(refs);
+    const was = edit;
     let next = edit;
-    if (made.length) {
-      if (at?.lane === "cover" && edit.clips.length) {
-        next = addCovers(edit, made.map((c) => ({ ...c, volume: 0 })), at.t);
-        res.where = "over the film";
-      } else {
-        const i = at?.lane === "film" ? at.index : edit.clips.length;
-        res.where = beside(i);
-        next = insertClips(edit, made, i);
-      }
+    const ids: string[] = [];
+    if (takes.length) {
+      const place = at?.kind === "video" ? at : { t: at?.t ?? endOfTrack(edit), track: 0, aside: !!at?.aside };
+      const puts = inARow(takes, place.t, place.track);
+      res.covered = place.aside ? "" : coversSaid(covered(edit, puts));
+      res.where = !at ? (clips.length ? "at the end" : "") : place.track ? `on V${place.track + 1}` : "";
+      next = putDown(next, puts, place.aside);
+      ids.push(...puts.map((p) => p.item.id));
     }
-    for (const r of refs.filter((r) => r.kind === "audio")) {
-      const s = await songFrom(r.path);
-      next = withSong(next, s);
+    const heard = refs.filter((r) => r.kind === "audio");
+    let from = at?.t ?? songPlace(next);
+    for (const r of heard) {
+      const s = { ...(await songFrom(r.path)), start: from };
+      next = putDown(next, [{ kind: "audio", track: at?.kind === "audio" ? at.track : 1, item: s }]);
+      from = endOf(s);
       ids.push(s.id);
       res.songs++;
     }
     if (ids.length) {
       change(next);
       res.undo = undoer(ids);
-      show(ids);
-      if (!made.length) tab = "sound";
+      sel = new Set(ids);
+      if (nothingIn(was)) seek(0);
+      await line?.grew();
+      const all = everything(edit).filter((f) => sel.has(f.item.id));
+      res.end = Math.max(0, ...all.map((f) => endOf(f.item)));
+      if (all.length) line?.reveal(Math.min(...all.map((f) => f.item.start)), Math.max(...all.map((f) => endOf(f.item))));
+      if (!takes.length) tab = "sound";
     }
     return res;
   }
+  /** Where a song goes when nobody says: at the start, or after the last one. */
+  const songPlace = (e: Edit) => Math.max(0, ...(e.audio[1]?.items ?? []).slice(-1).map(endOf));
+  /** "They cover 2.1 s of DJI_0012.MP4" for the notice after a drop. */
+  function coversSaid(hits: ReturnType<typeof covered>): string {
+    const seen = hits.some((h) => h.kind === "video") ? hits.filter((h) => h.kind === "video") : hits;
+    if (!seen.length) return "";
+    const names = [...new Set(seen.map((h) => find(edit, h.id)?.item.name))];
+    return `${seen.reduce((s, h) => s + h.b - h.a, 0).toFixed(1)} s of ${names.length === 1 ? names[0] : `${names.length} clips`}`;
+  }
+
   /** Those of `refs` the film doesn't have yet. A clip whose marked parts are
    *  new comes back with only those. */
   export function unused(refs: ClipRef[]): ClipRef[] {
-    const have = [...edit.clips, ...edit.covers, ...edit.songs];
+    const have = [...clips, ...soundsOf(edit)];
     return refs.flatMap((r) => {
       const mine = have.filter((c) => samePath(c.path, r.path));
       if (!mine.length) return [r];
@@ -506,65 +597,74 @@
       return ranges.length ? [{ ...r, ranges }] : [];
     });
   }
-  /** A cut in words, before anything goes in there. */
-  const beside = (i: number) => (!edit.clips.length ? "" : i <= 0 ? "at the start" : i >= edit.clips.length ? "at the end" : `after ${edit.clips[i - 1].name}`);
-  /** What just came in is selected, on screen, and the next paste goes after it. */
-  function show(ids: string[]) {
-    sel = new Set(ids);
-    const now = [...placeClips(edit), ...placeCovers(edit), ...placeSongs(edit)].filter((x) => sel.has(x.item.id));
-    if (!now.length) return;
-    if (!playing) seek(now[0].start);
-    const clips = placeClips(edit).filter((x) => sel.has(x.item.id));
-    if (clips.length) spot = { lane: "film", t: clips[clips.length - 1].end - 1e-3, head: t };
+  // ── a drag from the library over the timeline ───────────────────────────
+  /** What is being dragged in, once it's known. */
+  let carried = $state.raw<{ takes: Take[]; songs: Sound[] } | null>(null);
+  let carrying = 0;
+  async function incoming(e: DragEvent | null) {
+    const mine = ++carrying;
+    carried = null;
+    if (!e) return;
+    const refs = await clipsDragged(e);
+    if (mine !== carrying || !refs?.length) return;
+    const { takes } = await toTakes(refs);
+    const heard = await Promise.all(refs.filter((r) => r.kind === "audio").map((r) => songFrom(r.path)));
+    if (mine === carrying) carried = { takes, songs: heard };
+  }
+  function putsFor(at: number, track: number, kind: Kind): Put[] {
+    if (!carried) return [];
+    if (carried.takes.length) return inARow(carried.takes, at, kind === "video" ? track : 0);
+    let from = at;
+    return carried.songs.map((s) => {
+      const item = { ...s, start: from };
+      from = endOf(item);
+      return { kind: "audio", track, item };
+    });
   }
 
   // ── copy and paste ──────────────────────────────────────────────────────
-  /** Where the timeline was clicked last, for as long as the playhead stays. */
-  let spot: { lane: "film" | "cover"; t: number; head: number } | null = null;
-  /** Where a paste goes: the last click, else the playhead. */
-  export function pastePlace(): DropPlace {
-    const at = spot && Math.abs(spot.head - t) < 0.02 ? spot : { lane: "film" as const, t };
-    return at.lane === "cover" ? { lane: "cover", t: at.t } : { lane: "film", index: nearestCut(edit, at.t) };
+  /** The tracks clicked last: pasted things go there. */
+  let spot = { video: 0, audio: 1 };
+  /** Where a paste goes: the playhead, on the track clicked last. */
+  export const pastePlace = (aside = false): DropPlace => ({ t, track: Math.min(spot.video, edit.video.length - 1), kind: "video", aside });
+  /** "DJI_0012.MP4", or "3 pieces". A clip and its sound are one thing. */
+  function called(ids: Set<string>) {
+    const all = everything(edit).filter((f) => ids.has(f.item.id));
+    const n = new Set(all.map((f) => f.item.link ?? f.item.id)).size;
+    return n === 1 ? all[0].item.name : `${n} pieces`;
   }
-  /** "DJI_0012.MP4", or "3 pieces". */
-  const called = (ids: Set<string>) => (ids.size === 1 ? ([...edit.clips, ...edit.covers, ...edit.songs].find((c) => ids.has(c.id))?.name ?? "it") : `${ids.size} pieces`);
   export function copySelected(cut = false) {
     const p = copyOf(edit, sel);
     if (!p) return note("Click a clip first, then copy it.");
     oncopied(p);
-    const them = sel.size === 1 ? "it" : "them";
-    note(`${cut ? "Cut" : "Copied"} ${called(sel)}. Click where ${them === "it" ? "it goes" : "they go"} on the timeline and press ${MOD}V.`, { about: "clips" });
+    note(`${cut ? "Taken out" : "Copied"}: ${called(sel)}. Put the playhead where it goes and press ${key("paste")}.`, { about: "clips" });
     if (cut) change(remove(edit, sel));
   }
-  export function pastePieces(p: Pieces) {
-    const at = pastePlace();
-    const i = at.lane === "film" ? at.index : nearestCut(edit, at.t);
-    const where = p.clips.length ? beside(i) : "at the playhead";
-    const got = pasteInto(edit, p, i, at.lane === "cover" ? at.t : t);
+  export function pastePieces(p: Pieces, at: DropPlace) {
+    const got = pasteInto(edit, p, at.t, { video: at.kind === "video" ? at.track : spot.video, audio: at.kind === "audio" ? at.track : spot.audio }, at.aside);
+    const seen = p.items.some((x) => x.kind === "video");
+    const cut = at.aside ? 0 : Math.max(0, extent(edit) ? overlap(edit, at.t, at.t + piecesLength(p), seen ? at.track : -1) : 0);
     change(got.edit);
     const back = undoer(got.ids);
-    show(got.ids);
-    note(`Pasted ${called(sel)}${where && ` ${where}`}.`, { about: "clips", action: { label: "Undo", run: back } });
+    sel = new Set(got.ids);
+    // The next paste goes after it.
+    seek(Math.min(extent(edit), at.t + piecesLength(p)));
+    note(`Pasted ${called(sel)}.${cut > 0.05 ? ` It covers ${cut.toFixed(1)} s of what was there. ${key("pasteAside")} moves the rest aside instead.` : ""}`, { about: "clips", action: { label: "Undo", run: back } });
   }
-  export function duplicateSelected() {
-    if (!sel.size) return note("Click a clip first, then duplicate it.");
-    const r = duplicate(edit, sel);
-    change(r.edit);
-    show(r.ids);
-  }
-  export const isEmpty = () => !edit.clips.length && !edit.songs.length;
+  const overlap = (e: Edit, a: number, b: number, track: number) => (e.video[track]?.items ?? []).reduce((s, c) => s + Math.max(0, Math.min(b, endOf(c)) - Math.max(a, c.start)), 0);
+  export const isEmpty = () => nothingIn(edit);
 
   /** What just arrived and doesn't match, and what the export does about it. */
   export async function compatNotes(paths: string[]): Promise<string[]> {
     const distinct = [...new Set(paths)];
-    await Promise.all([...distinct, ...edit.clips.map((c) => c.path)].map(probe));
+    await Promise.all([...distinct, ...videoPaths].map(probe));
     const out: string[] = [];
     const unread = distinct.filter((p) => !probes[p]?.width);
     if (unread.length) out.push(`Couldn't read ${unread.map(baseName).join(", ")}. ${unread.length === 1 ? "It" : "They"} may not play or export.`);
     const off = distinct.map((p) => ({ p, why: differs(p) })).filter((x) => x.why);
-    if (off.length)
+    if (off.length && usual)
       out.push(
-        `${off.length === 1 ? `${baseName(off[0].p)} differs from the rest (${off[0].why})` : `${off.length} clips differ from the rest (marked ≠)`}. The export fits ${off.length === 1 ? "it" : "them"} in${edit.shape === "original" ? ", which means re-encoding" : ""}.`,
+        `${off.length === 1 ? `${baseName(off[0].p)} differs from most of the film (${off[0].why})` : `${off.length} clips differ from most of the film (marked ≠)`}. All of it is exported at ${usual.width} × ${usual.height}, ${fps} fps, as most of it was filmed.`,
       );
     return out;
   }
@@ -573,7 +673,7 @@
   /** The film as it stands, for its file. A drag in progress isn't in it. */
   export function snapshot(): Pick<Film, "edit" | "view" | "files"> {
     const e = history.now;
-    const used = new Set([...e.clips, ...e.covers, ...e.songs].map((c) => c.path));
+    const used = new Set(everything(e).map((f) => f.item.path));
     const files = Object.fromEntries([...used].map((p) => [p, { size: facts[p]?.size ?? 0, mtime: facts[p]?.mtime ?? 0, probe: probes[p] ? $state.snapshot(probes[p]) : (facts[p]?.probe ?? null) }]));
     return { edit: e, view: { t, sel: [...sel], ...(line?.sight() ?? { zoom: null, scroll: 0 }) }, files };
   }
@@ -599,48 +699,144 @@
   // ── playing ─────────────────────────────────────────────────────────────
   export const togglePlay = () => frame?.toggle();
   export const seek = (s: number) => frame?.seek(s);
-  export const seekBy = (d: number) => seek(t + d);
-  export function stepFrame(dir: -1 | 1) {
+  function stepFrames(n: number) {
     frame?.pause();
-    const c = clipAt(placeClips(edit), t)?.item;
-    seek(t + dir / ((c && probes[c.path]?.fps) || 30));
+    seek(Math.round((t + n / fps) * fps) / fps);
   }
   /** To the cut before or after the playhead. */
-  export function toCut(dir: -1 | 1) {
-    const cuts = [0, ...placeClips(edit).map((p) => p.end)];
-    seek(dir > 0 ? (cuts.find((c) => c > t + 0.02) ?? film) : (cuts.filter((c) => c < t - 0.02).pop() ?? 0));
+  function toCut(dir: -1 | 1) {
+    const all = cuts(edit);
+    seek(dir > 0 ? (all.find((c) => c > t + 0.01) ?? extent(edit)) : (all.filter((c) => c < t - 0.01).pop() ?? 0));
   }
-  export const goToEdge = (end: boolean) => seek(end ? film : 0);
 
-  // ── changes from the keyboard, the bar and the menus ────────────────────
-  export function cutHere() {
-    const next = split(edit, t, sel);
-    if (next === edit) return note("There's nothing to split here: the playhead is on a cut.");
+  // ── what the keys, the buttons and the menus do ─────────────────────────
+  const STOPS: Record<Stop, string> = { footage: "The clip has no more footage there.", clip: "The next clip is in the way.", start: "The film starts there.", short: "It can't get shorter than that." };
+  /** After closing up: which tracks couldn't come along. */
+  function closed(r: Changed, was = edit) {
+    if (r.edit === was) return;
+    change(r.edit);
+    if (r.stayed.length) {
+      const names = trackNames(edit, r.stayed);
+      note(`${names.join(" and ")} stayed where ${names.length === 1 ? "it was: something on it was" : "they were: something on them was"} in the way.`, { action: { label: "Undo", run: undo } });
+    }
+  }
+  function cutHere(all = false) {
+    const ids = all ? allAt(edit, t) : under(edit, t, sel);
+    const next = cutAt(edit, t, ids);
+    if (next === edit) return note("There's nothing to cut here: the playhead is on a cut or in a gap.", { about: "cut" });
     change(next);
   }
-  export function deleteSelected() {
-    if (sel.size) change(remove(edit, sel));
+  function razor(id: string, at: number, how: "one" | "all" | "alone") {
+    const next = cutAt(edit, at, how === "all" ? allAt(edit, at) : how === "alone" ? new Set([id]) : withLinked(edit, [id]));
+    if (next !== edit) change(next);
   }
-  export const selectAll = () => (sel = new Set(edit.clips.map((c) => c.id)));
-  /** Esc: a drag, then full screen, then the selection. False = nothing to do. */
+  function dropSide(edge: "in" | "out") {
+    const r = cutAway(edit, t, sel, edge);
+    if (!r) return note("Put the playhead inside a clip first.", { about: "cut" });
+    if (r.edit === edit) return note(r.stayed.length ? "Something is in the way." : "There's nothing to cut away there.", { about: "cut" });
+    closed(r);
+    seek(r.t);
+  }
+  function deleteSelected(close = false) {
+    if (gap) {
+      closed(closeGap(edit, gap.kind, gap.track, gap));
+      return;
+    }
+    if (!sel.size) return;
+    if (close) closed(removeAndClose(edit, sel));
+    else change(remove(edit, sel));
+  }
+  function toggleLink() {
+    if (!sel.size) return note("Click a clip first.");
+    if (anyLinked(edit, sel)) return change(unlink(edit, sel));
+    const next = link(edit, sel);
+    if (next === edit) return note("Select a picture and a sound (Shift + click), then link them.");
+    change(next);
+    sel = withLinked(edit, sel);
+  }
+  function duplicateSelected() {
+    if (!sel.size) return note("Click a clip first, then duplicate it.");
+    const r = duplicate(edit, sel);
+    change(r.edit);
+    sel = new Set(r.ids);
+  }
+  function nudge(frames: number) {
+    if (!sel.size) return note("Click a clip first.", { about: "cut" });
+    const how = { dt: frames / fps, tracks: 0, held: [...sel][0] };
+    const m = moving(edit, sel, how);
+    if (!m || !m.dt) return;
+    // A tap must not eat a frame of the neighbour.
+    if (covered(m.rest, m.puts).length) return note(frames > 0 ? STOPS.clip : "The clip before is in the way.", { about: "cut" });
+    change(move(edit, sel, how), "nudge");
+  }
+  function selectHere() {
+    const c = seenAt(edit, t);
+    sel = c ? withLinked(edit, [c.id]) : allAt(edit, t);
+    gap = null;
+  }
+  function mark(edge: "in" | "out") {
+    change(setMark(edit, edge, t));
+    note(edge === "in" ? "The export starts here." : "The export ends here.", { about: "marks", action: { label: "Take the marks away", run: () => change(setMark(edit, "in", null)) } });
+  }
+  /** What a key of the table does. False: the window has to. */
+  export function act(id: KeyId): boolean {
+    const does: Partial<Record<KeyId, () => unknown>> = {
+      play: togglePlay,
+      back: () => frame?.shuttle(-1),
+      ahead: () => frame?.shuttle(1),
+      stop: () => frame?.pause(),
+      frameBack: () => stepFrames(-1),
+      frameOn: () => stepFrames(1),
+      framesBack: () => stepFrames(-5),
+      framesOn: () => stepFrames(5),
+      cutBefore: () => toCut(-1),
+      cutAfter: () => toCut(1),
+      start: () => seek(0),
+      end: () => seek(film),
+      select: () => (tool = "select"),
+      razor: () => (tool = "razor"),
+      snap: () => (snap = !snap),
+      cut: () => cutHere(),
+      cutAll: () => cutHere(true),
+      dropBefore: () => dropSide("in"),
+      dropAfter: () => dropSide("out"),
+      remove: () => deleteSelected(),
+      removeClose: () => deleteSelected(true),
+      link: toggleLink,
+      copy: () => copySelected(),
+      take: () => copySelected(true),
+      twice: duplicateSelected,
+      all: () => (sel = new Set(everything(edit).map((f) => f.item.id))),
+      here: selectHere,
+      nudgeBack: () => nudge(-1),
+      nudgeOn: () => nudge(1),
+      markIn: () => mark("in"),
+      markOut: () => mark("out"),
+      unmark: () => change(setMark(edit, "in", null)),
+      undo,
+      redo,
+      export: () => openExport(),
+      zoomIn: () => line?.zoomBy(1.43),
+      zoomOut: () => line?.zoomBy(0.7),
+      whole: () => void line?.zoomFit(),
+    };
+    const run = does[id];
+    if (!run) return false;
+    run();
+    return true;
+  }
+  /** Esc: a drag, then the razor, then full screen, then the selection. False =
+   *  nothing to do. */
   export function escape(): boolean {
     if (line?.abort()) return true;
+    if (tool !== "select") return ((tool = "select"), true);
     if (full) return ((full = false), true);
-    if (sel.size) return ((sel = new Set()), true);
+    if (sel.size || gap) return ((sel = new Set()), (gap = null), true);
     return false;
   }
-  export function trimHere(edge: "in" | "out") {
-    const all = [...placeCovers(edit).filter((p) => sel.has(p.item.id)), ...placeSongs(edit).filter((p) => sel.has(p.item.id)), ...placeClips(edit)];
-    const p = all.find((x) => t > x.start + 0.01 && t < x.end - 0.01);
-    if (!p) return note("Put the playhead inside a clip first.");
-    const at = p.item.inS + (t - p.start);
-    change(trim(edit, p.item.id, edge, at));
-    // The film closed up: stay on the frame that was showing.
-    if (edge === "in" && edit.clips.some((c) => c.id === p.item.id)) seek(p.start);
-  }
   export function clear() {
-    if (empty && !edit.songs.length) return;
-    change({ ...EMPTY, shape: edit.shape });
+    if (empty) return;
+    change(emptyEdit(edit.shape));
     note("Cleared.", { action: { label: "Undo", run: undo } });
   }
   export const isFull = () => full;
@@ -649,22 +845,17 @@
   function setLook(l: Look, key: string) {
     change(patch(edit, whole ? "all" : reach, { look: l }), key && `${key}-${whole}`);
   }
-  async function songFrom(path: string): Promise<Song> {
+  async function songFrom(path: string): Promise<Sound> {
     const info = await probe(path);
     const duration = Math.max(1, info?.duration || 180);
-    return { id: newId(), path, name: baseName(path), start: 0, inS: 0, outS: duration, duration, volume: 1, fadeOut: 1 };
-  }
-  /** The first song takes over from the clips' own sound; the slider in Sound
-   *  brings them back under it. */
-  function withSong(e: Edit, s: Song): Edit {
-    const quiet = !e.songs.length && e.clipSound === 1 && e.clips.some((c) => probes[c.path]?.audio !== false);
-    if (quiet) note("The clips are silent under the song. Raise “The clips” in Sound to hear both.");
-    return { ...addSong(e, s), clipSound: quiet ? 0 : e.clipSound };
+    return { id: newId(), path, name: baseName(path), start: 0, inS: 0, outS: duration, duration, volume: 1, fadeIn: 0, fadeOut: 1 };
   }
   async function pickSong() {
     const path = await api.pickAudio();
     if (!path) return;
-    change(withSong(edit, await songFrom(path)));
+    const s = await songFrom(path);
+    change(putDown(edit, [{ kind: "audio", track: 1, item: { ...s, start: songPlace(edit) } }]));
+    sel = new Set([s.id]);
     tab = "sound";
   }
   function reframe(id: string, p: { cropX?: number; cropY?: number; zoom?: number }, done: boolean) {
@@ -673,72 +864,95 @@
     if (done) commit();
   }
 
-  function openMenu(e: MouseEvent, id: string | null) {
+  function openMenu(e: MouseEvent, on: MenuOn, at: number) {
     e.preventDefault();
     e.stopPropagation();
-    if (!id) {
-      menu = {
-        x: e.clientX,
-        y: e.clientY,
-        entries: [
-          { label: "Paste here", icon: "⧉", keys: `${MOD}V`, action: onpaste },
+    const paste = (kind: Kind, track: number): MenuEntry => ({ label: at < 0 ? "Paste at the playhead" : "Paste here", icon: "⇥", keys: key("paste"), action: () => onpaste({ t: at < 0 ? t : at, track, kind, aside: false }) });
+    if (!on || !("id" in on)) {
+      const kind = on?.kind ?? "video";
+      const track = on?.track ?? 0;
+      const name = `${kind === "video" ? "V" : "A"}${track + 1}`;
+      const its = edit[kind][track];
+      const entries: MenuEntry[] = [];
+      if (on && "gap" in on)
+        entries.push(
+          { label: `Close this gap (${(on.gap.b - on.gap.a).toFixed(1)} s)`, icon: "⇤", keys: key("remove"), action: () => closed(closeGap(edit, kind, track, on.gap)) },
+          { label: `Close all gaps on ${name}`, icon: "⇤", action: () => closed(closeAllGaps(edit, kind, track)) },
           { separator: true },
-          { label: "Add a song…", icon: "♫", disabled: empty, action: () => void pickSong() },
-          { label: "Select every clip", icon: "▦", keys: `${MOD}A`, disabled: empty, action: selectAll },
-        ],
-      };
+        );
+      entries.push(
+        paste(kind, track),
+        { label: "Add a song…", icon: "♫", action: () => void pickSong() },
+        { separator: true },
+        { label: `Select everything on ${name}`, icon: "▦", disabled: !its?.items.length, action: () => (sel = withLinked(edit, (its?.items ?? []).map((c) => c.id))) },
+        { label: kind === "video" ? (its?.off ? `Show ${name}` : `Hide ${name}`) : its?.off ? `Hear ${name}` : `Silence ${name}`, icon: "◐", disabled: !its, action: () => its && change(patchTrack(edit, its.id, { off: !its.off })) },
+        { label: kind === "video" ? "Add a picture track" : "Add a sound track", icon: "+", action: () => change(addTrack(edit, kind)) },
+        { label: `Remove ${name}${its?.items.length ? " and what's on it" : ""}`, icon: "×", disabled: !its || edit[kind].length < 2, danger: !!its?.items.length, action: () => its && change(dropTrack(edit, its.id)) },
+        { label: "Remove empty tracks", icon: "×", action: () => change(dropEmptyTracks(edit)) },
+      );
+      menu = { x: e.clientX, y: e.clientY, entries };
       return;
     }
-    if (!sel.has(id)) sel = new Set([id]);
-    const clip = edit.clips.find((c) => c.id === id);
-    const cover = edit.covers.find((c) => c.id === id);
-    const item = clip ?? cover ?? edit.songs.find((s) => s.id === id)!;
-    const many = sel.size > 1;
-    const entries: MenuEntry[] = [
-      { label: "Split at the playhead", icon: "✂", keys: "C", action: cutHere },
+    const { id } = on;
+    if (!sel.has(id)) sel = withLinked(edit, [id]);
+    gap = null;
+    const f = find(edit, id);
+    if (!f) return;
+    const item = f.item;
+    const clip = f.kind === "video" ? f.item : null;
+    const linked = anyLinked(edit, sel);
+    const entries: MenuEntry[] = [];
+    if (gone.has(item.path)) entries.push({ label: "Find this file…", icon: "🔎", action: () => void findFile(item.path) }, { separator: true });
+    const off = slipped.get(id);
+    if (off) entries.push({ label: "Put picture and sound back in step", icon: "⇆", action: () => change(inStep(edit, off.sound)) }, { separator: true });
+    entries.push(
+      { label: "Cut at the playhead", icon: "✂", keys: key("cut"), action: () => cutHere() },
       { separator: true },
-      { label: "Copy", icon: "⧉", keys: `${MOD}C`, action: () => copySelected() },
-      { label: "Cut", icon: "✂", keys: `${MOD}X`, action: () => copySelected(true) },
-      { label: "Paste here", icon: "⇥", keys: `${MOD}V`, action: onpaste },
-      { label: "Duplicate", icon: "+", keys: `${MOD}D`, action: duplicateSelected },
+      { label: "Copy", icon: "⧉", keys: key("copy"), action: () => copySelected() },
+      { label: "Take out, to paste elsewhere", icon: "✂", keys: key("take"), action: () => copySelected(true) },
+      paste(f.kind, f.track),
+      { label: "Duplicate", icon: "+", keys: key("twice"), action: duplicateSelected },
       { separator: true },
-    ];
-    if (clip && edit.clips.length > sel.size) {
-      const at = placeClips(edit).find((p) => p.item.id === id)!.start;
-      entries.push({ label: "Show over the film (cover)", icon: "↑", action: () => change(liftToCover(edit, sel, at)) });
+      { label: linked ? "Unlink picture and sound" : "Link picture and sound", icon: "⛓", keys: key("link"), disabled: !linked && sel.size < 2, action: toggleLink },
+    );
+    if (clip && !clip.still && probes[clip.path]?.audio !== false && !(clip.link && soundsOf(edit).some((s) => s.link === clip.link)))
+      entries.push({ label: "Bring its sound back", icon: "♪", action: () => change(bringSound(edit, clip.id)) });
+    if (clip && clips.length > 1) {
+      entries.push({ separator: true }, { label: "Use its look everywhere", icon: "◐", action: () => change(patch(edit, "all", { look: clip.look })) });
+      if (edit.shape !== "original") entries.push({ label: "Use its framing everywhere", icon: "⌗", action: () => change(patch(edit, "all", { cropX: clip.cropX, cropY: clip.cropY, zoom: clip.zoom })) });
     }
-    if (cover) {
-      const start = placeCovers(edit).find((p) => p.item.id === id)!.start;
-      const after = placeClips(edit).filter((p) => p.start < start + 1e-3).length;
-      entries.push({ label: "Put into the film", icon: "↓", action: () => change(dropIntoFilm(edit, id, after)) });
-    }
-    if ((clip || cover) && edit.clips.length + edit.covers.length > 1) {
-      const c = (clip ?? cover)!;
-      entries.push({ separator: true }, { label: "Use its look everywhere", icon: "◐", action: () => change(patch(edit, "all", { look: c.look })) });
-      if (edit.shape !== "original") entries.push({ label: "Use its framing everywhere", icon: "⌗", action: () => change(patch(edit, "all", { cropX: c.cropX, cropY: c.cropY, zoom: c.zoom })) });
-      if (!c.still) entries.push({ label: c.volume < 0.001 ? "Sound on" : "Sound off", icon: "♪", action: () => change(patch(edit, sel, { volume: c.volume < 0.001 ? 1 : 0 })) });
-    }
-    if (gone.has(item.path)) entries.unshift({ label: "Find this file…", icon: "🔎", action: () => void findFile(item.path) }, { separator: true });
     entries.push(
       { separator: true },
-      { label: "Show in the library", icon: "▦", disabled: gone.has(item.path) || edit.songs.some((x) => x.id === id), action: () => onlibrary(item.path) },
+      { label: "Show in the library", icon: "▦", disabled: gone.has(item.path) || AUDIO.test(item.path), action: () => onlibrary(item.path) },
       { label: REVEAL, icon: "↗", disabled: gone.has(item.path), action: () => void api.reveal(item.path) },
       { separator: true },
-      { label: many ? `Remove ${sel.size}` : "Remove", icon: "×", keys: "Del", danger: true, action: deleteSelected },
+      { label: "Remove", icon: "×", keys: key("remove"), danger: true, action: () => deleteSelected() },
+      { label: "Remove, and close the gap", icon: "⇤", keys: key("removeClose"), danger: true, action: () => deleteSelected(true) },
     );
     menu = { x: e.clientX, y: e.clientY, entries };
   }
 
   // ── drops ───────────────────────────────────────────────────────────────
   async function dropped(e: DragEvent, at: DropPlace) {
-    onadded(await addClips(await clipsFromDrop(e), at));
+    let refs: ClipRef[] = [];
+    try {
+      refs = await clipsFromDrop(e);
+    } catch (why) {
+      return note((why as Error).message, { warn: true });
+    }
+    // Known only now: a song dropped from Explorer goes to a sound track.
+    const songsOnly = refs.length > 0 && refs.every((r) => r.kind === "audio");
+    if (songsOnly && at.kind === "video") at = { ...at, kind: "audio", track: 1 };
+    carrying++;
+    carried = null;
+    onadded(await addClips(refs, at));
   }
 
   // ── exporting ───────────────────────────────────────────────────────────
   export const openExport = () => {
-    if (empty) return;
+    if (!clips.length) return;
     frame?.pause();
-    const away = [...new Set([...edit.clips, ...edit.covers, ...edit.songs].filter((c) => gone.has(c.path)).map((c) => c.path))];
+    const away = [...new Set(everything(edit).map((f) => f.item.path).filter((p) => gone.has(p)))];
     if (away.length)
       return note(`${away.length === 1 ? `${baseName(away[0])} can't be found` : `${away.length} files can't be found`}, so this film can't be exported yet. Plug the drive in, find ${away.length === 1 ? "it" : "them"}, or remove ${away.length === 1 ? "it" : "them"} from the film.`, {
         warn: true,
@@ -749,21 +963,22 @@
   /** The frame on screen, as a picture beside the clip it's from. */
   async function saveFrame() {
     const p = pictures(edit).find((x) => t < x.end - 1e-4) ?? pictures(edit).at(-1);
-    if (!p) return;
+    if (!p?.clip) return note("There's no picture here to save.");
+    const c = p.clip;
     const s = SHAPES[edit.shape];
     const short = 1080;
     try {
       const out = await api.editSnapshot({
-        path: p.clip.path,
+        path: c.path,
         time_s: Math.min(p.inS + (t - p.start), p.outS - 0.02),
         output_w: s.w ? (s.w >= s.h ? Math.round((short * s.w) / s.h) : short) : 0,
         output_h: s.w ? (s.w >= s.h ? short : Math.round((short * s.h) / s.w)) : 0,
         fit: s.w ? "crop" : "original",
-        crop_x: p.clip.cropX,
-        crop_y: p.clip.cropY,
-        zoom: p.clip.zoom,
-        adjustments: p.clip.look.adj,
-        basename: `${p.clip.name.replace(/\.[^.]+$/, "")}_frame`,
+        crop_x: c.cropX,
+        crop_y: c.cropY,
+        zoom: c.zoom,
+        adjustments: c.look.adj,
+        basename: `${c.name.replace(/\.[^.]+$/, "")}_frame`,
       });
       note(`Saved ${baseName(out)}.`, { action: { label: "Show in folder", run: () => void api.reveal(out) } });
     } catch (e) {
@@ -775,12 +990,14 @@
   let w = $state(0);
   let h = $state(0);
   let panelW = $state(300);
-  let lineH = $state(236);
+  /** The timeline's height, once it has been set by hand: else it takes what a
+   *  screen like this has to spare. */
+  let lineH = $state<number | null>(null);
   // The picture never gets less than 360 px beside the panel, nor 180 above
   // the timeline.
   let panelShown = $derived(panelOpen && w >= 640);
   let pw = $derived(Math.max(240, Math.min(panelW, w - 366)));
-  let lh = $derived(Math.max(168, Math.min(lineH, h - 52 - 44 - 180)));
+  let lh = $derived(Math.max(190, Math.min(lineH ?? Math.min(400, Math.max(250, h * 0.32)), h - 52 - 44 - 180)));
   function size(e: PointerEvent, axis: "x" | "y") {
     e.preventDefault();
     const el = e.currentTarget as HTMLElement;
@@ -788,7 +1005,7 @@
     const from = axis === "x" ? pw + e.clientX : lh + e.clientY;
     const mv = (ev: PointerEvent) => {
       if (axis === "x") panelW = Math.max(240, Math.min(460, from - ev.clientX));
-      else lineH = Math.max(168, Math.min(340, from - ev.clientY));
+      else lineH = Math.max(190, Math.min(h * 0.62, from - ev.clientY));
     };
     const end = () => el.removeEventListener("pointermove", mv);
     el.addEventListener("pointermove", mv);
@@ -809,13 +1026,13 @@
    *  comes back as you left it. */
   export function toLibrary(plain = false) {
     frame?.pause();
-    const picked = plain ? null : [...edit.clips, ...edit.covers].find((c) => sel.has(c.id) && !gone.has(c.path));
+    const picked = plain ? null : clips.find((c) => sel.has(c.id) && !gone.has(c.path));
     onlibrary(picked?.path ?? null);
   }
 
   let goneNow = $derived.by(() => {
-    const p = pictures(edit).find((x) => t < x.end - 1e-4) ?? pictures(edit).at(-1);
-    return !p ? null : gone.has(p.clip.path) ? `${p.clip.name} can't be found` : (bad[p.clip.path] ?? null);
+    const c = seenAt(edit, t) ?? (t >= film - 1e-3 ? (pictures(edit).at(-1)?.clip ?? null) : null);
+    return !c ? null : gone.has(c.path) ? `${c.name} isn't connected` : (bad[c.path] ?? null);
   });
   const clock = (s: number) => {
     const c = Math.floor(s * 100 + 1e-6);
@@ -837,12 +1054,12 @@
         <input class="name" type="text" bind:value={naming} use:take spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => nameDone(true)} onkeydown={(e) => { if (e.key === "Enter") nameDone(true); else if (e.key === "Escape") nameDone(false); }} />
       {:else}
         <button class="name" onclick={() => (naming = name)} title="Rename the film">{name}</button>
-        <span>{empty ? "Nothing in it yet" : `${edit.clips.length} clip${edit.clips.length === 1 ? "" : "s"} · ${runtime(film)}`}</span>
+        <span>{empty ? "Nothing in it yet" : `${clips.length} clip${clips.length === 1 ? "" : "s"} · ${runtime(film)}`}</span>
       {/if}
     </div>
     <div class="grp">
-      <button class="ib" onclick={undo} disabled={!canUndo} title="Undo ({MOD}Z)" aria-label="Undo"><svg viewBox="0 0 24 24"><path d="M9 14 4.5 9.5 9 5" /><path d="M4.5 9.5H15a5 5 0 0 1 0 10h-3" /></svg></button>
-      <button class="ib" onclick={redo} disabled={!canRedo} title="Redo ({MOD}Y)" aria-label="Redo"><svg viewBox="0 0 24 24"><path d="m15 14 4.5-4.5L15 5" /><path d="M19.5 9.5H9a5 5 0 0 0 0 10h3" /></svg></button>
+      <button class="ib" onclick={undo} disabled={!canUndo} title="Undo ({key("undo")})" aria-label="Undo"><svg viewBox="0 0 24 24"><path d="M9 14 4.5 9.5 9 5" /><path d="M4.5 9.5H15a5 5 0 0 1 0 10h-3" /></svg></button>
+      <button class="ib" onclick={redo} disabled={!canRedo} title="Redo ({key("redo")})" aria-label="Redo"><svg viewBox="0 0 24 24"><path d="m15 14 4.5-4.5L15 5" /><path d="M19.5 9.5H9a5 5 0 0 0 0 10h3" /></svg></button>
     </div>
     <div class="shapes" role="radiogroup" aria-label="Shape of the film">
       {#each Object.entries(SHAPES) as [id, s] (id)}
@@ -856,7 +1073,7 @@
       <button class="ib" class:on={panelShown} onclick={() => (panelOpen = !panelOpen)} title={panelShown ? "Hide the panel" : "Show the panel"} aria-pressed={panelShown} aria-label="Panel" disabled={w < 640}><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="M15 4.5v15M17.5 8.5h1M17.5 11.5h1" /></svg></button>
     </div>
     <ExportBar list={exports} onstop={onstopexport} />
-    <button class="go" onclick={openExport} disabled={empty} title="Export ({MOD}E)">Export</button>
+    <button class="go" onclick={openExport} disabled={!clips.length} title="Export ({key("export")})">Export</button>
   </header>
 
   <main>
@@ -870,7 +1087,7 @@
       busy={making}
       gone={goneNow}
       ontime={(s) => (t = s)}
-      onplaying={(on) => (playing = on)}
+      onplaying={(on, rate) => ((playing = on), (speed = rate || 1))}
       onreframe={reframe}
       onlength={(path, s) => {
         // What plays is the length; the header can claim a few ms more. Not a
@@ -884,9 +1101,10 @@
       onunplayable={makePlayable}
     />
     {#if empty}
+      <!-- A drop here starts the film (the window takes it). -->
       <div class="start">
         <strong>Bring in some clips</strong>
-        <p>In the library, select videos or photos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste them here with <kbd>{MOD}V</kbd>, or drag them in. Parts you marked with <kbd>[</kbd> and <kbd>]</kbd> come in as pieces of their own.</p>
+        <p>In the library, select videos or photos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste them here with <kbd>{MOD}V</kbd>, or drag them in. From Explorer works too. Parts you marked with <kbd>[</kbd> and <kbd>]</kbd> come in as clips of their own.</p>
         <span class="ways">
           <button class="go" onclick={() => toLibrary()}>Go to the library</button>
           {#if onsidebyside}<button class="soft" onclick={onsidebyside}>Put the two side by side</button>{/if}
@@ -904,22 +1122,33 @@
         bind:tab
         bind:whole
         clip={current}
-        isCover={!!current && edit.covers.some((c) => c.id === current!.id)}
+        sounds={soundsOf(edit).filter((s) => sel.has(s.id) || (!!current?.link && s.link === current.link && !sel.size))}
         count={reach.size}
         crops={edit.shape !== "original"}
         poster={current ? (posters[current.path] ?? null) : null}
         probe={current ? (probes[current.path] ?? null) : null}
         differs={current ? differs(current.path) : null}
-        {waves}
+        {songs}
+        keys={{ before: key("dropBefore"), after: key("dropAfter") }}
         onlook={setLook}
-        onclip={(p, key) => change(patch(edit, "drift" in p ? stillsOf(reach) : reach, p), key && `${key}-${[...reach].join()}`)}
-        onlasts={(s) => change([...stillsOf(reach)].reduce((e, id) => trim(e, id, "out", [...e.clips, ...e.covers].find((c) => c.id === id)!.inS + s), edit))}
-        ontrim={(edge, v) => current && change(trim(edit, current.id, edge, v))}
-        onhere={trimHere}
+        onclip={(p, k) => change(patch(edit, "drift" in p ? stillsOf(reach) : reach, p), k && `${k}-${[...reach].join()}`)}
+        onlasts={(s) => change([...stillsOf(reach)].reduce((e, id) => trim(e, id, "out", s - lengthOf(clipById(e, id)!), { aside: true }).edit, edit))}
+        ontrim={(edge, v) => {
+          if (!current) return;
+          const r = trim(edit, current.id, edge, v - (edge === "in" ? current.inS : current.outS));
+          if (r.stop) note(r.stop === "clip" && edge === "in" ? "The clip before is in the way." : STOPS[r.stop], { about: "cut" });
+          change(r.edit);
+        }}
+        onhere={dropSide}
         onframing={() => current && change(patch(edit, "all", { cropX: current.cropX, cropY: current.cropY, zoom: current.zoom }))}
-        onclips={(v) => change({ ...edit, clipSound: v }, "clipsound")}
-        onsong={(id, p, key) => change(patchSong(edit, id, p), key && `${key}-${id}`)}
-        onslip={(id, s) => change(slipSong(edit, id, s), `slip-${id}`)}
+        ontrack={(id, gain) => change(patchTrack(edit, id, { gain }), `gain-${id}`)}
+        onsound={(ids, p, k) => change(patchSound(edit, ids, p), k && `${k}-${[...ids].join()}`)}
+        onslip={(id, inS) => {
+          const s = find(edit, id);
+          if (s) change(slip(edit, new Set([id]), inS - s.item.inS).edit, `slip-${id}`);
+        }}
+        onbring={() => current && change(bringSound(edit, current.id))}
+        onselect={(id) => (sel = isLinked(edit, id) ? withLinked(edit, [id]) : new Set([id]))}
         onremove={(id) => change(remove(edit, new Set([id])))}
         onaddsong={pickSong}
       />
@@ -929,35 +1158,40 @@
   <div class="tools">
     {#if !full}
       <div class="left">
-        <button class="tb" onclick={cutHere} disabled={empty} title="Split at the playhead (C)"><svg viewBox="0 0 24 24"><circle cx="6.5" cy="6.5" r="2.5" /><circle cx="6.5" cy="17.5" r="2.5" /><path d="M8.6 8 20 18.5M8.6 16 20 5.5" /></svg><span>Split</span></button>
-        <button class="tb" onclick={deleteSelected} disabled={!sel.size} title="Remove what's selected; the film closes up (Delete)"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6.5 7l1 12.5h9l1-12.5" /></svg><span>Remove</span></button>
-        <button class="tb" onclick={pickSong} disabled={empty} title="Add a song"><svg viewBox="0 0 24 24"><path d="M9 18V5.5l10-2V16" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></svg><span>Song</span></button>
+        <div class="seg" role="radiogroup" aria-label="Tool">
+          <button class="tb" role="radio" aria-checked={tool === "select"} class:on={tool === "select"} onclick={() => (tool = "select")} title="Select and move ({key("select")})"><svg viewBox="0 0 24 24"><path d="M6 3.5 18.5 12l-5.6 1.2L10 18.8z" /></svg><span>Select</span></button>
+          <button class="tb" role="radio" aria-checked={tool === "razor"} class:on={tool === "razor"} onclick={() => (tool = "razor")} title="Razor: a click on a clip cuts it there ({key("razor")}). With Shift every track, with Alt only the picture or the sound."><svg viewBox="0 0 24 24"><path d="M12 3v18M7 8l5-5 5 5M7 16l5 5 5-5" /></svg><span>Razor</span></button>
+        </div>
+        <button class="tb" class:on={snap} onclick={() => (snap = !snap)} aria-pressed={snap} title={snap ? `What you drag catches on edges, the playhead and beats (${key("snap")})` : `What you drag doesn't catch on anything (${key("snap")})`}><svg viewBox="0 0 24 24"><path d="M6 4v7a6 6 0 0 0 12 0V4h-3.5v7a2.5 2.5 0 0 1-5 0V4z" /><path d="M6 8h3.5M14.5 8H18" /></svg><span>Snap</span></button>
+        <i class="bar2"></i>
+        <button class="tb" onclick={() => cutHere()} disabled={empty} title="Cut at the playhead ({key("cut")})"><svg viewBox="0 0 24 24"><circle cx="6.5" cy="6.5" r="2.5" /><circle cx="6.5" cy="17.5" r="2.5" /><path d="M8.6 8 20 18.5M8.6 16 20 5.5" /></svg><span>Cut</span></button>
+        <button class="tb" onclick={(e) => deleteSelected(e.shiftKey)} disabled={!sel.size && !gap} title="Remove what's selected ({key("remove")}). With Shift the gap closes too ({key("removeClose")})."><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6.5 7l1 12.5h9l1-12.5" /></svg><span>Remove</span></button>
+        <button class="tb" onclick={pickSong} title="Add a song"><svg viewBox="0 0 24 24"><path d="M9 18V5.5l10-2V16" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></svg><span>Song</span></button>
       </div>
     {/if}
     <div class="mid">
       <span class="time now">{clock(t)}</span>
-      <button class="ib" onclick={() => toCut(-1)} disabled={empty} title="Cut before (↑)" aria-label="To the cut before"><svg viewBox="0 0 24 24"><path d="M6 5v14" /><path d="M18 6.5v11L9.5 12z" class="solid" /></svg></button>
-      <button class="ib play" onclick={togglePlay} disabled={empty} title={playing ? "Pause (Space)" : "Play (Space)"} aria-label={playing ? "Pause" : "Play"}>
+      <button class="ib" onclick={() => toCut(-1)} disabled={empty} title="Cut before ({key("cutBefore")})" aria-label="To the cut before"><svg viewBox="0 0 24 24"><path d="M6 5v14" /><path d="M18 6.5v11L9.5 12z" class="solid" /></svg></button>
+      <button class="ib play" onclick={togglePlay} disabled={empty} title="{playing ? "Pause" : "Play"} ({key("play")}). {key("back")}, {key("stop")} and {key("ahead")} play backwards, stop and play faster." aria-label={playing ? "Pause" : "Play"}>
         <svg viewBox="0 0 24 24">{#if playing}<path d="M7.5 5.5h3v13h-3zM13.5 5.5h3v13h-3z" class="solid" />{:else}<path d="M8.5 5.5v13l10-6.5z" class="solid" />{/if}</svg>
       </button>
-      <button class="ib" onclick={() => toCut(1)} disabled={empty} title="Next cut (↓)" aria-label="To the next cut"><svg viewBox="0 0 24 24"><path d="M18 5v14" /><path d="M6 6.5v11l8.5-5.5z" class="solid" /></svg></button>
-      <span class="time">{clock(film)}</span>
+      <button class="ib" onclick={() => toCut(1)} disabled={empty} title="Next cut ({key("cutAfter")})" aria-label="To the next cut"><svg viewBox="0 0 24 24"><path d="M18 5v14" /><path d="M6 6.5v11l8.5-5.5z" class="solid" /></svg></button>
+      <span class="time">{#if playing && speed !== 1}<b>{speed < 0 ? "−" : ""}{Math.abs(speed)}×</b>{:else}{clock(film)}{/if}</span>
     </div>
     {#if full}
       <input class="bar" type="range" min="0" max={Math.max(0.01, film)} step="0.01" value={t} oninput={(e) => seek(Number((e.currentTarget as HTMLInputElement).value))} aria-label="Move through the film" />
     {/if}
     <div class="right">
       {#if !full}
-        <button class="tb" class:on={snap} onclick={() => (snap = !snap)} aria-pressed={snap} title={snap ? "Edges you drag catch on cuts, the playhead and beats. Hold Alt to place freely." : "Edges you drag don't catch on anything"}><svg viewBox="0 0 24 24"><path d="M6 4v7a6 6 0 0 0 12 0V4h-3.5v7a2.5 2.5 0 0 1-5 0V4z" /><path d="M6 8h3.5M14.5 8H18" /></svg><span>Snap</span></button>
         <div class="zoom">
           <button class="ib" onclick={() => line?.zoomBy(0.7)} disabled={empty} title="Zoom out ({ZOOM})" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M6 12h12" /></svg></button>
           <button class="ib" onclick={() => line?.zoomBy(1.43)} disabled={empty} title="Zoom in ({ZOOM})" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12" /></svg></button>
-          <button class="tb" onclick={() => line?.zoomFit()} disabled={empty} title="Show the whole film">Fit</button>
+          <button class="tb" onclick={() => line?.zoomFit()} disabled={empty} title="The whole film, or back to where you were ({key("whole")})">Fit</button>
         </div>
         <button class="ib" onclick={saveFrame} disabled={empty} title="Save this frame as a picture (JPEG)" aria-label="Save this frame"><svg viewBox="0 0 24 24"><path d="M4 8h3l1.5-2.5h7L17 8h3v11H4z" /><circle cx="12" cy="13" r="3.4" /></svg></button>
-        <button class="ib" onclick={clear} disabled={empty && !edit.songs.length} title="Start over (can be undone)" aria-label="Start over"><svg viewBox="0 0 24 24"><path d="M6 3.5h8l4 4v13H6z" /><path d="M14 3.5v4h4M9.5 14h5" /></svg></button>
+        <button class="ib" onclick={clear} disabled={empty} title="Start over (can be undone)" aria-label="Start over"><svg viewBox="0 0 24 24"><path d="M6 3.5h8l4 4v13H6z" /><path d="M14 3.5v4h4M9.5 14h5" /></svg></button>
       {/if}
-      <button class="ib" class:on={full} onclick={() => setFull(!full)} disabled={empty} title={full ? "Back to editing (Esc)" : "Just the film (F for the whole screen)"} aria-label={full ? "Back to editing" : "Just the film"}><svg viewBox="0 0 24 24">{#if full}<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />{:else}<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />{/if}</svg></button>
+      <button class="ib" class:on={full} onclick={() => setFull(!full)} disabled={empty} title={full ? "Back to editing (Esc)" : `Just the film (${key("full")} for the whole screen)`} aria-label={full ? "Back to editing" : "Just the film"}><svg viewBox="0 0 24 24">{#if full}<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />{:else}<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />{/if}</svg></button>
     </div>
   </div>
 
@@ -971,28 +1205,36 @@
         {t}
         {playing}
         {sel}
+        {gap}
         {snap}
+        {tool}
+        {fps}
         {strips}
         {posters}
         {waves}
         {gone}
+        {slipped}
         {differs}
+        incoming={carried ? putsFor : null}
         onseek={(s) => seek(s)}
-        onselect={(ids) => (sel = ids)}
+        onselect={(ids, g = null) => ((sel = ids), (gap = g))}
         onpreview={preview}
-        oncommit={commit}
+        onchange={(e) => change(e)}
         oncancel={revert}
         onpeek={(at) => frame?.peek(at)}
         onmenu={openMenu}
-        onspot={(at) => (spot = { ...at, head: t })}
-        ondropclips={dropped}
+        onspot={(kind, track) => (spot = { ...spot, [kind]: track })}
+        oncut={razor}
+        onstep={(id) => change(inStep(edit, id))}
+        ontrack={(id, off) => change(patchTrack(edit, id, { off }))}
+        onincoming={(e) => void incoming(e)}
+        ondropped={dropped}
         isclipdrag={isClipDrag}
-        onaddsong={pickSong}
       />
     </div>
   {/if}
 
-  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} title={named ? name : null} behind={exports.length} onclose={() => (sheet = false)} onexport={(req, p, hdr) => { sheet = false; onexport(req, p, hdr); }} />{/if}
+  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} title={named ? name : null} behind={exports.length} onclosegaps={() => closed(closeBlack(edit))} onclose={() => (sheet = false)} onexport={(req, p, hdr) => { sheet = false; onexport(req, p, hdr); }} />{/if}
   {#if menu}<ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onclose={() => (menu = null)} />{/if}
 </div>
 
@@ -1042,6 +1284,11 @@
   .tb { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 30px; padding: 0 9px; border-radius: var(--radius-sm); color: var(--text-dim); font-size: var(--fs-sm); white-space: nowrap; }
   .tb:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
   .tb.on { color: var(--accent); }
+  .seg { display: inline-flex; gap: 2px; margin-right: 4px; padding: 2px; border-radius: var(--radius-md); border: 1px solid var(--border-soft); background: var(--bg); }
+  .seg .tb { height: 26px; }
+  .seg .tb.on { background: var(--bg-elev); box-shadow: 0 0 0 1px var(--border); color: var(--text); }
+  .bar2 { width: 1px; height: 18px; margin: 0 6px; background: var(--border-soft); }
+  .time b { color: var(--accent); font-weight: var(--fw-semibold); }
   .go, .soft { flex: none; height: 32px; padding: 0 16px; border-radius: var(--radius-sm); font-size: var(--fs-md); white-space: nowrap; }
   .go { background: var(--accent); color: var(--accent-on); font-weight: var(--fw-semibold); }
   .go:hover:not(:disabled) { background: var(--accent-hover); }

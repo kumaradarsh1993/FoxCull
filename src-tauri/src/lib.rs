@@ -16,7 +16,9 @@ mod exif_write;
 mod frame;
 mod exports;
 pub mod faces;
+mod film_drops;
 mod film_photos;
+mod film_sound;
 mod films;
 mod folders;
 mod icc;
@@ -294,6 +296,7 @@ pub fn run() {
             tool_windows::stash_set,
             tool_windows::stash_get,
             clipboard::copied_files,
+            film_sound::clip_wave,
             films::films_list,
             films::film_now,
             films::film_set_open,

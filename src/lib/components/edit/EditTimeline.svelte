@@ -1,145 +1,229 @@
+<script module lang="ts">
+  /** Where something from outside would land. */
+  export type DropPlace = { t: number; track: number; kind: Kind; aside: boolean };
+  /** How loud a file is along the way: `top` is the loudest it gets. */
+  export type Outline = { wave: ArrayLike<number>; rate: number; top: number; beats?: number[] };
+  /** What a right-click was on. */
+  export type MenuOn = { id: string } | { gap: Gap; kind: Kind; track: number } | { track: number; kind: Kind } | null;
+  export type GapPick = Gap & { kind: Kind; track: number };
+</script>
+
 <script lang="ts">
-  // The film laid out: covers over it, the clips end to end, songs under it.
-  // Clips close up by themselves, so moving one is choosing its cut and
-  // trimming one can't leave a hole. Every drag works on the edit as it was
-  // when the drag began and is one step for undo; Esc puts it back.
+  // The film laid out on its tracks. Whatever is dragged is shown where it will
+  // land, by the same function that puts it there; what it would cover is
+  // hatched; nothing else moves until the mouse is let go. The zoom changes only
+  // when asked. Rules: docs/design/edit-tracks.md.
   import { tick, untrack } from "svelte";
-  import type { BeatInfo, FilmstripInfo } from "$lib/types";
+  import type { FilmstripInfo } from "$lib/types";
   import {
-    dropIntoFilm,
+    clipById,
+    covered,
+    edgeMates,
+    endOf,
+    everything,
+    extent,
     filmLength,
+    finishMove,
+    gapAt,
     lengthOf,
-    liftToCover,
-    moveClips,
-    moveCover,
-    moveSong,
-    nearestCut,
-    placeClips,
-    placeCovers,
-    placeSongs,
+    moving,
+    onFrame,
+    putDown,
+    slip,
+    steady,
     trim,
+    withLinked,
     type Clip,
     type Edit,
-    type Placed,
-    type Song,
+    type Edge,
+    type Gap,
+    type Kind,
+    type Moving,
+    type Put,
+    type Sound,
+    type Stop,
   } from "$lib/edit/model";
-
-  export type DropPlace = { lane: "film"; index: number } | { lane: "cover"; t: number };
+  import { snapTo, targetsOf, type Caught, type Target } from "$lib/edit/snap";
 
   let {
     edit,
     t,
     playing,
     sel,
+    gap = null,
     snap,
+    tool,
+    fps,
     strips,
     posters,
     waves,
     gone,
+    slipped,
     differs,
+    incoming = null,
     onseek,
     onselect,
     onpreview,
-    oncommit,
+    onchange,
     oncancel,
     onpeek,
     onmenu,
     onspot,
-    ondropclips,
+    oncut,
+    onstep,
+    ontrack,
+    onincoming,
+    ondropped,
     isclipdrag,
-    onaddsong,
   }: {
     edit: Edit;
     t: number;
     playing: boolean;
     sel: Set<string>;
+    /** The gap that is selected. */
+    gap?: GapPick | null;
     snap: boolean;
+    tool: "select" | "razor";
+    /** Frames a second of the film: what is dragged moves by whole ones. */
+    fps: number;
     strips: Record<string, FilmstripInfo | null>;
     posters: Record<string, string | null>;
-    waves: Record<string, BeatInfo | null>;
+    waves: Record<string, Outline | null>;
     gone: Set<string>;
+    /** Sounds out of step with their picture (and those pictures), by how much. */
+    slipped: Map<string, { by: number; sound: string }>;
     /** How a clip differs from the rest, or null. */
     differs: (path: string) => string | null;
+    /** What a drag from outside carries, as things to put down at 0 on track 0. */
+    incoming?: ((t: number, track: number, kind: Kind) => Put[]) | null;
     onseek: (t: number) => void;
-    onselect: (ids: Set<string>) => void;
+    onselect: (ids: Set<string>, gap?: GapPick | null) => void;
     /** Show this edit, not yet a step. */
     onpreview: (e: Edit) => void;
-    oncommit: () => void;
+    /** Done: a step for undo. */
+    onchange: (e: Edit) => void;
+    /** Back to how it was. */
     oncancel: () => void;
     onpeek: (at: { clip: Clip; at: number } | null) => void;
-    /** A right-click on a clip, or on the empty timeline (id null). */
-    onmenu: (e: MouseEvent, id: string | null) => void;
-    /** Where the timeline was clicked last: that is where a paste goes. */
-    onspot: (at: { lane: "film" | "cover"; t: number }) => void;
-    ondropclips: (e: DragEvent, at: DropPlace) => void;
+    onmenu: (e: MouseEvent, on: MenuOn, t: number) => void;
+    /** The track clicked last: that is where a paste goes. */
+    onspot: (kind: Kind, track: number) => void;
+    /** The razor clicked here: one thing with its own, `all` of the tracks, or it `alone`. */
+    oncut: (id: string, t: number, how: "one" | "all" | "alone") => void;
+    /** The red number was clicked. */
+    onstep: (sound: string) => void;
+    ontrack: (id: string, off: boolean) => void;
+    /** A drag from outside came over the timeline (or left): find out what it is. */
+    onincoming: (e: DragEvent | null) => void;
+    ondropped: (e: DragEvent, at: DropPlace) => void;
     isclipdrag: (e: DragEvent) => boolean;
-    onaddsong: () => void;
   } = $props();
 
-  const HEAD = 46; // the names column
-  const PAD = 28; // room after the last clip
-  const RULER_H = 22;
-  const COVER_H = 40;
-  const SONG_H = 40;
+  const HEAD = 58; // the names column
+  const RULER = 24;
+  const NEW = 20; // where a drop makes a new track
+  const SEP = 5;
+  const EDGE = 10; // how much of a clip's end pulls it
+  const SIDE = 48; // this near a side the timeline moves along
 
   let view = $state<HTMLDivElement | null>(null);
   let viewW = $state(0);
   let viewH = $state(0);
   let scrollX = $state(0);
+  let scrollY = $state(0);
 
   let film = $derived(filmLength(edit));
-  let clips = $derived(placeClips(edit));
-  let covers = $derived(placeCovers(edit));
-  let songs = $derived(placeSongs(edit));
-  // The clips get whatever height is left: they are what you look at.
-  let clipH = $derived(Math.max(46, Math.min(150, viewH - RULER_H - COVER_H - SONG_H - 22)));
+  let reach = $derived(extent(edit));
+  let empty = $derived(!reach);
 
   // ── zoom ────────────────────────────────────────────────────────────────
-  // Until it is zoomed by hand the whole film fits, whatever its length.
-  let own = $state<number | null>(null);
-  let fit = $derived(Math.max(0.4, (Math.max(200, viewW) - HEAD - PAD) / Math.max(3, film)));
-  /** Held still while something is dragged, or the film would shrink under
-   *  the pointer. */
-  let frozen = $state<number | null>(null);
-  let MAX = $derived(Math.max(400, fit * 1.5));
-  let scale = $derived(frozen ?? (own == null ? fit : Math.max(fit, Math.min(MAX, own))));
-  let width = $derived(Math.max(viewW, HEAD + film * scale + PAD));
+  // Pixels a second. It is set by the owner, and when clips come into a film
+  // that was showing whole; never by an edit.
+  let scale = $state(12);
+  let whole = $state(true);
+  /** Where "\" goes back to. */
+  let before: { scale: number; left: number } | null = null;
+  const fitting = (s: number) => Math.max(0.05, (Math.max(240, viewW) - HEAD) * 0.92) / Math.max(4, s);
+  let fit = $derived(fitting(reach || 60));
+  let MAX = $derived(Math.max(480, fit * 1.5));
+  let MIN = $derived(Math.min(fit, 480) * 0.35);
+  let width = $derived(Math.max(viewW, HEAD + reach * scale + (whole ? 40 : viewW * 0.5), scrollX + viewW));
 
+  function showWhole() {
+    whole = true;
+    scale = fitting(reach || 60);
+    if (view) view.scrollLeft = 0;
+  }
+  // The window got wider or narrower while the whole film showed.
+  $effect(() => {
+    void viewW;
+    untrack(() => whole && viewW && showWhole());
+  });
+  /** Clips came in from outside: a film that was showing whole still does. */
+  export async function grew() {
+    await tick();
+    if (whole) showWhole();
+  }
   async function zoomTo(next: number, atX: number) {
     if (!view) return;
     const at = (view.scrollLeft + atX - HEAD) / scale;
-    own = next <= fit * 1.001 ? null : Math.min(MAX, next);
+    whole = false;
+    scale = Math.max(MIN, Math.min(MAX, next));
     await tick();
     view.scrollLeft = Math.max(0, HEAD + at * scale - atX);
   }
   /** The middle of a zoom from the buttons: the playhead when it's in view. */
   const anchor = () => {
     const x = HEAD + t * scale - scrollX;
-    return x > HEAD && x < viewW ? x : viewW / 2;
+    return x > HEAD && x < viewW ? x : (viewW + HEAD) / 2;
   };
   export const zoomBy = (f: number) => void zoomTo(scale * f, anchor());
-  export const zoomFit = () => {
-    own = null;
-    if (view) view.scrollLeft = 0;
-  };
+  /** The whole film; again: back to where you were. */
+  export async function zoomFit() {
+    if (whole && before && Math.abs(scale - fit) < 1e-6) {
+      const b = before;
+      whole = false;
+      scale = b.scale;
+      await tick();
+      if (view) view.scrollLeft = b.left;
+      return;
+    }
+    before = { scale, left: view?.scrollLeft ?? 0 };
+    showWhole();
+  }
   /** What is in sight, to come back to. */
-  export const sight = () => ({ zoom: own, scroll: view?.scrollLeft ?? 0 });
+  export const sight = () => ({ zoom: whole ? null : scale, scroll: view?.scrollLeft ?? 0 });
   export async function lookAt(v: { zoom: number | null; scroll: number }) {
-    own = v.zoom;
+    if (v.zoom == null) return showWhole();
+    whole = false;
+    scale = v.zoom;
+    scrollX = v.scroll;
     await tick();
     await tick(); // the playhead's own scrolling comes first
     if (view) view.scrollLeft = v.scroll;
   }
-  /** 0 = the whole film, 1 = as close as it goes. */
-  export const zoomLevel = () => Math.log(scale / fit) / Math.log(MAX / fit);
-  export const setZoom = (v: number) => void zoomTo(fit * Math.pow(MAX / fit, v), anchor());
+  /** Bring this moment into view, if it isn't. */
+  export function reveal(from: number, to = from) {
+    if (!view) return;
+    const [a, b] = [HEAD + from * scale, HEAD + to * scale];
+    if (a >= view.scrollLeft + HEAD && a <= view.scrollLeft + viewW - 40) return;
+    view.scrollLeft = Math.max(0, Math.min(a - HEAD - 60, b - viewW + 60 > a - HEAD - 60 ? a - HEAD - 60 : b - viewW + 60));
+  }
 
   function wheel(e: WheelEvent) {
+    if (!view) return;
+    const x = e.clientX - view.getBoundingClientRect().left;
     if (e.ctrlKey) {
       e.preventDefault();
-      if (view) void zoomTo(scale * Math.exp(-e.deltaY / 300), e.clientX - view.getBoundingClientRect().left);
-    } else if (view && !e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX) && width > viewW + 1) {
-      // A plain mouse wheel moves along the film: there is nothing above or below.
+      void zoomTo(scale * Math.exp(-e.deltaY / 300), Math.max(HEAD, x));
+      return;
+    }
+    // A plain wheel goes along the film; over the names, or with Shift, up and down.
+    if (e.shiftKey || x < HEAD) {
+      if (!e.deltaY && !e.deltaX) return;
+      e.preventDefault();
+      view.scrollTop += e.deltaY || e.deltaX;
+    } else if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && width > viewW + 1) {
       e.preventDefault();
       view.scrollLeft += e.deltaY;
     }
@@ -147,314 +231,474 @@
 
   // The view turns the page when the playhead runs off it.
   $effect(() => {
-    const x = HEAD + t * untrack(() => scale);
+    const at = t;
     untrack(() => {
-      if (!view || drag) return;
+      if (!view || drag || box || scrubbing) return;
+      const x = HEAD + at * scale;
       if (x < view.scrollLeft + HEAD || x > view.scrollLeft + viewW - 12) view.scrollLeft = Math.max(0, x - HEAD - 60);
     });
   });
 
+  // ── the tracks, top to bottom ───────────────────────────────────────────
+  let sizes = $derived.by(() => {
+    const [nv, na] = [edit.video.length, edit.audio.length];
+    const room = Math.max(120, viewH - RULER - 2 * NEW - SEP);
+    const v = Math.max(42, Math.min(112, Math.floor((room * 0.62) / nv)));
+    const a = Math.max(30, Math.min(68, Math.floor((room - v * nv) / na)));
+    return { v, a };
+  });
+  type Row = { kind: Kind; track: number; y: number; h: number; fresh: boolean };
+  let rows = $derived.by(() => {
+    const out: Row[] = [];
+    let y = RULER;
+    const add = (kind: Kind, track: number, h: number, fresh = false) => (out.push({ kind, track, y, h, fresh }), (y += h));
+    add("video", edit.video.length, NEW, true);
+    for (let i = edit.video.length - 1; i >= 0; i--) add("video", i, sizes.v);
+    y += SEP;
+    edit.audio.forEach((_, i) => add("audio", i, sizes.a));
+    add("audio", edit.audio.length, NEW, true);
+    return out;
+  });
+  let tall = $derived(rows.at(-1)!.y + rows.at(-1)!.h);
+  const rowOf = (kind: Kind, track: number) => rows.find((r) => r.kind === kind && r.track === track) ?? rows.find((r) => r.kind === kind && r.fresh)!;
+  /** The track under a point, of this kind. It holds on to the one it had until
+   *  the mouse is well into another. */
+  function trackAt(clientY: number, kind: Kind | null, had: number | null): Row {
+    const y = clientY - view!.getBoundingClientRect().top + view!.scrollTop;
+    const mine = rows.filter((r) => !kind || r.kind === kind);
+    if (kind && had != null) {
+      const r = mine.find((x) => x.track === had);
+      if (r && y > r.y - 5 && y < r.y + r.h + 5) return r;
+    }
+    return mine.find((r) => y >= r.y && y < r.y + r.h) ?? (y < mine[0].y ? mine[0] : y >= mine[mine.length - 1].y ? mine[mine.length - 1] : mine.reduce((a, b) => (Math.abs(y - a.y - a.h / 2) < Math.abs(y - b.y - b.h / 2) ? a : b)));
+  }
+
   // ── ruler ───────────────────────────────────────────────────────────────
-  let step = $derived([0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => s * scale >= 70) ?? 1200);
+  let step = $derived([0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => s * scale >= 74) ?? 1200);
   let marks = $derived.by(() => {
     const from = Math.max(0, Math.floor((scrollX - HEAD) / scale / step));
     const to = Math.ceil((scrollX + viewW) / scale / step);
-    return Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => (from + i) * step).filter((s) => s * scale < width - HEAD);
+    return Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => +((from + i) * step).toFixed(3)).filter((s) => s * scale < width - HEAD - 4);
   });
   const clock = (s: number) => {
-    const m = Math.floor(s / 60);
+    const m = Math.floor(s / 60 + 1e-9);
     const r = s - m * 60;
     return `${m}:${(step < 1 ? r.toFixed(1) : String(Math.floor(r + 1e-6))).padStart(step < 1 ? 4 : 2, "0")}`;
   };
   const len = (s: number) => (s < 9.95 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`);
-
+  /** "0:12.40" */
+  const exact = (s: number) => {
+    const c = Math.round(Math.abs(s) * 100);
+    return `${Math.floor(c / 6000)}:${String(Math.floor((c % 6000) / 100)).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`;
+  };
+  const signed = (s: number) => `${s < 0 ? "−" : "+"}${Math.abs(s) < 60 ? `${Math.abs(s).toFixed(2)} s` : exact(s)}`;
   const timeAt = (clientX: number) => (view ? (clientX - view.getBoundingClientRect().left + view.scrollLeft - HEAD) / scale : 0);
 
-  function scrub(e: PointerEvent, lane: "film" | "cover" = "film") {
-    if (e.button !== 0) {
-      // The menu this opens has "Paste here".
-      if (e.button === 2) onspot({ lane, t: Math.max(0, Math.min(film, timeAt(e.clientX))) });
-      return;
-    }
+  let scrubbing = $state(false);
+  function scrub(e: PointerEvent) {
+    if (e.button !== 0) return;
     const el = e.currentTarget as HTMLElement;
     el.setPointerCapture(e.pointerId);
-    const go = (x: number) => {
-      const at = Math.max(0, Math.min(film, timeAt(x)));
-      onseek(at);
-      onspot({ lane, t: at });
-    };
-    go(e.clientX);
-    const mv = (ev: PointerEvent) => go(ev.clientX);
-    const end = () => {
-      el.removeEventListener("pointermove", mv);
-      el.removeEventListener("pointerup", end);
-      el.removeEventListener("pointercancel", end);
-    };
-    el.addEventListener("pointermove", mv);
-    el.addEventListener("pointerup", end);
-    el.addEventListener("pointercancel", end);
+    scrubbing = true;
+    const targets = targetsOf(edit, new Set(), null, beatsOf);
+    let held: Caught | null = null;
+    follow(e, (ev) => {
+      let at = Math.max(0, Math.min(reach, timeAt(ev.clientX)));
+      // Shift: it catches on the cuts.
+      const c: ReturnType<typeof snapTo> = ev.shiftKey ? snapTo([at], targets, scale, held) : { d: 0, caught: null };
+      held = c.caught;
+      guide = c.caught?.t ?? null;
+      at += c.d;
+      onseek(c.caught ? at : Math.min(reach, onFrame(at, fps)));
+    }, () => {
+      scrubbing = false;
+      guide = null;
+    });
   }
 
-  // ── snapping ────────────────────────────────────────────────────────────
-  let guide = $state<number | null>(null);
-  /** Things worth landing on: the playhead, every cut, covers, songs and the
-   *  strong beats of the songs. */
-  function targets(base: Edit, skip: string): number[] {
-    const out = [t, 0];
-    for (const p of placeClips(base)) if (p.item.id !== skip) out.push(p.start, p.end);
-    for (const p of placeCovers(base)) if (p.item.id !== skip) out.push(p.start, p.end);
-    for (const p of placeSongs(base)) {
-      if (p.item.id === skip) continue;
-      out.push(p.start, p.end);
-      for (const b of waves[p.item.path]?.major ?? []) if (b >= p.item.inS && b <= p.item.outS) out.push(p.start + b - p.item.inS);
-    }
-    return out;
+  // ── following the mouse ─────────────────────────────────────────────────
+  /** Every move until the button is let go. Near a side the timeline moves along,
+   *  also while the hand holds still. */
+  let stopFollowing: (() => void) | null = null;
+  function follow(e: PointerEvent, go: (e: PointerEvent) => void, done: (e: PointerEvent | null) => void) {
+    let last = e;
+    let raf = 0;
+    let at = performance.now();
+    let far = false;
+    const run = (now: number) => {
+      const dt = Math.min(0.05, (now - at) / 1000);
+      at = now;
+      if (far && view && push(last.clientX, last.clientY, dt)) go(last);
+      raf = requestAnimationFrame(run);
+    };
+    const mv = (ev: PointerEvent) => {
+      last = ev;
+      far ||= Math.abs(ev.clientX - e.clientX) > 6 || Math.abs(ev.clientY - e.clientY) > 6;
+      go(ev);
+    };
+    /** Ctrl, Alt or Shift went down or up without the mouse moving. */
+    const key = (ev: KeyboardEvent) => {
+      if (ev.key !== "Control" && ev.key !== "Alt" && ev.key !== "Shift" && ev.key !== "Meta") return;
+      if (ev.key === "Alt") ev.preventDefault(); // it would go to the window's menu
+      last = new PointerEvent("pointermove", { clientX: last.clientX, clientY: last.clientY, ctrlKey: ev.ctrlKey, altKey: ev.altKey, shiftKey: ev.shiftKey, metaKey: ev.metaKey });
+      go(last);
+    };
+    again = () => go(last);
+    const end = (ev: PointerEvent | null) => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("pointermove", mv);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", off);
+      window.removeEventListener("blur", off);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("keyup", key, true);
+      stopFollowing = null;
+      again = null;
+      done(ev);
+    };
+    const up = (ev: PointerEvent) => end(ev);
+    const off = () => end(null);
+    stopFollowing = off;
+    window.addEventListener("pointermove", mv);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", off);
+    window.addEventListener("blur", off);
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("keyup", key, true);
+    raf = requestAnimationFrame(run);
+    go(e);
   }
-  /** Shift `edges` by the least that lands one of them on a target. */
-  function snapped(edges: number[], base: Edit, skip: string, free: boolean): number {
-    guide = null;
-    if (!snap || free) return 0;
-    const reach = 9 / scale;
-    let best = 0;
-    let bestD = reach;
-    for (const target of targets(base, skip))
-      for (const e of edges) {
-        const d = target - e;
-        if (Math.abs(d) < bestD) {
-          bestD = Math.abs(d);
-          best = d;
-          guide = target;
-        }
-      }
-    return best;
+  let again: (() => void) | null = null;
+  // S in the middle of a drag.
+  $effect(() => {
+    void snap;
+    untrack(() => again?.());
+  });
+  /** Scroll when the mouse is near a side. True if it did. */
+  function push(x: number, y: number, dt: number): boolean {
+    const r = view!.getBoundingClientRect();
+    const speed = (near: number) => (near < SIDE ? 90 + 1500 * Math.pow(Math.min(1, (SIDE - near) / SIDE), 1.6) : 0) * dt;
+    const right = speed(r.right - x);
+    const left = speed(x - r.left - HEAD);
+    const down = view!.scrollHeight > viewH + 1 ? speed(r.bottom - y) * 0.4 : 0;
+    const up = view!.scrollTop > 0 ? speed(y - r.top - RULER) * 0.4 : 0;
+    const [sx, sy] = [view!.scrollLeft, view!.scrollTop];
+    if (right) {
+      // There is always more to the right while something is carried there.
+      if (view!.scrollLeft + viewW + right > width) roomTo = view!.scrollLeft + viewW + right;
+      view!.scrollLeft += right;
+    } else if (left) view!.scrollLeft -= left;
+    if (down) view!.scrollTop += Math.max(1, down);
+    else if (up) view!.scrollTop -= Math.max(1, up);
+    scrollX = view!.scrollLeft;
+    return view!.scrollLeft !== sx || view!.scrollTop !== sy;
   }
+  let roomTo = $state(0);
+  let canvasW = $derived(Math.max(width, roomTo));
 
   // ── drags ───────────────────────────────────────────────────────────────
-  type Kind = "clip" | "cover" | "song";
   type Drag = {
+    mode: "move" | "slip" | Edge;
     kind: Kind;
-    mode: "move" | "in" | "out";
     id: string;
     ids: Set<string>;
     base: Edit;
-    x0: number;
-    y0: number;
-    /** Scroll position at the start, so the drag survives scrolling. */
-    s0: number;
-    dx: number;
-    dy: number;
+    /** Where it was pressed: time, track. */
+    at: number;
+    track: number;
+    x: number;
+    y: number;
+    /** It has moved far enough to mean it. */
     live: boolean;
-    /** Where it would land. */
-    cut: number | null;
-    over: number | null;
-    /** While the front of a clip is trimmed, it and all after it stand still. */
-    hold: number;
+    targets: Target[];
+    caught: Caught | null;
+    /** Ids for what is cut off, the same at every move. */
+    steadyIds: Map<string, string>;
+    /** Track it is over now. */
+    over: number;
+    toggled: boolean;
   };
   let drag = $state.raw<Drag | null>(null);
-  let filmLane = $state<HTMLDivElement | null>(null);
-  let coverLane = $state<HTMLDivElement | null>(null);
+  /** What a move would do. */
+  let plan = $state.raw<{ m: Moving; next: Edit; hits: ReturnType<typeof covered> } | null>(null);
+  let guide = $state<number | null>(null);
+  let said = $state.raw<{ x: number; y: number; lines: string[]; stop?: boolean } | null>(null);
+  const beatsOf = (path: string) => waves[path]?.beats;
 
-  const inLane = (el: HTMLElement | null, y: number, slack = 0) => {
-    const r = el?.getBoundingClientRect();
-    return !!r && y >= r.top - slack && y <= r.bottom + slack;
-  };
-
-  function down(e: PointerEvent, kind: Kind, id: string, mode: Drag["mode"]) {
-    if (e.button === 2) {
-      e.stopPropagation();
-      onspot({ lane: "film", t: timeAt(e.clientX) });
-    }
-    if (e.button !== 0) return;
+  function down(e: PointerEvent, kind: Kind, id: string, mode: "move" | Edge) {
     e.stopPropagation();
-    if (mode !== "move" && !sel.has(id)) onselect(new Set([id]));
-    const together = kind === "clip" && mode === "move" && sel.has(id);
+    const row = trackAt(e.clientY, null, null);
+    onspot(kind, row.track);
+    if (e.button !== 0) return;
+    if (tool === "razor") {
+      const at = razorAt(e.clientX);
+      oncut(id, at, e.shiftKey ? "all" : e.altKey ? "alone" : "one");
+      return;
+    }
+    const mine = e.altKey ? new Set([id]) : withLinked(edit, [id]);
+    const toggles = e.shiftKey || e.ctrlKey || e.metaKey;
+    // Picked up the moment it's pressed, so the hand sees what it holds.
+    if (mode === "move" ? !toggles && (!sel.has(id) || e.altKey) : !sel.has(id)) onselect(mine);
+    const picked = mode === "move" && sel.has(id) && !e.altKey ? new Set(sel) : mine;
+    const slips = mode === "move" && e.altKey;
+    const moves = mode === "move" ? (slips ? withLinked(edit, [id]) : picked) : new Set(edgeMates(edit, id, mode, false).map((f) => f.item.id));
     drag = {
+      mode: slips ? "slip" : mode,
       kind,
-      mode,
       id,
-      ids: new Set(together ? edit.clips.filter((c) => sel.has(c.id)).map((c) => c.id) : [id]),
+      ids: moves,
       base: edit,
-      x0: e.clientX,
-      y0: e.clientY,
-      s0: view?.scrollLeft ?? 0,
-      dx: 0,
-      dy: 0,
+      at: timeAt(e.clientX),
+      track: everything(edit).find((f) => f.item.id === id)!.track,
+      x: e.clientX,
+      y: e.clientY,
       live: false,
-      cut: null,
-      over: null,
-      hold: 0,
+      targets: targetsOf(edit, moves, t, beatsOf),
+      caught: null,
+      steadyIds: new Map(),
+      over: 0,
+      toggled: toggles,
     };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-    window.addEventListener("pointercancel", cancel);
+    drag.over = drag.track;
+    follow(e, move, up);
+  }
+
+  /** Whole frames, unless it catches on something. */
+  function shiftBy(d: Drag, by: number, edges: number[], home: { kind: Kind; track: number }): number {
+    const moved = edges.map((x) => x + by);
+    const c = snap ? snapTo(moved, d.targets, scale, d.caught, home) : { d: 0, caught: null };
+    d.caught = c.caught;
+    return c.caught ? by + c.d : onFrame(by, fps);
   }
 
   function move(e: PointerEvent) {
     if (!drag) return;
-    const dx = e.clientX - drag.x0 + (view?.scrollLeft ?? 0) - drag.s0;
-    const dy = e.clientY - drag.y0;
-    if (!drag.live && Math.hypot(dx, dy) < (drag.mode === "move" ? 5 : 1)) return;
-    frozen = scale;
-    const d: Drag = { ...drag, dx, dy, live: true, cut: null, over: null };
-    if (d.mode === "move") carry(d, e);
-    else pull(d, e.altKey);
+    if (!drag.live && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < (drag.mode === "move" ? 5 : 2)) return;
+    const d: Drag = { ...drag, live: true };
+    if (!drag.live && d.mode === "move" && !sel.has(d.id)) {
+      // Ctrl was down for making room, not for picking another one.
+      d.ids = withLinked(d.base, [d.id]);
+      d.targets = targetsOf(d.base, d.ids, t, beatsOf);
+      onselect(d.ids);
+    }
+    const by = timeAt(e.clientX) - d.at;
+    if (d.mode === "move") carry(d, e, by);
+    else if (d.mode === "slip") {
+      const r = slip(d.base, d.ids, -onFrame(by, fps));
+      onpreview(r.edit);
+      const c = clipById(r.edit, [...d.ids].find((id) => clipById(r.edit, id)) ?? "");
+      if (c) onpeek({ clip: c, at: c.inS });
+      say(e, [`${signed(r.by)} in the footage`, r.stop ? "End of the footage" : ""], !!r.stop);
+    } else pull(d, d.mode, e, by);
     drag = d;
-    // Near either side the timeline moves along.
-    const r = view!.getBoundingClientRect();
-    if (e.clientX > r.right - 30) view!.scrollLeft += 14;
-    else if (e.clientX < r.left + HEAD + 12) view!.scrollLeft -= 14;
+  }
+  const say = (e: PointerEvent, lines: string[], stop = false) => (said = { x: e.clientX, y: e.clientY, lines: lines.filter(Boolean), stop });
+
+  function carry(d: Drag, e: PointerEvent, by: number) {
+    const me = everything(d.base).find((f) => f.item.id === d.id)!;
+    d.over = trackAt(e.clientY, d.kind, d.over).track;
+    const all = everything(d.base).filter((f) => d.ids.has(f.item.id)).map((f) => f.item);
+    // Both ends of what is held catch, and both ends of all that moves.
+    const edges = [me.item.start, endOf(me.item), Math.min(...all.map((c) => c.start)), Math.max(...all.map(endOf))];
+    const dt = shiftBy(d, by, edges, { kind: d.kind, track: d.over });
+    const aside = e.ctrlKey || e.metaKey;
+    const m = moving(d.base, d.ids, { dt, tracks: d.over - d.track, held: d.id, aside })!;
+    const next = steady(d.steadyIds, () => finishMove(m));
+    plan = { m, next, hits: aside ? [] : covered(m.rest, m.puts) };
+    guide = d.caught?.t ?? null;
+    const put = m.puts.find((p) => p.item.id === d.id)!;
+    const name = `${d.kind === "video" ? "V" : "A"}${put.track + 1}`;
+    say(e, [`${exact(put.item.start)}  ${signed(m.dt)}`, m.tracks ? `to ${name}${put.track >= d.base[d.kind].length ? ", a new track" : ""}` : "", hitsSaid(plan.hits, d.base) || (aside ? "The rest makes room" : "")]);
+  }
+  /** "Covers 2.1 s of DJI_0012.MP4". */
+  function hitsSaid(hits: ReturnType<typeof covered>, base: Edit): string {
+    const seen = hits.filter((h) => h.kind === "video");
+    const list = seen.length ? seen : hits;
+    if (!list.length) return "";
+    const s = list.reduce((sum, h) => sum + h.b - h.a, 0);
+    const ids = new Set(list.map((h) => h.id));
+    const names = new Set(everything(base).filter((f) => ids.has(f.item.id)).map((f) => f.item.name));
+    return `Covers ${s.toFixed(1)} s of ${names.size === 1 ? [...names][0] : `${ids.size} clips`}`;
   }
 
-  function carry(d: Drag, e: PointerEvent) {
-    const base = d.base;
-    if (d.kind === "clip") {
-      const p = placeClips(base).find((x) => x.item.id === d.id)!;
-      // Dragged up off the film it becomes a cover, unless it is all there is.
-      if (inLane(coverLane, e.clientY, 6) && d.ids.size < base.clips.length) {
-        const start = Math.max(0, p.start + d.dx / scale);
-        d.over = Math.max(0, start + snapped([start, start + lengthOf(p.item)], base, d.id, e.altKey));
-      } else {
-        guide = null;
-        const cut = nearestCut(base, timeAt(e.clientX));
-        d.cut = moveClips(base, d.ids, cut) === base ? null : cut;
-      }
-    } else if (d.kind === "cover") {
-      const p = placeCovers(base).find((x) => x.item.id === d.id)!;
-      if (inLane(filmLane, e.clientY)) {
-        guide = null;
-        d.cut = nearestCut(base, timeAt(e.clientX));
-        onpreview(base);
-      } else {
-        const start = p.start + d.dx / scale;
-        onpreview(moveCover(base, d.id, start + snapped([start, p.end - p.start + start], base, d.id, e.altKey)));
-      }
-    } else {
-      const p = placeSongs(base).find((x) => x.item.id === d.id)!;
-      const start = p.start + d.dx / scale;
-      onpreview(moveSong(base, d.id, start + snapped([start, p.end - p.start + start], base, d.id, e.altKey)));
-    }
+  const STOPS: Record<Stop, string> = { footage: "End of the footage", clip: "The next clip is in the way", start: "The film starts here", short: "It can't get shorter" };
+  function pull(d: Drag, edge: Edge, e: PointerEvent, by: number) {
+    const me = everything(d.base).find((f) => f.item.id === d.id)!;
+    const from = edge === "in" ? me.item.start : endOf(me.item);
+    const want = shiftBy(d, by, [from], { kind: d.kind, track: d.track });
+    const o = { alone: e.altKey, aside: e.ctrlKey || e.metaKey };
+    const r = steady(d.steadyIds, () => trim(d.base, d.id, edge, want, o));
+    onpreview(r.edit);
+    guide = d.caught && !r.stop ? d.caught.t : null;
+    const now = everything(r.edit).find((f) => f.item.id === d.id);
+    if (now?.kind === "video") onpeek({ clip: now.item, at: edge === "in" ? now.item.inS : Math.max(now.item.inS, now.item.outS - 1 / fps) });
+    if (now) say(e, [`${exact(lengthOf(now.item))}  ${signed(edge === "in" ? -r.by : r.by)}`, r.stop ? (r.stop === "clip" && edge === "in" ? "The clip before is in the way" : STOPS[r.stop]) : o.aside ? "The rest moves along" : o.alone ? `Only the ${d.kind === "video" ? "picture" : "sound"}` : ""], !!r.stop);
   }
 
-  function pull(d: Drag, free: boolean) {
-    const base = d.base;
-    const p = [...placeClips(base), ...placeCovers(base), ...placeSongs(base)].find((x) => x.item.id === d.id)! as Placed<Clip | Song>;
-    const edge = (d.mode === "in" ? p.start : p.end) + d.dx / scale;
-    const at = edge + snapped([edge], base, d.id, free);
-    const v = d.mode === "in" ? p.item.inS + (at - p.start) : p.item.inS + (at - p.start);
-    const next = trim(base, d.id, d.mode as "in" | "out", v);
-    onpreview(next);
-    const now = [...next.clips, ...next.covers].find((c) => c.id === d.id);
-    if (now) {
-      if (d.kind === "clip" && d.mode === "in") d.hold = now.inS - (p.item as Clip).inS;
-      onpeek({ clip: now, at: d.mode === "in" ? now.inS : Math.max(now.inS, now.outS - 0.04) });
-    }
-  }
-
-  function stop() {
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", up);
-    window.removeEventListener("pointercancel", cancel);
-    drag = null;
-    guide = null;
-    frozen = null;
-  }
-  function up(e: PointerEvent) {
+  function up(e: PointerEvent | null) {
     const d = drag;
-    stop();
+    const p = plan;
+    drag = null;
+    plan = null;
+    guide = null;
+    said = null;
+    roomTo = 0;
     if (!d) return;
-    if (!d.live) return click(e, d);
+    if (!d.live) return e ? click(e, d) : undefined;
     if (d.mode !== "move") onpeek(null);
-    if (d.kind === "clip" && d.mode === "move") {
-      if (d.over != null) onpreview(liftToCover(d.base, d.ids, d.over));
-      else if (d.cut != null) onpreview(moveClips(d.base, d.ids, d.cut));
-    } else if (d.kind === "cover" && d.mode === "move" && d.cut != null) onpreview(dropIntoFilm(d.base, d.id, d.cut));
-    if (!sel.has(d.id)) onselect(new Set([d.id]));
-    oncommit();
-  }
-  function cancel() {
-    if (!drag) return;
-    const pulled = drag.live && drag.mode !== "move";
-    stop();
-    oncancel();
-    if (pulled) onpeek(null);
+    if (!e) return oncancel();
+    if (d.mode === "move") return p ? onchange(p.next) : undefined;
+    onchange(edit);
   }
   /** Esc in the middle of a drag; false when there is none. */
   export function abort(): boolean {
-    if (!drag?.live) return false;
-    cancel();
+    if (!drag?.live && !box) return false;
+    if (box) onselect(box.had);
+    box = null;
+    stopFollowing?.();
     return true;
   }
-
-  function click(e: PointerEvent, d: Drag) {
-    if (d.mode !== "move") return;
-    const order = [...edit.clips, ...edit.covers, ...edit.songs].map((c) => c.id);
-    if (e.ctrlKey || e.metaKey) {
+  function click(_e: PointerEvent, d: Drag) {
+    if (d.mode === "in" || d.mode === "out") return;
+    const mine = withLinked(edit, [d.id]);
+    if (d.toggled) {
       const next = new Set(sel);
-      if (!next.delete(d.id)) next.add(d.id);
+      const on = sel.has(d.id);
+      for (const id of mine) on ? next.delete(id) : next.add(id);
       onselect(next);
-      return;
-    }
-    if (e.shiftKey && sel.size) {
-      const first = order.findIndex((id) => sel.has(id));
-      const at = order.indexOf(d.id);
-      onselect(new Set(order.slice(Math.min(first, at), Math.max(first, at) + 1)));
-      return;
-    }
-    onselect(new Set([d.id]));
-    // Show what was clicked, unless it's on screen already.
-    const p = [...clips, ...covers].find((x) => x.item.id === d.id);
-    if (p && !playing && (t < p.start - 1e-3 || t >= p.end - 1e-3)) onseek(p.start);
-    onspot({ lane: "film", t: timeAt(e.clientX) });
+    } else if (d.mode === "slip") onselect(new Set([d.id]));
+    else onselect(mine);
   }
 
-  // ── a drop from the library ─────────────────────────────────────────────
-  let landing = $state.raw<DropPlace | null>(null);
-  function over(e: DragEvent, lane: "film" | "cover") {
-    if (!isclipdrag(e)) return;
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    const at = Math.max(0, timeAt(e.clientX));
-    if (lane === "film" || !edit.clips.length) landing = { lane: "film", index: nearestCut(edit, at) };
-    else landing = { lane: "cover", t: Math.min(film, Math.max(0, at + snapped([at], edit, "", e.altKey))) };
+  // ── the empty timeline: the playhead, a gap, a box ──────────────────────
+  let box = $state.raw<{ t0: number; y0: number; t1: number; y1: number; had: Set<string>; live: boolean } | null>(null);
+  function lane(e: PointerEvent, kind: Kind, track: number, fresh: boolean) {
+    if (!fresh) onspot(kind, track);
+    if (e.button !== 0) return;
+    const yAt = (ev: PointerEvent) => ev.clientY - view!.getBoundingClientRect().top + view!.scrollTop;
+    const start = { t: timeAt(e.clientX), y: yAt(e) };
+    const adds = e.shiftKey || e.ctrlKey || e.metaKey;
+    box = { t0: start.t, y0: start.y, t1: start.t, y1: start.y, had: sel, live: false };
+    follow(e, (ev) => {
+      if (!box) return;
+      const live = box.live || Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) > 5;
+      box = { ...box, t1: timeAt(ev.clientX), y1: yAt(ev), live };
+      if (!live) return;
+      const [a, b] = [Math.min(box.t0, box.t1), Math.max(box.t0, box.t1)];
+      const [top, bottom] = [Math.min(box.y0, box.y1), Math.max(box.y0, box.y1)];
+      const hit = rows.filter((r) => !r.fresh && r.y < bottom && r.y + r.h > top);
+      const ids = hit.flatMap((r) => (edit[r.kind][r.track].items as (Clip | Sound)[]).filter((c) => c.start < b && endOf(c) > a).map((c) => c.id));
+      onselect(new Set([...(adds ? box.had : []), ...withLinked(edit, ids)]));
+    }, (ev) => {
+      const b = box;
+      box = null;
+      if (!ev || b?.live) return;
+      const at = Math.max(0, start.t);
+      const g = fresh ? null : gapAt(edit, kind, track, at);
+      if (!adds) onselect(new Set(), g && { ...g, kind, track });
+      onseek(Math.min(reach, onFrame(at, fps)));
+    });
   }
-  function drop(e: DragEvent) {
-    const at = landing;
-    landing = null;
-    guide = null;
-    if (!at || !isclipdrag(e)) return;
+  function menuAt(e: MouseEvent, kind: Kind, track: number) {
+    const at = Math.max(0, timeAt(e.clientX));
+    const g = gapAt(edit, kind, track, at);
+    if (g) onselect(new Set(), { ...g, kind, track });
+    onmenu(e, g ? { gap: g, kind, track } : { kind, track }, at);
+  }
+
+  // ── the razor ───────────────────────────────────────────────────────────
+  let blade = $state<number | null>(null);
+  /** Where it would cut: a whole frame, or exactly at the playhead. */
+  function razorAt(clientX: number): number {
+    const at = timeAt(clientX);
+    return snap && Math.abs(at - t) * scale < 8 ? t : onFrame(at, fps);
+  }
+  $effect(() => {
+    if (tool !== "razor") blade = null;
+  });
+
+  // ── a drop from the library or from Explorer ────────────────────────────
+  let landing = $state.raw<{ at: DropPlace; next: Edit | null; ids: Set<string>; hits: ReturnType<typeof covered> } | null>(null);
+  let landed: { targets: Target[]; caught: Caught | null; ids: Map<string, string>; had: number | null; when: number } | null = null;
+  function over(e: DragEvent) {
+    if (!view || !isclipdrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
-    ondropclips(e, at);
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    if (!landed) {
+      landed = { targets: targetsOf(edit, new Set(), t, beatsOf), caught: null, ids: new Map(), had: null, when: performance.now() };
+      onincoming(e);
+    }
+    const now = performance.now();
+    push(e.clientX, e.clientY, Math.min(0.06, (now - landed.when) / 1000));
+    landed.when = now;
+    const first = incoming?.(0, 0, "video")[0];
+    const kind: Kind = first?.kind ?? "video";
+    const row = trackAt(e.clientY, kind, landed.had);
+    landed.had = row.track;
+    let at = Math.max(0, timeAt(e.clientX));
+    const puts = incoming?.(at, row.track, kind) ?? null;
+    const ends = puts?.length ? [at, Math.max(...puts.map((p) => endOf(p.item)))] : [at];
+    const c = snap ? snapTo(ends, landed.targets, scale, landed.caught, { kind, track: row.track }) : { d: 0, caught: null };
+    landed.caught = c.caught;
+    guide = c.caught?.t ?? null;
+    at = Math.max(0, c.caught ? at + c.d : onFrame(at, fps));
+    const aside = e.ctrlKey;
+    const place = { t: at, track: row.track, kind, aside };
+    if (!puts?.length) return void (landing = { at: place, next: null, ids: new Set(), hits: [] });
+    const real = incoming!(at, row.track, kind);
+    landing = { at: place, next: steady(landed.ids, () => putDown(edit, real, aside)), ids: new Set(real.map((p) => p.item.id)), hits: aside ? [] : covered(edit, real) };
+    said = { x: e.clientX, y: e.clientY, lines: [exact(at), hitsSaid(landing.hits, edit) || (aside ? "The rest makes room" : "")].filter(Boolean) };
   }
-  const leave = () => {
+  function left(e?: DragEvent) {
+    // Going from one track to the next isn't leaving.
+    if (e?.relatedTarget && view?.contains(e.relatedTarget as Node)) return;
+    if (landed) onincoming(null);
     landing = null;
+    landed = null;
     guide = null;
-  };
-
-  let cutMark = $derived.by(() => {
-    const i = drag?.live ? drag.cut : landing?.lane === "film" ? landing.index : null;
-    if (i == null) return null;
-    return i >= clips.length ? film : clips[i].start;
-  });
-  let ghost = $derived.by(() => {
-    if (drag?.live && drag.over != null) return { t: drag.over, len: edit.clips.filter((c) => drag!.ids.has(c.id)).reduce((s, c) => s + lengthOf(c), 0) };
-    return landing?.lane === "cover" ? { t: landing.t, len: 0 } : null;
-  });
-
-  // ── what a clip looks like ──────────────────────────────────────────────
-  /** Where to draw it: the front being trimmed follows the pointer, and what
-   *  comes after stays where it was until the drag ends. */
-  function xOf(p: Placed<Clip>, i: number): number {
-    if (drag?.live && drag.hold && i >= clips.findIndex((c) => c.item.id === drag!.id)) return (p.start + drag.hold) * scale;
-    return p.start * scale;
+    said = null;
+    roomTo = 0;
   }
+  function drop(e: DragEvent) {
+    const at = landing?.at;
+    if (!at || !isclipdrag(e)) return left();
+    e.preventDefault();
+    e.stopPropagation();
+    ondropped(e, at);
+    landing = null;
+    landed = null;
+    guide = null;
+    said = null;
+    roomTo = 0;
+  }
+
+  // ── what is drawn ───────────────────────────────────────────────────────
+  // While something is carried: with Ctrl the film as it would be, else the film
+  // as it is, with what is carried drawn where it would land.
+  let held = $derived(plan ? new Set(plan.m.puts.map((p) => p.item.id)) : (landing?.ids ?? new Set<string>()));
+  let after = $derived(plan?.next ?? landing?.next ?? null);
+  let makesRoom = $derived(!!after && (plan?.m.aside || landing?.at.aside));
+  let base = $derived(makesRoom && after ? after : edit);
+  let hits = $derived(plan?.hits ?? landing?.hits ?? []);
+  const itemsOn = <K extends Kind>(kind: K, track: number) => {
+    const items = (base[kind][track]?.items ?? []) as (Clip | Sound)[];
+    return makesRoom ? items.filter((c) => !held.has(c.id)) : items;
+  };
+  const ghostsOn = (kind: Kind, track: number) => ((after?.[kind][track]?.items ?? []) as (Clip | Sound)[]).filter((c) => held.has(c.id));
+  /** Where what is carried begins. */
+  let lands = $derived(plan ? Math.min(...plan.m.puts.map((p) => p.item.start)) : (landing?.at.t ?? 0));
+  const inSight = (c: Clip | Sound) => c.start * scale < scrollX + viewW - HEAD + 200 && endOf(c) * scale > scrollX - 200;
+  let target = $derived(drag?.live && drag.mode === "move" ? { kind: drag.kind, track: drag.over } : landing ? { kind: landing.at.kind, track: landing.at.track } : null);
+
   /** Its own frames along it, only those in sight. */
-  function tiles(c: Clip, x: number, w: number, h: number): { x: number; css: string; w: number }[] {
+  function tiles(c: Clip, w: number, h: number): { x: number; css: string; w: number }[] {
     const f = strips[c.path];
     if (!f?.count || !f.tile_w || !f.tile_h) return [];
+    const x = c.start * scale;
     const tw = Math.max(18, (h * f.tile_w) / f.tile_h);
-    const from = Math.max(0, Math.floor((scrollX - HEAD - x - 100) / tw));
-    const to = Math.min(Math.ceil(w / tw), Math.ceil((scrollX + viewW - HEAD - x + 100) / tw));
+    const from = Math.max(0, Math.floor((scrollX - HEAD - x - 160) / tw));
+    const to = Math.min(Math.ceil(w / tw), Math.ceil((scrollX + viewW - HEAD - x + 160) / tw));
     const out = [];
     for (let k = from; k < to; k++) {
       const at = Math.min(c.outS, c.inS + ((k + 0.5) * tw) / scale);
@@ -468,292 +712,326 @@
     }
     return out;
   }
-  /** A song's loudness as a filled outline, `w` wide. */
-  function outline(s: Song, w: number, h: number): string {
+  /** Its loudness as a filled outline, only what is in sight. */
+  function outline(s: Sound, w: number, h: number): string {
     const b = waves[s.path];
     if (!b?.wave.length) return "";
-    const n = Math.max(2, Math.min(900, Math.round(w / 2)));
+    const x0 = Math.max(0, Math.floor((scrollX - HEAD - s.start * scale - 160) / 2) * 2);
+    const x1 = Math.min(w, scrollX + viewW - HEAD - s.start * scale + 160);
+    if (x1 <= x0) return "";
     const top: string[] = [];
     const low: string[] = [];
-    for (let i = 0; i <= n; i++) {
-      const a = Math.floor((s.inS + (lengthOf(s) * i) / n) * b.wave_rate);
-      const z = Math.max(a + 1, Math.floor((s.inS + (lengthOf(s) * (i + 1)) / n) * b.wave_rate));
+    const mid = h / 2;
+    for (let x = x0; x <= x1; x += 2) {
+      const a = Math.floor((s.inS + x / scale) * b.rate);
+      const z = Math.max(a + 1, Math.floor((s.inS + (x + 2) / scale) * b.rate));
       let v = 0;
-      for (let k = a; k < z && k < b.wave.length; k++) v = Math.max(v, b.wave[k]);
-      const y = Math.max(0.6, v * (h / 2 - 2));
-      const x = ((i / n) * w).toFixed(1);
-      top.push(`${x},${(h / 2 - y).toFixed(1)}`);
-      low.unshift(`${x},${(h / 2 + y).toFixed(1)}`);
+      for (let k = Math.max(0, a); k < z && k < b.wave.length; k++) if (b.wave[k] > v) v = b.wave[k];
+      // Quiet things still show: ears work that way too.
+      const y = Math.max(0.5, Math.pow(v / b.top, 0.7) * s.volume * (mid - 2));
+      top.push(`${x},${(mid - y).toFixed(1)}`);
+      low.unshift(`${x},${(mid + y).toFixed(1)}`);
     }
     return `M${top.join("L")}L${low.join("L")}Z`;
   }
-  let empty = $derived(!edit.clips.length);
+  const stem = (n: string) => n.replace(/\.[^.]+$/, "");
 </script>
 
-{#snippet body(c: Clip, x: number, w: number, h: number)}
-  <span class="pics" style={!strips[c.path]?.count && posters[c.path] ? `background-image:url("${posters[c.path]}")` : ""} aria-hidden="true">
-    {#each tiles(c, x, w, h) as p (p.x)}<i style="left:{p.x}px;width:{p.w}px;{p.css}"></i>{/each}
-  </span>
+{#snippet piece(kind: Kind, c: Clip | Sound, h: number, ghost: boolean)}
+  {@const w = Math.max(3, lengthOf(c) * scale)}
+  {@const lost = gone.has(c.path)}
+  {@const why = kind === "video" ? differs(c.path) : null}
+  {@const off = slipped.get(c.id)}
+  {@const edge = Math.min(EDGE, w / 3)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="piece {kind}"
+    class:on={ghost || sel.has(c.id)}
+    class:ghost
+    class:left={!ghost && !makesRoom && held.has(c.id)}
+    class:gone={lost}
+    class:short={h < 30}
+    data-id={c.id}
+    style="left:{HEAD + c.start * scale}px; width:{w}px; --edge:{edge}px{kind === 'audio' ? `; --out:${Math.max(0, (endOf(c) - film) * scale)}px` : ''}"
+    role="button"
+    tabindex="-1"
+    onpointerdown={(e) => down(e, kind, c.id, "move")}
+    onpointermove={(e) => tool === "razor" && (blade = razorAt(e.clientX))}
+    onpointerleave={() => (blade = null)}
+    oncontextmenu={(e) => onmenu(e, { id: c.id }, Math.max(0, timeAt(e.clientX)))}
+    ondblclick={() => onseek(c.start)}
+    title={drag ? undefined : `${c.name}${lost ? "\nNot connected. Plug its drive in, or right-click to find it." : why ? `\nDiffers from most of the film: ${why}` : ""}`}
+  >
+    {#if kind === "video"}
+      <span class="pics" style={!strips[c.path]?.count && posters[c.path] ? `background-image:url("${posters[c.path]}")` : ""} aria-hidden="true">
+        {#each tiles(c as Clip, w, h - 2) as p (p.x)}<i style="left:{p.x}px;width:{p.w}px;{p.css}"></i>{/each}
+      </span>
+    {:else}
+      <svg class="wave" width={w} height={h - 2} aria-hidden="true"><path d={outline(c as Sound, w, h - 2)} /></svg>
+    {/if}
+    {#if lost}<span class="lost">{w > 100 ? "Not connected" : "?"}</span>{/if}
+    {#if w > 46 && h > 26}
+      <span class="tag">{len(lengthOf(c))}{#if why}<b aria-label="Differs from most of the film">≠</b>{/if}</span>
+    {/if}
+    {#if w > 110 && (h > 44 || !(w > 46 && h > 26))}<span class="file">{stem(c.name)}</span>{/if}
+    <span class="edge l" role="presentation" onpointerdown={(e) => down(e, kind, c.id, "in")}></span>
+    <span class="edge r" role="presentation" onpointerdown={(e) => down(e, kind, c.id, "out")}></span>
+    {#if off && !ghost}
+      <button class="slip" onpointerdown={(e) => e.stopPropagation()} onclick={(e) => { e.stopPropagation(); onstep(off.sound); }} title="Picture and sound are {Math.abs(off.by).toFixed(2)} s apart. Click to put them back in step.">{off.by > 0 ? "+" : "−"}{Math.abs(off.by).toFixed(2)}</button>
+    {/if}
+  </div>
 {/snippet}
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="view"
+  class="view {tool}"
+  class:busy={!!drag?.live}
+  data-mode={drag?.live ? drag.mode : ""}
   bind:this={view}
   bind:clientWidth={viewW}
   bind:clientHeight={viewH}
-  onscroll={() => (scrollX = view!.scrollLeft)}
+  onscroll={() => ((scrollX = view!.scrollLeft), (scrollY = view!.scrollTop))}
   onwheel={wheel}
-  style="--head:{HEAD}px; --clip-h:{clipH}px; --cover-h:{COVER_H}px; --song-h:{SONG_H}px"
+  ondragover={over}
+  ondragleave={left}
+  ondrop={drop}
+  style="--head:{HEAD}px"
 >
-  <div class="canvas" style="width:{width}px" oncontextmenu={(e) => onmenu(e, null)}>
+  <div class="canvas" style="width:{canvasW}px; height:{Math.max(tall, viewH)}px">
     <div class="ruler" onpointerdown={scrub} role="slider" tabindex="-1" aria-label="Move through the film" aria-valuemin={0} aria-valuemax={Math.round(film)} aria-valuenow={Math.round(t)}>
-      {#each marks as m (m)}<span style="left:{HEAD + m * scale}px">{clock(m)}</span>{/each}
-    </div>
-
-    <!-- covers -->
-    <div class="lane cover" class:hot={landing?.lane === "cover" || drag?.over != null} class:none={!covers.length} bind:this={coverLane} onpointerdown={(e) => scrub(e, "cover")} ondragover={(e) => over(e, "cover")} ondragleave={leave} ondrop={drop}>
-      <span class="name" title="A clip up here covers the ones below. Their sound goes on.">Cover</span>
-      {#if !covers.length && !ghost && !empty}<span class="invite">Drop a clip here to show it over the film, with the film's sound going on</span>{/if}
-      {#each covers as p (p.item.id)}
-        {@const w = Math.max(6, lengthOf(p.item) * scale)}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div
-          class="clip"
-          class:on={sel.has(p.item.id)}
-          class:past={p.start >= film}
-          class:gone={gone.has(p.item.path)}
-          class:lifted={drag?.live && drag.id === p.item.id && drag.cut != null}
-          style="left:{HEAD + p.start * scale}px; width:{w}px"
-          role="button"
-          tabindex="-1"
-          onpointerdown={(e) => down(e, "cover", p.item.id, "move")}
-          oncontextmenu={(e) => onmenu(e, p.item.id)}
-          title="{p.item.name}{gone.has(p.item.path) ? '\nFile not found. Plug its drive in, or right-click to find it.' : ''}"
-        >
-          {@render body(p.item, p.start * scale, w, COVER_H - 6)}
-          <span class="edge l" onpointerdown={(e) => down(e, "cover", p.item.id, "in")}></span>
-          {#if w > 70}<span class="tag">{len(lengthOf(p.item))}</span>{/if}
-          <span class="edge r" onpointerdown={(e) => down(e, "cover", p.item.id, "out")}></span>
-        </div>
-      {/each}
-      {#if ghost}<i class="ghost" style="left:{HEAD + ghost.t * scale}px; width:{Math.max(3, ghost.len * scale)}px"></i>{/if}
-    </div>
-
-    <!-- the film -->
-    <div class="lane film" class:hot={landing?.lane === "film"} bind:this={filmLane} onpointerdown={scrub} ondragover={(e) => over(e, "film")} ondragleave={leave} ondrop={drop}>
-      <span class="name">Film</span>
-      {#each clips as p, i (p.item.id)}
-        {@const w = Math.max(3, lengthOf(p.item) * scale)}
-        {@const x = xOf(p, i)}
-        {@const why = differs(p.item.path)}
-        {@const carried = !!drag?.live && drag.kind === "clip" && drag.mode === "move" && drag.ids.has(p.item.id)}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div
-          class="clip"
-          class:on={sel.has(p.item.id)}
-          class:gone={gone.has(p.item.path)}
-          class:carried
-          class:still={!!drag?.live}
-          style="left:{HEAD + x}px; width:{w}px;{carried ? `transform:translate(${drag!.dx}px,${drag!.dy}px)` : ''}"
-          role="button"
-          tabindex="-1"
-          onpointerdown={(e) => down(e, "clip", p.item.id, "move")}
-          oncontextmenu={(e) => onmenu(e, p.item.id)}
-          title="{p.item.name}{gone.has(p.item.path) ? '\nFile not found. Plug its drive in, or right-click to find it.' : why ? `\nDiffers from the rest: ${why}` : ''}"
-        >
-          {@render body(p.item, x, w, clipH)}
-          <span class="edge l" onpointerdown={(e) => down(e, "clip", p.item.id, "in")}></span>
-          {#if gone.has(p.item.path)}<span class="lost">{w > 110 ? "File not found" : "?"}</span>{/if}
-          {#if w > 46}
-            <span class="tag">
-              {len(lengthOf(p.item))}
-              {#if p.item.volume < 0.001}<svg viewBox="0 0 24 24" aria-label="Its sound is off"><path d="M11 5 6.5 9H3v6h3.5L11 19zM16 9.5l5 5M21 9.5l-5 5" /></svg>{/if}
-              {#if why}<b aria-label="Differs from the rest">≠</b>{/if}
-            </span>
-          {/if}
-          {#if w > 120}<span class="file">{p.item.name}</span>{/if}
-          <span class="edge r" onpointerdown={(e) => down(e, "clip", p.item.id, "out")}></span>
-        </div>
-      {/each}
-      {#if cutMark != null}<i class="cut" style="left:{HEAD + cutMark * scale}px"></i>{/if}
-    </div>
-
-    <!-- songs -->
-    <div class="lane song" onpointerdown={scrub}>
-      <span class="name">Song</span>
-      {#if !songs.length && !empty}
-        <button class="add" onpointerdown={(e) => e.stopPropagation()} onclick={onaddsong}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Add a song
-        </button>
+      {#if edit.markIn != null || edit.markOut != null}
+        {@const a = edit.markIn ?? 0}
+        {@const b = edit.markOut ?? film}
+        <i class="part" style="left:{HEAD + a * scale}px; width:{Math.max(2, (b - a) * scale)}px"></i>
       {/if}
-      {#each songs as p (p.item.id)}
-        {@const w = Math.max(6, lengthOf(p.item) * scale)}
-        <!-- Past the end of the film nothing plays; it's drawn so it can be
-             pulled back, but never makes the timeline longer. -->
-        {@const seen = Math.min(w, Math.max(6, width - HEAD - p.start * scale - 4))}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div
-          class="tune"
-          class:on={sel.has(p.item.id)}
-          class:gone={gone.has(p.item.path)}
-          style="left:{HEAD + p.start * scale}px; width:{seen}px; --out:{Math.max(0, seen - (film - p.start) * scale)}px"
-          role="button"
-          tabindex="-1"
-          onpointerdown={(e) => down(e, "song", p.item.id, "move")}
-          oncontextmenu={(e) => onmenu(e, p.item.id)}
-          title={p.item.name}
-        >
-          <svg class="wave" width={w} height={SONG_H - 6} aria-hidden="true"><path d={outline(p.item, w, SONG_H - 6)} /></svg>
-          <span class="file">{p.item.name.replace(/\.[^.]+$/, "")}</span>
-          <span class="edge l" onpointerdown={(e) => down(e, "song", p.item.id, "in")}></span>
-          <span class="edge r" onpointerdown={(e) => down(e, "song", p.item.id, "out")}></span>
-        </div>
-      {/each}
+      {#each marks as m (m)}<span style="left:{HEAD + m * scale}px">{clock(m)}</span>{/each}
+      <i class="corner"></i>
+      {#if !empty && t * scale >= scrollX - 4}<i class="knob" style="transform:translateX({HEAD + t * scale}px)"></i>{/if}
     </div>
 
-    {#if !empty}<div class="head" style="transform:translateX({HEAD + t * scale}px)" aria-hidden="true"><i></i></div>{/if}
+    {#each rows as r (`${r.kind}${r.fresh ? "+" : r.track}`)}
+      {@const track = r.fresh ? null : edit[r.kind][r.track]}
+      <div
+        class="lane {r.kind}"
+        class:fresh={r.fresh}
+        class:hot={target?.kind === r.kind && target.track === r.track}
+        class:off={track?.off}
+        style="top:{r.y}px; height:{r.h}px"
+        data-track="{r.kind === 'video' ? 'V' : 'A'}{r.track + 1}"
+        onpointerdown={(e) => lane(e, r.kind, r.track, r.fresh)}
+        oncontextmenu={(e) => menuAt(e, r.kind, r.track)}
+      >
+        {#if r.fresh}
+          {#if target?.kind === r.kind}<span class="invite" style="left:{scrollX + HEAD + 10}px">New track</span>{/if}
+        {:else}
+          {#if gap && gap.kind === r.kind && gap.track === r.track}<i class="gap" style="left:{HEAD + gap.a * scale}px; width:{(gap.b - gap.a) * scale}px"></i>{/if}
+          {#each itemsOn(r.kind, r.track) as c (c.id)}
+            {#if inSight(c)}{@render piece(r.kind, c, r.h, false)}{/if}
+          {/each}
+          {#each hits as h (`${h.id}${h.a}`)}
+            {#if h.kind === r.kind && h.track === r.track}<i class="hit" style="left:{HEAD + h.a * scale}px; width:{Math.max(2, (h.b - h.a) * scale)}px"></i>{/if}
+          {/each}
+        {/if}
+        {#if after}
+          {#each ghostsOn(r.kind, r.track) as c (c.id)}
+            {#if inSight(c)}{@render piece(r.kind, c, r.h, true)}{/if}
+          {/each}
+        {/if}
+      </div>
+      <!-- The names stay put; they're no part of the track. -->
+      <div class="name" class:fresh={r.fresh} style="top:{r.y}px; height:{r.h}px; left:{scrollX}px" oncontextmenu={(e) => { if (!r.fresh) onmenu(e, { kind: r.kind, track: r.track }, -1); }}>
+        {#if track}
+          <span>{r.kind === "video" ? "V" : "A"}{r.track + 1}</span>
+          <button onclick={() => ontrack(track.id, !track.off)} aria-pressed={!!track.off} title={r.kind === "video" ? (track.off ? "Show this track again" : "Hide this track") : track.off ? "Hear this track again" : "Silence this track"} aria-label={r.kind === "video" ? "Hide this track" : "Silence this track"}>
+            {#if r.kind === "video"}
+              <svg viewBox="0 0 24 24">{#if track.off}<path d="M4 4l16 16M9.9 5.2A10 10 0 0 1 21 12a13 13 0 0 1-2.6 3.3M6.3 7.2A13 13 0 0 0 3 12c1.8 3.7 5 6 9 6 1.2 0 2.3-.2 3.3-.6" />{:else}<path d="M3 12c1.8-3.7 5-6 9-6s7.2 2.3 9 6c-1.8 3.7-5 6-9 6s-7.2-2.3-9-6z" /><circle cx="12" cy="12" r="2.6" />{/if}</svg>
+            {:else}
+              <svg viewBox="0 0 24 24"><path d="M11 5 6.5 9H3v6h3.5L11 19z" />{#if track.off}<path d="m16 9.5 5 5M21 9.5l-5 5" />{:else}<path d="M15 9.5a4 4 0 0 1 0 5M17.8 7a8 8 0 0 1 0 10" />{/if}</svg>
+            {/if}
+          </button>
+        {/if}
+      </div>
+    {/each}
+
+    {#if edit.markIn != null}<i class="shade" style="left:{HEAD}px; width:{edit.markIn * scale}px"></i>{/if}
+    {#if edit.markOut != null}<i class="shade" style="left:{HEAD + edit.markOut * scale}px; right:0"></i>{/if}
+    {#if !empty}<div class="head" style="transform:translateX({HEAD + t * scale}px)" aria-hidden="true"></div>{/if}
+    {#if blade != null}<div class="blade" style="left:{HEAD + blade * scale}px" aria-hidden="true"></div>{/if}
     {#if guide != null}<div class="guide" style="left:{HEAD + guide * scale}px" aria-hidden="true"></div>{/if}
+    {#if makesRoom && (plan || landing)}
+      <div class="room" style="left:{HEAD + lands * scale}px" aria-hidden="true"></div>
+    {/if}
+    {#if landing && !landing.next}
+      {@const r = rowOf(landing.at.kind, landing.at.track)}
+      <!-- From Explorer nobody knows how long it is until it's dropped. -->
+      <i class="somewhere" style="left:{HEAD + landing.at.t * scale}px; top:{r.y}px; height:{r.h}px"></i>
+    {/if}
+    {#if box?.live}
+      <i class="box" style="left:{HEAD + Math.min(box.t0, box.t1) * scale}px; width:{Math.abs(box.t1 - box.t0) * scale}px; top:{Math.min(box.y0, box.y1)}px; height:{Math.abs(box.y1 - box.y0)}px"></i>
+    {/if}
   </div>
 </div>
+{#if said?.lines.length}
+  <div class="said" class:stop={said.stop} style="left:{said.x}px; top:{said.y}px" role="status">{#each said.lines as l, i (i)}<span>{l}</span>{/each}</div>
+{/if}
 
 <style>
   .view {
     position: relative;
     height: 100%;
     min-height: 0;
-    overflow-x: auto;
-    overflow-y: hidden;
+    /* Always there, or the tracks would change height when it comes and goes. */
+    overflow-x: scroll;
+    overflow-y: auto;
     background: var(--bg);
+    touch-action: none;
   }
-  /* clip: the last label on the ruler must not make it scroll. */
-  .canvas { position: relative; min-height: 100%; overflow: clip; user-select: none; }
+  .canvas { position: relative; overflow: clip; user-select: none; }
   .ruler {
-    position: relative;
-    height: 22px;
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    height: 24px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border-soft);
     color: var(--text-faint);
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
     cursor: ew-resize;
-    touch-action: none;
   }
-  .ruler span { position: absolute; top: 3px; padding-left: 5px; white-space: nowrap; pointer-events: none; }
+  .ruler span { position: absolute; top: 4px; padding-left: 5px; white-space: nowrap; pointer-events: none; }
   .ruler span::before { content: ""; position: absolute; left: 0; top: 2px; height: 14px; width: 1px; background: var(--border-strong); }
+  .corner { position: sticky; left: 0; display: block; z-index: 2; width: var(--head); height: 100%; background: var(--bg); border-right: 1px solid var(--border-soft); }
+  .knob { position: absolute; left: -6px; top: 5px; width: 13px; height: 14px; border-radius: 3px 3px 7px 7px; background: var(--text); pointer-events: none; }
+  .part { position: absolute; bottom: 0; height: 5px; border-radius: 2px; background: var(--star); pointer-events: none; }
+  .shade { position: absolute; z-index: 6; top: 24px; bottom: 0; background: color-mix(in srgb, var(--bg) 55%, transparent); pointer-events: none; }
 
-  .lane { position: relative; touch-action: none; }
-  .lane.cover { height: var(--cover-h); }
-  .lane.film { height: var(--clip-h); margin: 3px 0; background: color-mix(in srgb, var(--text) 4%, transparent); }
-  .lane.song { height: var(--song-h); }
-  .lane.hot { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .lane { position: absolute; left: 0; right: 0; }
+  .lane::before { content: ""; position: absolute; inset: 1px 0; background: color-mix(in srgb, var(--text) 3.5%, transparent); }
+  .lane.fresh::before { background: none; }
+  .lane.hot::before { background: color-mix(in srgb, var(--accent) 13%, transparent); }
+  .lane.off .piece { opacity: 0.35; }
   .name {
-    position: sticky;
-    left: 0;
-    z-index: 6;
-    display: grid;
-    place-items: center;
+    position: absolute;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     width: var(--head);
-    height: 100%;
+    padding: 0 3px 0 11px;
     background: var(--bg);
     border-right: 1px solid var(--border-soft);
-    color: var(--text-faint);
-    font-size: var(--fs-xs);
-  }
-  .invite {
-    position: absolute;
-    left: calc(var(--head) + 10px);
-    top: 50%;
-    transform: translateY(-50%);
-    max-width: calc(100% - var(--head) - 20px);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-faint);
-    font-size: var(--fs-sm);
-    pointer-events: none;
-  }
-  .add {
-    position: absolute;
-    left: calc(var(--head) + 6px);
-    top: 7px;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 27px;
-    padding: 0 11px 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px dashed var(--border-strong);
     color: var(--text-dim);
     font-size: var(--fs-sm);
+    font-variant-numeric: tabular-nums;
   }
-  .add:hover { color: var(--text); border-color: var(--accent); background: var(--bg-hover); }
-  .add svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+  .name:not(.fresh) { box-shadow: inset 0 1px 0 var(--border-soft); }
+  .name button { display: grid; place-items: center; width: 25px; height: 25px; border-radius: var(--radius-sm); color: var(--text-faint); }
+  .name button:hover { color: var(--text); background: var(--bg-hover); }
+  .name button[aria-pressed="true"] { color: var(--star); }
+  .name svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .invite { position: absolute; top: 50%; transform: translateY(-50%); color: var(--accent); font-size: var(--fs-xs); pointer-events: none; }
 
-  .clip, .tune {
+  .piece {
     position: absolute;
-    top: 0;
-    height: 100%;
+    top: 1px;
+    bottom: 1px;
     overflow: hidden;
-    border-radius: 6px;
+    border-radius: 5px;
     background: var(--bg-elev);
     cursor: grab;
-    touch-action: none;
+    /* A hairline between neighbours that touch. */
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35), inset -2px 0 0 var(--bg);
   }
-  /* A hairline between neighbours that touch. */
-  .clip { box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35); border-right: 2px solid var(--bg); transition: left 0.16s ease; }
-  .clip.still { transition: none; }
-  .lane.cover .clip, .tune { top: 3px; height: calc(100% - 6px); }
-  .clip.on::after, .tune.on::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border: 2px solid var(--select);
-    border-radius: 6px;
-    pointer-events: none;
-  }
-  .clip.carried { z-index: 9; opacity: 0.86; cursor: grabbing; box-shadow: var(--shadow); }
-  .clip.lifted { opacity: 0.35; }
-  .clip.past { opacity: 0.4; }
-  .clip.gone, .tune.gone { outline: 1px dashed var(--reject); outline-offset: -2px; }
-  .clip.gone .pics, .tune.gone .wave { opacity: 0.35; }
+  .piece.on::after { content: ""; position: absolute; inset: 0; border: 2px solid var(--select); border-radius: 5px; pointer-events: none; }
+  .piece.left { opacity: 0.3; }
+  .piece.ghost { z-index: 4; box-shadow: 0 3px 14px rgba(0, 0, 0, 0.4); pointer-events: none; }
+  .piece.gone { outline: 1px dashed var(--reject); outline-offset: -2px; }
+  .piece.gone .pics, .piece.gone .wave { opacity: 0.35; }
+  .razor .piece { cursor: crosshair; }
+  .view[data-mode="move"], .view[data-mode="move"] * { cursor: grabbing !important; }
+  .view[data-mode="in"], .view[data-mode="in"] *, .view[data-mode="out"], .view[data-mode="out"] * { cursor: ew-resize !important; }
+  .view[data-mode="slip"], .view[data-mode="slip"] * { cursor: ew-resize !important; }
   .pics { position: absolute; inset: 0; background-size: auto 100%; background-repeat: repeat-x; }
   .pics i { position: absolute; top: 0; bottom: 0; background-repeat: no-repeat; }
+
+  .piece.audio { background: color-mix(in srgb, var(--accent) 20%, var(--bg-elev)); }
+  .wave { position: absolute; left: 0; top: 0; }
+  .wave path { fill: color-mix(in srgb, var(--accent) 62%, transparent); }
+  /* The part after the last picture isn't in the film. */
+  .piece.audio::before { content: ""; position: absolute; z-index: 1; top: 0; bottom: 0; right: 0; width: min(100%, var(--out)); background: color-mix(in srgb, var(--bg) 70%, transparent); pointer-events: none; }
+
   /* On pictures: always light on dark, whatever the scheme. */
-  .tag, .clip .file {
+  .tag, .file {
     position: absolute;
-    left: 9px;
+    left: 7px;
+    z-index: 2;
+    max-width: calc(100% - 14px);
     padding: 1px 6px;
     border-radius: 4px;
     background: rgba(0, 0, 0, 0.62);
     color: #fff;
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     pointer-events: none;
   }
-  .tag { bottom: 5px; display: inline-flex; align-items: center; gap: 4px; }
-  .lane.cover .tag { bottom: 50%; transform: translateY(50%); }
-  .tag svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-  .tag b { color: #ffd27a; font-weight: var(--fw-semibold); }
-  .lost { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 2px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.7); color: #fff; font-size: var(--fs-sm); white-space: nowrap; pointer-events: none; }
-  .clip .file { top: 5px; max-width: calc(100% - 18px); overflow: hidden; text-overflow: ellipsis; }
-  .edge { position: absolute; top: 0; bottom: 0; width: 9px; z-index: 2; cursor: ew-resize; touch-action: none; }
+  .tag { bottom: 4px; }
+  .file { top: 4px; }
+  .audio .tag, .audio .file { background: none; padding: 0; left: 9px; color: var(--text); text-shadow: 0 0 3px var(--bg-elev), 0 0 3px var(--bg-elev); }
+  .audio .tag { bottom: 2px; color: var(--text-dim); }
+  .audio .file { top: 2px; }
+  .tag b { margin-left: 4px; color: #ffd27a; font-weight: var(--fw-semibold); }
+  .lost { position: absolute; z-index: 2; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 2px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.7); color: #fff; font-size: var(--fs-sm); white-space: nowrap; pointer-events: none; }
+  .slip { position: absolute; z-index: 5; right: calc(var(--edge) + 3px); top: 4px; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--reject); color: #1a0505; font-size: var(--fs-xs); font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; cursor: pointer; }
+
+  .edge { position: absolute; z-index: 3; top: 0; bottom: 0; width: var(--edge); cursor: ew-resize; }
   .edge.l { left: 0; }
   .edge.r { right: 0; }
-  .edge::after { content: ""; position: absolute; top: 50%; left: 3px; width: 3px; height: 18px; max-height: 60%; transform: translateY(-50%); border-radius: 2px; background: #fff; box-shadow: 0 0 2px rgba(0, 0, 0, 0.7); opacity: 0; }
-  .clip:hover .edge::after, .clip.on .edge::after, .tune:hover .edge::after, .tune.on .edge::after { opacity: 0.92; }
+  .edge::after { content: ""; position: absolute; top: 50%; left: 50%; width: 3px; height: 20px; max-height: 60%; transform: translate(-50%, -50%); border-radius: 2px; background: #fff; box-shadow: 0 0 2px rgba(0, 0, 0, 0.7); opacity: 0; }
+  .piece:hover .edge::after { opacity: 0.55; }
+  .edge:hover::after { opacity: 1 !important; width: 4px; }
+  .razor .edge { pointer-events: none; }
+  .busy .edge::after { opacity: 0 !important; }
 
-  .tune { background: color-mix(in srgb, var(--accent) 20%, var(--bg-elev)); color: var(--text); }
-  .tune .wave { position: absolute; inset: 0 auto 0 0; }
-  .tune .wave path { fill: color-mix(in srgb, var(--accent) 62%, transparent); }
-  .tune .file { position: absolute; left: 10px; top: 3px; max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); text-shadow: 0 0 3px var(--bg-elev), 0 0 3px var(--bg-elev); pointer-events: none; }
-  /* The part after the last clip isn't heard. */
-  .tune::before { content: ""; position: absolute; z-index: 1; top: 0; bottom: 0; right: 0; width: var(--out); background: color-mix(in srgb, var(--bg) 72%, transparent); pointer-events: none; }
-
-  .ghost { position: absolute; top: 3px; bottom: 3px; z-index: 7; border-radius: 6px; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 26%, transparent); pointer-events: none; }
-  .cut { position: absolute; z-index: 10; top: -4px; bottom: -4px; width: 4px; margin-left: -3px; border-radius: 2px; background: var(--accent); pointer-events: none; }
-  .head { position: absolute; z-index: 5; left: 0; top: 0; bottom: 0; width: 0; pointer-events: none; will-change: transform; }
-  .head::before { content: ""; position: absolute; left: -1px; top: 8px; bottom: 0; width: 2px; background: var(--text); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 60%, transparent); }
-  .head i { position: absolute; left: -6px; top: 3px; width: 12px; height: 13px; border-radius: 3px 3px 6px 6px; background: var(--text); }
-  .guide { position: absolute; z-index: 8; top: 0; bottom: 0; width: 1px; background: var(--star); pointer-events: none; }
-  @media (prefers-reduced-motion: reduce) { .clip { transition: none; } }
+  /* What a drop would cut away. */
+  .hit {
+    position: absolute;
+    z-index: 5;
+    top: 1px;
+    bottom: 1px;
+    border-radius: 3px;
+    border: 1px solid var(--reject);
+    background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--reject) 62%, transparent) 0 5px, rgba(0, 0, 0, 0.45) 5px 10px);
+    pointer-events: none;
+  }
+  .gap { position: absolute; top: 1px; bottom: 1px; border: 1px dashed var(--select); border-radius: 4px; background: color-mix(in srgb, var(--select) 12%, transparent); pointer-events: none; }
+  .somewhere { position: absolute; z-index: 7; width: 90px; border-left: 3px solid var(--accent); background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 34%, transparent), transparent); pointer-events: none; }
+  .box { position: absolute; z-index: 9; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); pointer-events: none; }
+  .head { position: absolute; z-index: 8; left: 0; top: 0; bottom: 0; width: 0; pointer-events: none; will-change: transform; }
+  .head::before { content: ""; position: absolute; left: -1px; top: 12px; bottom: 0; width: 2px; background: var(--text); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 60%, transparent); }
+  .guide, .blade, .room { position: absolute; z-index: 9; top: 24px; bottom: 0; width: 1px; pointer-events: none; }
+  .guide { background: var(--star); box-shadow: 0 0 0 0.5px var(--star); }
+  .blade { background: var(--text); }
+  .room { width: 3px; margin-left: -2px; border-radius: 2px; background: var(--accent); }
+  .said {
+    position: fixed;
+    z-index: 90;
+    transform: translate(14px, -100%) translateY(-12px);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    background: rgba(18, 20, 24, 0.92);
+    color: #f4f5f7;
+    font-size: var(--fs-sm);
+    font-variant-numeric: tabular-nums;
+    white-space: pre;
+    pointer-events: none;
+  }
+  .said span + span { color: #c9ccd3; }
+  .said.stop span:last-child { color: #ffb4a8; }
 </style>

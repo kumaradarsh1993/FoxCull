@@ -6,12 +6,14 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { api } from "$lib/api";
   import type { ClipRef, EditExportRequest, EditInbox, ExportEnded, ExportNow } from "$lib/types";
-  import type { Pieces } from "$lib/edit/model";
+  import { clipsOf, isEmpty, type Pieces } from "$lib/edit/model";
+  import { chordOf, keyOf, keymap, KEYS, type KeyId } from "$lib/edit/keys";
   import { baseName, learn, type Plan } from "$lib/edit/export";
   import { filmName, firstPath, newFilm, pack, unpack, type Film } from "$lib/edit/film-file";
   import { DO_LABEL, clipsFromDrop, films, hearFilm, isClipDrag, tellFilm, type FilmDo, type FilmHead } from "$lib/edit/films";
-  import { MOD } from "$lib/platform";
+  import { isMac } from "$lib/platform";
   import EditStudio, { type AddResult } from "./EditStudio.svelte";
+  import type { DropPlace } from "./edit/EditTimeline.svelte";
   import FilmShelf from "./edit/FilmShelf.svelte";
 
   let studio = $state<ReturnType<typeof EditStudio> | null>(null);
@@ -30,6 +32,7 @@
     // Information fades. What the owner should act on stays until closed, and so
     // does a finished film: it may have taken an hour.
     if (!o.warn && !o.stay) setTimeout(() => dismiss(id), actions.length ? 15000 : 6000);
+    return id;
   }
   const dismiss = (id: number) => (notices = notices.filter((n) => n.id !== id));
 
@@ -44,12 +47,17 @@
   // seconds later. A close can come sooner than that: the last thing the page
   // does is leave the film in local storage, and the next start files it.
   const LEFT = "foxcull-film-left";
-  let kept = ""; // the text of its file
+  let kept = ""; // the text on its way to its file
+  let saved = ""; // the text that is in it
   let onDisk = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let due = 0;
   let line: Promise<void> = Promise.resolve();
-  let warned = false;
+  /** A save that fails is tried again quietly for a few seconds (the disk is
+   *  busy, a virus scanner has the file), like the marks in the library
+   *  (saves.svelte.ts). Then one notice says why, until it is saved. */
+  const PAUSES = [300, 700, 1500, 2500];
+  let trouble = 0;
   function keepIn(ms: number) {
     const at = Date.now() + ms;
     if (timer && due <= at) return;
@@ -61,7 +69,7 @@
     if (!film || !studio) return null;
     const s = studio.snapshot();
     // An empty film nobody named isn't worth a place in the list.
-    if (!onDisk && !meta.named && !s.edit.clips.length && !s.edit.songs.length) return null;
+    if (!onDisk && !meta.named && isEmpty(s.edit)) return null;
     return pack({ ...$state.snapshot(meta), ...s });
   }
   function keep(): Promise<void> {
@@ -74,19 +82,32 @@
     kept = json;
     onDisk = true;
     line = line.then(async () => {
-      try {
-        await films.save(id, json);
-        warned = false;
-        localStorage.removeItem(LEFT); // it was for a page that never got this far
-        if (first && first !== pictured) {
-          pictured = first;
-          await films.picture(id, first);
+      for (let i = 0; ; i++) {
+        try {
+          await films.save(id, json);
+          break;
+        } catch (e) {
+          // A newer one is waiting behind this: that is the one to save.
+          if (i < PAUSES.length && meta.id === id && kept === json) {
+            await new Promise((r) => setTimeout(r, PAUSES[i]));
+            continue;
+          }
+          if (meta.id !== id || kept !== json) return;
+          kept = "";
+          if (!notices.some((n) => n.id === trouble)) trouble = notify(`This film can't be saved right now: ${e}. It stays open, and FoxCull keeps trying.`, { warn: true, action: { label: "Try again", run: () => void keep() } });
+          keepIn(10_000);
+          return;
         }
-      } catch (e) {
-        if (meta.id === id) kept = "";
-        if (!warned) notify(`This film can't be saved right now: ${e}. It stays open; FoxCull keeps trying.`, { warn: true });
-        warned = true;
-        keepIn(10_000);
+      }
+      if (meta.id === id) saved = json;
+      if (trouble) {
+        dismiss(trouble);
+        trouble = 0;
+      }
+      localStorage.removeItem(LEFT); // it was for a page that never got this far
+      if (first && first !== pictured) {
+        pictured = first;
+        await films.picture(id, first);
       }
     });
     return line;
@@ -94,7 +115,7 @@
   let pictured = "";
   function leave() {
     const json = text();
-    if (json != null && json !== kept) {
+    if (json != null && json !== saved) {
       try {
         localStorage.setItem(LEFT, JSON.stringify({ id: meta.id, json }));
       } catch {
@@ -132,12 +153,13 @@
     clearTimeout(telling);
     if (!film || !studio) return tellFilm("main", "film-now", null);
     const { edit } = studio.snapshot();
-    tellFilm("main", "film-now", { id: meta.id, name: meta.name, clips: edit.clips.length, paths: [...new Set([...edit.clips, ...edit.covers].map((c) => c.path))] });
+    tellFilm("main", "film-now", { id: meta.id, name: meta.name, clips: clipsOf(edit).length, paths: [...new Set(clipsOf(edit).map((c) => c.path))] });
   }
 
   async function mount(f: Film, had: boolean) {
     meta = { id: f.id, name: f.name, named: f.named, created: f.created, edited: f.edited };
     kept = "";
+    saved = "";
     onDisk = had;
     pictured = had ? firstPath(f.edit) : "";
     adds.clear();
@@ -161,19 +183,22 @@
     await mount({ ...f, id }, true);
     return true;
   }
-  /** Keep the open film and put it away. */
-  async function putAway() {
-    if (!film) return;
+  /** Keep the open film and put it away. False: it can't be saved, so it stays. */
+  async function putAway(): Promise<boolean> {
+    if (!film) return true;
     const { id, named } = meta;
-    const nothing = studio && !studio.snapshot().edit.clips.length && !studio.snapshot().edit.songs.length && !named;
+    const nothing = studio && isEmpty(studio.snapshot().edit) && !named;
     await keep();
+    const now = text();
+    if (now != null && now !== saved && kept !== saved) return false;
     film = null;
     if (nothing && onDisk) await films.delete(id).catch(() => {});
     await films.setOpen(null);
     announce();
+    return true;
   }
   async function toShelf() {
-    await putAway();
+    if (!(await putAway())) return;
     await refresh();
     phase = "shelf";
     document.title = "FoxCull Edit";
@@ -181,7 +206,7 @@
   const refresh = async () => (shelf = (await films.list().catch(() => ({ films: [] as FilmHead[] }))).films);
 
   async function startFilm(): Promise<void> {
-    await putAway();
+    if (!(await putAway())) throw new Error("the open film can't be saved, so it stays open");
     await refresh();
     await mount(newFilm(), false);
   }
@@ -207,7 +232,7 @@
     try {
       const raw = OLD.map((k) => localStorage.getItem(k)).find((x) => x);
       const f = raw ? unpack(JSON.parse(raw)) : null;
-      if (!f || (!f.edit.clips.length && !f.edit.songs.length)) return null;
+      if (!f || isEmpty(f.edit)) return null;
       const path = firstPath(f.edit);
       f.name = filmName(path, (await films.files([path]))[0]?.mtime ?? null, taken);
       await films.save(f.id, pack(f));
@@ -245,6 +270,7 @@
       const what = [res.clips && count(res.clips, "clip"), res.photos && count(res.photos, "photo"), res.songs && count(res.songs, "song")].filter(Boolean).join(" and ");
       const parts = res.segments > res.clips ? `, as the ${res.segments} parts marked in the library` : "";
       said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
+      if (res.covered) said.push(`${res.clips + res.photos > 1 ? "They cover" : "It covers"} ${res.covered}. Hold Ctrl while dropping to move the rest aside instead.`);
       can.push("undo");
       if (o.other) can.push("new");
     }
@@ -281,7 +307,7 @@
   }
 
   let taking: Promise<void> = Promise.resolve();
-  const drainInbox = (opening = false) => (taking = taking.then(() => drain(opening)).catch((e) => notify(`Couldn't bring those in: ${e}`, { warn: true })));
+  const drainInbox = (opening = false) => (taking = taking.then(() => drain(opening)).catch((e) => void notify(`Couldn't bring those in: ${e}`, { warn: true })));
   /** `opening`: the window came up for them, so the owner is here now. */
   async function drain(opening = false) {
     const items = await api.takeToolInbox<EditInbox>("edit").catch(() => [] as EditInbox[]);
@@ -293,7 +319,8 @@
     }
   }
 
-  async function paste() {
+  /** `at`: where a menu was opened; else the playhead. */
+  async function paste(at?: DropPlace, aside = false) {
     // Whatever was copied last: in Explorer, in the library, or in here.
     const copied = await films.copied();
     let refs: ClipRef[] = [];
@@ -304,16 +331,19 @@
       const had = await api.stashGet<ClipRef[] | { pieces: Pieces }>("clips");
       if (had && !Array.isArray(had)) {
         if (!film) await startFilm();
-        studio?.pastePieces(had.pieces);
+        if (studio) studio.pastePieces(had.pieces, at ?? studio.pastePlace(aside));
         nameIt();
         return;
       }
       refs = had ?? [];
     }
-    if (!refs.length) return notify(`Nothing copied yet. Select videos or photos in the library and press ${MOD}C, then paste here.`);
+    if (!refs.length) return notify(`Nothing copied yet. Select videos or photos in the library and press ${keyOf("copy", isMac)}, then paste here.`);
     if (!film) await startFilm();
     if (!studio) return;
-    await report(await studio.addClips(refs, studio.pastePlace()), { refs, pasted: true });
+    const res = await studio.addClips(refs, at ?? studio.pastePlace(aside));
+    // The next paste goes after this one.
+    if (res.end) studio.seek(res.end);
+    await report(res, { refs, pasted: true });
   }
 
   // A drop anywhere but on the timeline adds at the end. Drops on the timeline
@@ -331,12 +361,19 @@
     dropHot = false;
     if (!isClipDrag(e)) return;
     e.preventDefault();
-    const refs = await clipsFromDrop(e);
-    if (!film) await startFilm();
-    await add(refs, { again: true });
+    try {
+      const refs = await clipsFromDrop(e);
+      if (!film) await startFilm();
+      await add(refs, { again: true });
+    } catch (why) {
+      notify((why as Error).message, { warn: true });
+    }
   }
 
   // ── keyboard ──────────────────────────────────────────────────────────────
+  // Which key does what is in one table: src/lib/edit/keys.ts.
+  const MAP: Map<string, KeyId> = keymap();
+  const HELD = new Set<KeyId>(KEYS.filter((k) => k.held).map((k) => k.id));
   const osWindow = async () => (await import("@tauri-apps/api/window").catch(() => null))?.getCurrentWindow() ?? null;
   async function wholeScreen(on: boolean) {
     studio?.setFull(on);
@@ -350,7 +387,6 @@
     const kind = el?.tagName === "INPUT" ? (el as HTMLInputElement).type : "";
     if (el?.tagName === "TEXTAREA" || el?.tagName === "SELECT" || (kind && kind !== "range" && kind !== "checkbox")) return;
     if (kind === "range" && e.key.startsWith("Arrow")) return;
-    const k = e.key.toLowerCase();
     // Back and forth between the two windows, from either.
     if (e.ctrlKey && e.key === "Tab") {
       e.preventDefault();
@@ -358,49 +394,25 @@
       else void toLibrary();
       return;
     }
+    const id = MAP.get(chordOf(e));
     if (!studio) {
-      if ((e.ctrlKey || e.metaKey) && k === "v" && phase === "shelf") {
+      if (id === "paste" && phase === "shelf") {
         e.preventDefault();
         await paste();
       }
       return;
     }
-    const s = studio;
-    const run: (() => unknown) | null =
-      e.ctrlKey || e.metaKey
-        ? k === "z" ? (e.shiftKey ? s.redo : s.undo)
-        : k === "y" ? s.redo
-        : k === "c" ? () => s.copySelected()
-        : k === "x" ? () => s.copySelected(true)
-        : k === "v" ? paste
-        : k === "d" ? s.duplicateSelected
-        : k === "a" ? s.selectAll
-        : k === "e" ? s.openExport
-        : null
-        : e.altKey ? null
-        : e.key === " " ? s.togglePlay
-        : e.key === "Delete" || e.key === "Backspace" ? s.deleteSelected
-        : k === "c" ? s.cutHere
-        : e.key === "[" ? () => s.trimHere("in")
-        : e.key === "]" ? () => s.trimHere("out")
-        : e.key === "," || e.key === "<" ? () => s.seekBy(-5)
-        : e.key === "." || e.key === ">" ? () => s.seekBy(5)
-        : e.key === "ArrowLeft" ? () => (e.shiftKey ? s.seekBy(-1) : s.stepFrame(-1))
-        : e.key === "ArrowRight" ? () => (e.shiftKey ? s.seekBy(1) : s.stepFrame(1))
-        : e.key === "ArrowUp" ? () => s.toCut(-1)
-        : e.key === "ArrowDown" ? () => s.toCut(1)
-        : e.key === "Home" ? () => s.goToEdge(false)
-        : e.key === "End" ? () => s.goToEdge(true)
-        : k === "f" ? () => wholeScreen(!s.isFull())
-        : null;
-    if (run) {
+    if (id) {
       e.preventDefault();
-      await run();
+      if (e.repeat && !HELD.has(id)) return;
+      if (id === "paste" || id === "pasteAside") await paste(undefined, id === "pasteAside");
+      else if (id === "full") await wholeScreen(!studio.isFull());
+      else studio.act(id);
       return;
     }
     if (e.key === "Escape") {
-      if (s.isFull()) await wholeScreen(false);
-      else s.escape();
+      if (studio.isFull()) await wholeScreen(false);
+      else studio.escape();
     }
   }
 
@@ -502,7 +514,7 @@
         onlibrary={(p) => void toLibrary(p)}
         onsidebyside={sideBySide}
         onadded={(r) => void report(r)}
-        onpaste={() => void paste()}
+        onpaste={(at) => void paste(at)}
         oncopied={(pieces) => void api.stashSet("clips", { pieces })}
         note={notify}
       />

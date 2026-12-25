@@ -38,6 +38,8 @@ export const films = {
   files: (paths: string[]) => invoke<({ size: number; mtime: number } | null)[]>("film_files", { paths }).catch(() => paths.map(() => null)),
   /** Where these went, if a catalog on a connected drive knows. */
   find: (lost: { path: string; size: number }[]) => invoke<(string | null)[]>("film_find", { lost }).catch(() => lost.map(() => null)),
+  /** How loud it is along the way, 0..100, `wave_rate` times a second. */
+  wave: (path: string) => invoke<{ wave: number[]; wave_rate: number }>("clip_wave", { path }),
   /** Files copied in Explorer since the last copy in FoxCull. */
   copied: () => invoke<(Omit<ClipRef, "ranges"> & { kind: ClipRef["kind"] })[]>("copied_files").catch(() => []),
   /** Point at a file that went missing. */
@@ -105,18 +107,48 @@ export function ago(ms: number, now = Date.now()): string {
 }
 export const runtime = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
-// ── a drag from the library ────────────────────────────────────────────────
+// ── a drag from the library, or from Explorer ──────────────────────────────
 
+const fromOutside = (dt: DataTransfer | null) => !!dt && Array.from(dt.types).includes("Files") && !Array.from(dt.types).some((t) => t.startsWith("application/x-foxcull"));
 /** Is this a drag of clips? Only the types can be read before the drop. */
 export function isClipDrag(e: DragEvent): boolean {
   const types = Array.from(e.dataTransfer?.types ?? []);
-  return types.includes("application/x-foxcull-clips") || types.includes("application/x-foxcull-paths") || types.includes("text/plain");
+  return types.includes("application/x-foxcull-clips") || types.includes("application/x-foxcull-paths") || types.includes("text/plain") || types.includes("Files");
 }
+/** What a drag over the window carries, while it's still in the air: what the
+ *  library parked when it began. null = from Explorer, which doesn't say. */
+export async function clipsDragged(e: DragEvent): Promise<ClipRef[] | null> {
+  return fromOutside(e.dataTransfer) ? null : await api.stashGet<ClipRef[]>("drag").catch(() => null);
+}
+
+// A page isn't told where a dropped file is. WebView2 tells the program, given
+// the file objects (backend: film_drops.rs).
+type Webview = { postMessageWithAdditionalObjects?: (message: unknown, objects: ArrayLike<unknown>) => void };
+let drops = 0;
+const waiting = new Map<number, (files: ClipRef[]) => void>();
+let hearing: Promise<UnlistenFn> | null = null;
+async function fromExplorer(files: File[]): Promise<ClipRef[]> {
+  const webview = (window as unknown as { chrome?: { webview?: Webview } }).chrome?.webview;
+  if (!webview?.postMessageWithAdditionalObjects) throw new Error("Files can't be dropped here on this computer. Copy them there and paste them here.");
+  hearing ??= listen<{ n: number; files: Omit<ClipRef, "ranges">[] }>("explorer-drop", (e) => waiting.get(e.payload.n)?.(e.payload.files.map((f) => ({ ...f, ranges: [] }))));
+  await hearing;
+  const n = ++drops;
+  const got = await new Promise<ClipRef[]>((done, fail) => {
+    const late = setTimeout(() => fail(new Error("Those files didn't arrive. Copy them in Explorer and paste them here.")), 8000);
+    waiting.set(n, (list) => (clearTimeout(late), done(list)));
+    webview.postMessageWithAdditionalObjects!({ foxcullDrop: n }, files);
+  }).finally(() => waiting.delete(n));
+  if (!got.length) throw new Error("Folders can't be dropped here. Open the folder and drag the clips in it.");
+  const ranges = await api.videoRanges(got.filter((c) => c.kind === "video").map((c) => c.path)).catch(() => ({}) as Record<string, ClipRef["ranges"]>);
+  return got.map((c) => ({ ...c, ranges: ranges[c.path] ?? [] }));
+}
+
 /** The clips a drop carries: the library's own list, else its paths, else the
  *  drag it parked in the backend (another window's drag can arrive with only
  *  plain text, depending on the webview). */
 export async function clipsFromDrop(e: DragEvent): Promise<ClipRef[]> {
   const dt = e.dataTransfer;
+  if (fromOutside(dt)) return fromExplorer(Array.from(dt!.files));
   const raw = dt?.getData("application/x-foxcull-clips");
   if (raw) {
     try {

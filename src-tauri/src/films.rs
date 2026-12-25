@@ -476,6 +476,24 @@ mod tests {
     }
 
     #[test]
+    fn the_older_form_of_a_film_stays() {
+        let d = scratch("form");
+        let newer = |name: &str| film(name, &[]).replace("\"v\":3", "\"v\":4");
+        write(&d, "abc", &film("old", &[])).unwrap();
+        assert!(!d.join("abc.v3").exists());
+        write(&d, "abc", &newer("new")).unwrap();
+        write(&d, "abc", &newer("newest")).unwrap();
+        assert_eq!(parse(&d.join("abc.v3")).unwrap()["name"], "old");
+        assert_eq!(ids(&d), ["abc"]);
+        // It goes and comes back with its film.
+        shift(&d, &d.join("deleted"), "abc").unwrap();
+        assert!(!d.join("abc.v3").exists());
+        shift(&d.join("deleted"), &d, "abc").unwrap();
+        assert_eq!(parse(&d.join("abc.v3")).unwrap()["name"], "old");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn a_film_follows_its_files() {
         let mut v: Value = serde_json::from_str(&film("x", &["Y:/Trip/A.MP4", "Y:/Trip/b.mp4"])).unwrap();
         assert!(follow(&mut v, &[(if cfg!(windows) { "Y:\\Trip\\a.mp4" } else { "Y:/Trip/A.MP4" }.into(), "Y:\\Keep\\a (1).mp4".into())]));

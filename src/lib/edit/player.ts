@@ -1,32 +1,52 @@
-// Plays the film: every clip, cover and song of an edit, as one thing.
+// Plays the film: every picture and every sound of an edit, as one thing. It
+// reads the same two lists as the export, `pictures()` and `voices()`.
 //
-// Four <video> elements take turns. The clip on the main line holds one, a
-// cover over it another, and whatever comes next is loaded early and parked on
-// its first frame, so a cut is a change of which element is visible and nothing
-// has to load at that moment. The clip on the main line is the clock (its sound
-// must not be touched while it runs); covers and songs are nudged to follow it.
+// The computer's clock is the clock. Four <video> elements take turns: only the
+// picture on top is decoded, and what comes next is loaded early and already
+// running, unseen, when its cut comes. They are kept in step by running a little
+// faster or slower, never by a jump you'd see; when a picture can't keep up or
+// isn't there yet, the clock waits for it.
 //
-// A photo needs no element: its picture is a file the page shows by itself, and
-// while one is the clip on the main line, the computer's clock is the clock.
-import { clipAt, filmLength, placeClips, placeCovers, placeSongs, type Clip, type Edit, type Placed, type Song } from "./model";
+// A sound that lies whole under its own picture comes out of that picture's
+// element, so nothing extra is loaded and it can't slip. Every other one (a
+// song, a clip whose picture is covered, a sound pulled further than its
+// picture) has an <audio> element while it is near. All of them go through one
+// mixer and `static/limiter.js`, which does what the export's limiter does.
+//
+// A photo needs no element: the page shows its picture by itself.
+import { extent, filmLength, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
 
-type Slot = {
-  v: HTMLVideoElement;
-  /** The clip or cover this element holds, and the file it has loaded. */
-  id: string | null;
+/** A stretch of the film, and the one it goes on from in the same file. */
+type Part = Picture & { key: string; run: number };
+/** One media element, and where it was told to go. */
+type Deck = {
+  v: HTMLMediaElement;
   src: string;
   /** Seek waiting for the file's header, or for the seek before it. */
   want: number | null;
+  gain: GainNode | null;
+  loud: number;
+};
+type Slot = Deck & {
+  v: HTMLVideoElement;
+  /** The part it holds: which stretch, of which file. */
+  key: string | null;
+  path: string;
+  clip: Clip | null;
   /** It has shown a frame of this file, so there is something to look at. */
   lit: boolean;
   used: number;
 };
+/** Sounds of one file that lie at the same distance from the film's start: one
+ *  element plays them all. */
+type Tune = { key: string; path: string; offset: number; voices: Voice[] };
 
 export type PlayerEvents = {
   time: (t: number) => void;
-  playing: (on: boolean) => void;
-  /** Which element to show and what it holds (-1 = nothing to show, PHOTO = the
-   *  clip is a photo). */
+  /** `rate`: 1 as filmed, 2 twice as fast, -1 backwards. */
+  playing: (on: boolean, rate: number) => void;
+  /** Which element to show and what it holds (-1 = black, PHOTO = the clip is a
+   *  photo). */
   show: (slot: number, clip: Clip | null) => void;
   /** The photos on screen now or soon, so their pictures are there in time. */
   photos: (clips: Clip[]) => void;
@@ -40,21 +60,28 @@ export type PlayerEvents = {
 
 /** Where a photo is shown: not in any of the elements. */
 export const PHOTO = 100;
-/** Load the next clip this long before its cut. */
+/** Load what comes next this long before its cut, */
 const AHEAD_S = 4;
-/** Covers and songs may be this far off before they are moved. */
-const DRIFT_S = 0.09;
+/** and have it running this long before. */
+const LEAD_S = 0.12;
+/** An element this far off is moved; nearer, it only runs faster or slower. */
+const FAR_S = 0.3;
+/** How the speeds of J and L go up. */
+const SPEEDS = [1, 2, 4, 8];
 
 export class Player {
   private slots: Slot[];
-  private songs = new Map<string, HTMLAudioElement>();
-  private clips: Placed<Clip>[] = [];
-  private covers: Placed<Clip>[] = [];
-  private tunes: Placed<Song>[] = [];
+  private tunes = new Map<string, Deck>();
+  private parts: Part[] = [];
+  /** What comes out of the picture's own element, by run. */
+  private own = new Map<number, Voice[]>();
+  private others: Tune[] = [];
   private film = 0;
-  private clipSound = 1;
+  private end = 0;
   private t = 0;
-  private on = false;
+  private rate = 0;
+  /** Where this run of playing ends: with the film, or with the last sound. */
+  private until = 0;
   private raf = 0;
   private turn = 0;
   private shown = -2;
@@ -64,29 +91,40 @@ export class Player {
   /** A frame shown instead of the film's: an edge being trimmed. */
   private peek: { clip: Clip; at: number } | null = null;
   private dead = false;
-  /** performance.now() at which the clock last moved. */
+  /** performance.now() at which the clock was last looked at. */
   private moved = 0;
+  /** Since when it has been waiting for a picture. */
+  private held = 0;
+  private lagging = false;
+  /** Just told to play: the clock starts with the picture. */
+  private starting: { at: number; from: number } | null = null;
   /** Pictures of the photos coming up, by address. */
   private pics = new Map<string, HTMLImageElement>();
   private near = "";
   private hidden: ReturnType<typeof setInterval> | undefined;
+  private quiet: ReturnType<typeof setTimeout> | undefined;
+  private ctx: AudioContext | null = null;
+  private mix: GainNode | null = null;
+  /** For looking at from outside: how playing went. */
+  readonly stats = { waits: 0, waited: 0, jumps: 0, worst: 0 };
 
   constructor(
     videos: HTMLVideoElement[],
     private url: (path: string) => string,
     private say: PlayerEvents,
   ) {
-    this.slots = videos.map((v) => ({ v, id: null, src: "", want: null, lit: false, used: 0 }));
+    this.mixer();
+    this.slots = videos.map((v) => ({ v, src: "", want: null, gain: null, loud: 0, key: null, path: "", clip: null, lit: false, used: 0 }));
     this.slots.forEach((s, i) => {
       const v = s.v;
       v.preload = "auto";
       v.playsInline = true;
+      this.plug(s);
       v.addEventListener("loadedmetadata", () => {
         this.say.size(i, v.videoWidth, v.videoHeight);
-        const path = this.pathOf(s);
         // Sound but no picture: the browser has no decoder for this one.
-        if (path && !v.videoWidth) this.say.unplayable(path);
-        if (path && Number.isFinite(v.duration) && v.duration > 0) this.say.length(path, v.duration);
+        if (s.path && !v.videoWidth) this.say.unplayable(s.path);
+        if (s.path && Number.isFinite(v.duration) && v.duration > 0) this.say.length(s.path, v.duration);
         this.apply(s);
         this.sync();
       });
@@ -98,12 +136,8 @@ export class Player {
       v.addEventListener("loadeddata", arrived);
       v.addEventListener("seeked", arrived);
       v.addEventListener("error", () => {
-        const path = this.pathOf(s);
-        if (path && v.error && v.error.code !== MediaError.MEDIA_ERR_ABORTED) this.say.unplayable(path);
+        if (s.path && v.error && v.error.code !== MediaError.MEDIA_ERR_ABORTED) this.say.unplayable(s.path);
       });
-      // Animation frames stop while the window is hidden; the film goes on.
-      v.addEventListener("timeupdate", () => this.on && document.hidden && this.tick());
-      v.addEventListener("ended", () => this.on && this.tick());
     });
   }
 
@@ -111,75 +145,186 @@ export class Player {
     return this.t;
   }
   get playing() {
-    return this.on;
+    return this.rate !== 0;
   }
+  get speed() {
+    return this.rate;
+  }
+
+  // ── the mixer ────────────────────────────────────────────────────────────
+
+  private mixer() {
+    try {
+      const ctx = new AudioContext();
+      const mix = ctx.createGain();
+      this.ctx = ctx;
+      this.mix = mix;
+      ctx.audioWorklet
+        .addModule("/limiter.js")
+        .then(() => {
+          if (this.dead) return;
+          const limiter = new AudioWorkletNode(ctx, "foxcull-limiter", { outputChannelCount: [2] });
+          mix.connect(limiter).connect(ctx.destination);
+        })
+        .catch(() => {
+          // Better a little squashed than crackling.
+          const c = ctx.createDynamicsCompressor();
+          c.threshold.value = -2;
+          c.ratio.value = 20;
+          c.attack.value = 0.002;
+          mix.connect(c).connect(ctx.destination);
+        });
+    } catch {
+      /* no sound on this computer: the film plays without */
+    }
+  }
+  private plug(d: Deck) {
+    // The files come from another address than the page: without this the mixer
+    // gets silence. It has to be there before the file is.
+    d.v.crossOrigin = "anonymous";
+    if (!this.ctx || !this.mix) return;
+    const gain = this.ctx.createGain();
+    gain.gain.value = 0;
+    this.ctx.createMediaElementSource(d.v).connect(gain).connect(this.mix);
+    d.gain = gain;
+  }
+  private level(d: Deck, v: number) {
+    if (Math.abs(d.loud - v) < 0.001) return;
+    d.loud = v;
+    // Over a few milliseconds, or every cut would click.
+    if (d.gain) d.gain.gain.setTargetAtTime(v, this.ctx!.currentTime, 0.004);
+    else d.v.volume = Math.min(1, v);
+  }
+  /** How loud these are at `t`. */
+  private loudness(list: Voice[] | undefined, t: number): number {
+    let sum = 0;
+    for (const v of list ?? []) {
+      const into = t - v.at;
+      const left = v.at + v.outS - v.inS - t;
+      if (into < -0.002 || left <= 0.002) continue;
+      sum += v.volume * (v.fadeIn > 0.01 ? Math.min(1, Math.max(0, into) / v.fadeIn) : 1) * (v.fadeOut > 0.01 ? Math.min(1, left / v.fadeOut) : 1);
+    }
+    return sum;
+  }
+
+  // ── what it plays ────────────────────────────────────────────────────────
 
   set(e: Edit) {
-    this.clips = placeClips(e);
-    this.covers = placeCovers(e);
-    this.tunes = placeSongs(e);
+    const nth = new Map<string, number>();
+    let run = -1;
+    let last: Part | null = null;
+    this.parts = pictures(e).map((p) => {
+      const id = p.clip?.id ?? "";
+      const n = nth.get(id) ?? 0;
+      nth.set(id, n + 1);
+      if (!last?.clip || !p.clip || last.clip.path !== p.clip.path || Math.abs(last.outS - p.inS) > 1e-3) run++;
+      return (last = { ...p, key: `${id}#${n}`, run });
+    });
     this.film = filmLength(e);
-    this.clipSound = e.clipSound;
-    for (const [id, a] of this.songs) {
-      if (!this.tunes.some((s) => s.item.id === id)) {
-        a.pause();
-        a.removeAttribute("src");
-        this.songs.delete(id);
-      }
+    this.end = extent(e);
+    // Which sounds come out of the picture's own element.
+    this.own.clear();
+    const runs = new Map<number, { path: string; offset: number; a: number; b: number }>();
+    for (const p of this.parts) {
+      if (!p.clip || p.clip.still) continue;
+      const r = runs.get(p.run);
+      if (r) r.b = p.end;
+      else runs.set(p.run, { path: p.clip.path, offset: p.start - p.inS, a: p.start, b: p.end });
     }
-    for (const s of this.tunes) {
-      const src = this.url(s.item.path);
-      let a = this.songs.get(s.item.id);
-      if (!a) {
-        a = new Audio();
-        a.preload = "auto";
-        this.songs.set(s.item.id, a);
+    const tunes = new Map<string, Tune>();
+    for (const v of voices(e, this.end)) {
+      const offset = v.at - v.inS;
+      const end = v.at + v.outS - v.inS;
+      const mine = [...runs].find(([, r]) => r.path === v.path && Math.abs(r.offset - offset) < 0.001 && v.at > r.a - 0.001 && end < r.b + 0.001);
+      if (mine) {
+        const had = this.own.get(mine[0]);
+        if (had) had.push(v);
+        else this.own.set(mine[0], [v]);
+        continue;
       }
-      if (a.dataset.src !== src) {
-        a.dataset.src = src;
-        a.src = src;
-      }
+      const key = `${offset.toFixed(3)} ${v.path}`;
+      const had = tunes.get(key);
+      if (had) had.voices.push(v);
+      else tunes.set(key, { key, path: v.path, offset, voices: [v] });
     }
-    if (this.t > this.film) this.setTime(this.film);
-    if (this.on && this.t >= this.film - 1e-3) this.pause();
+    this.others = [...tunes.values()];
+    for (const [key, d] of this.tunes) if (!tunes.has(key)) this.drop(key, d);
+    if (this.t > Math.max(this.film, this.end)) this.setTime(this.film);
+    if (this.rate) this.until = this.t < this.film - 1e-3 ? this.film : this.end;
+    if (this.rate > 0 && this.t >= this.until - 1e-3) this.pause();
     this.sync();
   }
+  private drop(key: string, d: Deck) {
+    d.v.pause();
+    d.v.removeAttribute("src");
+    d.v.load();
+    d.gain?.disconnect();
+    this.tunes.delete(key);
+  }
 
-  play() {
-    if (this.on || !this.clips.length) return;
+  private partAt(t: number): Part | null {
+    const p = this.parts.find((x) => t < x.end - 1e-4);
+    // At the very end its last picture stays; in the sound after it, black.
+    return p ?? (Math.abs(t - this.film) < 1e-3 ? (this.parts.at(-1) ?? null) : null);
+  }
+
+  play(rate = 1) {
+    if (!this.end) return;
+    if (this.rate === rate) return;
     this.peek = null;
-    if (this.t >= this.film - 0.02) this.setTime(0);
-    this.on = true;
+    if (rate > 0) {
+      if (this.t >= this.end - 0.02 || Math.abs(this.t - this.film) < 0.02) this.setTime(0);
+      this.until = this.t < this.film - 1e-3 ? this.film : this.end;
+    } else if (this.t <= 0.001) return;
+    const was = this.rate;
+    this.rate = rate;
     this.moved = performance.now();
-    this.say.playing(true);
+    this.held = 0;
+    this.lagging = false;
+    const s = this.slotOf(this.partAt(this.t));
+    this.starting = was || this.stepping ? null : { at: this.moved, from: s?.v.currentTime ?? 0 };
+    void this.ctx?.resume().catch(() => {});
+    this.say.playing(true, rate);
     this.sync();
+    if (was) return;
     this.loop();
-    // A photo has no "timeupdate" to carry it while the window is hidden.
+    // Animation frames stop while the window is hidden; the film goes on.
     clearInterval(this.hidden);
-    this.hidden = setInterval(() => document.hidden && this.on && this.tick(), 250);
+    this.hidden = setInterval(() => document.hidden && this.rate && this.tick(), 100);
+  }
+  /** J and L: each press goes faster; the other way starts again at once. */
+  shuttle(way: 1 | -1) {
+    const now = this.rate * way;
+    const next = now > 0 ? (SPEEDS[SPEEDS.indexOf(now) + 1] ?? SPEEDS[SPEEDS.length - 1]) : 1;
+    this.play(next * way);
   }
 
   pause() {
-    if (!this.on) return;
-    this.on = false;
+    if (!this.rate) return;
+    this.rate = 0;
     cancelAnimationFrame(this.raf);
     clearInterval(this.hidden);
     this.raf = 0;
-    this.say.playing(false);
+    this.starting = null;
+    this.say.playing(false, 0);
     this.sync();
+    // An open sound line keeps the computer from going to sleep.
+    clearTimeout(this.quiet);
+    this.quiet = setTimeout(() => !this.rate && void this.ctx?.suspend().catch(() => {}), 1500);
   }
 
   seek(t: number) {
     this.peek = null;
-    this.setTime(Math.max(0, Math.min(t, this.film)));
+    this.setTime(Math.max(0, Math.min(t, Math.max(this.film, this.end))));
     this.moved = performance.now();
+    if (this.rate > 0) this.until = this.t < this.film - 1e-3 ? this.film : this.end;
     this.sync(true);
   }
 
   /** Show one frame of a clip, wherever the film stands (null = the film). */
   look(at: { clip: Clip; at: number } | null) {
     this.peek = at;
-    if (at && this.on) this.pause();
+    if (at && this.rate) this.pause();
     this.sync(true);
   }
 
@@ -187,17 +332,15 @@ export class Player {
     this.dead = true;
     cancelAnimationFrame(this.raf);
     clearInterval(this.hidden);
+    clearTimeout(this.quiet);
     this.pics.clear();
     for (const s of this.slots) {
       s.v.pause();
       s.v.removeAttribute("src");
       s.v.load();
     }
-    for (const a of this.songs.values()) {
-      a.pause();
-      a.removeAttribute("src");
-    }
-    this.songs.clear();
+    for (const [key, d] of this.tunes) this.drop(key, d);
+    void this.ctx?.close().catch(() => {});
   }
 
   // ── the clock ────────────────────────────────────────────────────────────
@@ -207,52 +350,68 @@ export class Player {
     this.t = t;
     this.say.time(t);
   }
+  /** Too fast for the decoder, or backwards: one frame after another is looked
+   *  up instead of played. */
+  private get stepping() {
+    return this.rate < 0 || this.rate > 2;
+  }
 
   private loop() {
     this.raf = requestAnimationFrame(() => {
-      if (!this.on || this.dead) return;
+      if (!this.rate || this.dead) return;
       this.tick();
-      if (this.on) this.loop();
+      if (this.rate) this.loop();
     });
   }
 
   private tick() {
-    const main = clipAt(this.clips, this.t);
-    if (!main) return this.pause();
-    if (main.item.still) return this.tickPhoto(main);
-    const s = this.slots.find((x) => x.id === main.item.id);
-    if (!s || s.want != null || s.v.seeking || s.v.readyState < 2) {
+    const now = performance.now();
+    const dt = ((now - this.moved) / 1000) * this.rate;
+    this.moved = now;
+    if (this.waits(now)) {
+      if (!this.held) {
+        this.held = now;
+        this.stats.waits++;
+      }
       this.sync();
       return;
     }
-    const at = main.start + (s.v.currentTime - main.item.inS);
-    // The file can end before the clip does (a header a few ms too long): its
-    // last frame is the end of the clip.
-    if (s.v.ended || at >= main.end - 0.003) {
-      this.setTime(main.end);
-      this.moved = performance.now();
-      if (main.end >= this.film - 1e-3) return this.pause();
+    if (this.held) {
+      this.stats.waited += now - this.held;
+      this.held = 0;
       this.sync();
-      return;
+      return; // it goes on from here, not from when it began to wait
     }
-    if (at > this.t) {
-      this.setTime(at);
-      this.moved = performance.now();
+    const t = this.t + dt;
+    if (this.rate > 0 && t >= this.until - 1e-3) {
+      this.setTime(this.until);
+      return this.pause();
     }
+    if (t <= 0) {
+      this.setTime(0);
+      return this.pause();
+    }
+    this.setTime(t);
     this.sync();
   }
 
-  private tickPhoto(main: Placed<Clip>) {
-    const now = performance.now();
-    const at = this.t + (now - this.moved) / 1000;
-    this.moved = now;
-    if (!this.ready(main.item)) return this.sync(); // the clock waits for it
-    this.setTime(Math.min(at, main.end));
-    if (at >= main.end - 0.003) {
-      this.setTime(main.end);
-      if (main.end >= this.film - 1e-3) return this.pause();
+  /** Is the picture that should be up now not there yet? */
+  private waits(now: number): boolean {
+    const p = this.partAt(this.t);
+    if (!p?.clip || this.stepping) return false;
+    if (p.clip.still) return !this.ready(p.clip);
+    const s = this.slotOf(p);
+    if (!s || s.want != null || s.v.seeking || s.v.readyState < 2) return true;
+    if (s.v.ended) return false;
+    if (this.starting) {
+      // The clock starts when the picture does (some need a tenth of a second).
+      if (s.v.currentTime === this.starting.from && now - this.starting.at < 600) return true;
+      this.starting = null;
     }
-    this.sync();
+    const behind = p.inS + (this.t - p.start) - s.v.currentTime;
+    this.stats.worst = Math.max(this.stats.worst, Math.abs(behind));
+    this.lagging = behind > (this.lagging ? 0.04 : 0.2 * this.rate);
+    return this.lagging;
   }
 
   /** The photo's picture has arrived (or never will: the film goes on). */
@@ -282,102 +441,124 @@ export class Player {
 
   // ── putting the elements where they belong ───────────────────────────────
 
-  private pathOf(s: Slot): string | null {
-    const c = [...this.clips, ...this.covers].find((p) => p.item.id === s.id)?.item ?? (this.peek?.clip.id === s.id ? this.peek.clip : null);
-    return c?.path ?? null;
+  private slotOf(p: Part | null): Slot | null {
+    return (p?.clip && this.slots.find((s) => s.key === p.key)) || null;
   }
 
   private sync(jumped = false) {
     if (this.dead) return;
     if (this.peek) {
       const { clip, at } = this.peek;
-      this.songs.forEach((a) => a.pause());
+      this.hush();
       if (clip.still) {
-        this.slots.forEach((x) => x.v.pause());
+        this.slots.forEach((x) => this.rest(x));
         this.fetch([clip]);
         return this.reveal(null, clip);
       }
-      const s = this.hold(clip, new Set([clip.id]));
-      this.slots.forEach((x) => x.v.pause());
-      this.move(s, at);
+      const s = this.hold({ clip, key: `peek ${clip.path}`, inS: at }, new Set());
+      this.slots.forEach((x) => this.rest(x));
+      this.go(s, at);
       this.reveal(s, clip);
       return;
     }
-    const main = clipAt(this.clips, this.t);
-    if (!main) {
-      this.slots.forEach((x) => x.v.pause());
-      this.songs.forEach((a) => a.pause());
-      this.reveal(null, null);
+    const now = this.partAt(this.t);
+    const i = now ? this.parts.indexOf(now) : -1;
+    const soon: Part[] = [];
+    if (this.rate >= 0)
+      for (let k = i + 1; k < this.parts.length && soon.length < 2; k++) {
+        const p = this.parts[k];
+        if (now && p.start - this.t > AHEAD_S) break;
+        if (p.clip) soon.push(p);
+      }
+    this.fetch([...(now ? [now] : []), ...soon].flatMap((p) => (p.clip?.still ? [p.clip] : [])));
+    const video = soon.filter((p) => !p.clip!.still);
+    const wanted = new Set([...(now?.clip && !now.clip.still ? [now.key] : []), ...video.map((p) => p.key)]);
+
+    let top: Slot | null = null;
+    if (now?.clip && !now.clip.still) {
+      top = this.hold({ clip: now.clip, key: now.key, inS: now.inS }, wanted, now);
+      const at = Math.max(now.inS, Math.min(now.inS + (this.t - now.start), now.outS - 0.001));
+      if (!this.rate || this.stepping) {
+        this.rest(top);
+        // Each frame is looked up when the one before it has arrived.
+        if (jumped || Math.abs((top.want ?? top.v.currentTime) - at) > 0.004) this.go(top, at);
+      } else {
+        if (jumped) this.go(top, at);
+        this.level(top, this.rate > 2 ? 0 : this.loudness(this.own.get(now.run), this.t));
+        this.steer(top, at, true);
+      }
+    }
+    for (const p of video) {
+      // A cut nobody moved apart just plays on in the same element.
+      if (now && p.run === now.run) continue;
+      const s = this.hold({ clip: p.clip!, key: p.key, inS: p.inS }, wanted);
+      const lead = Math.min(LEAD_S, p.inS);
+      this.level(s, 0);
+      if (this.rate > 0 && !this.stepping && this.t >= p.start - lead - 0.02 && !this.held) this.steer(s, p.inS + (this.t - p.start), false);
+      else {
+        this.rest(s);
+        const at = p.inS - (this.rate > 0 ? lead : 0);
+        if (Math.abs((s.want ?? s.v.currentTime) - at) > 0.004) this.go(s, at);
+      }
+    }
+    for (const s of this.slots) if (!s.key || !wanted.has(s.key)) this.rest(s);
+    this.reveal(top, now?.clip ?? null);
+    this.sing(jumped);
+  }
+
+  private rest(d: Deck) {
+    this.level(d, 0);
+    if (!d.v.paused) d.v.pause();
+    if (d.v.playbackRate !== 1) d.v.playbackRate = 1;
+  }
+
+  /** Keep a running element at `at`. `seen`: the clock waits for that one, so it
+   *  is never moved for being late. */
+  private steer(d: Deck, at: number, seen: boolean) {
+    const v = d.v;
+    if (v.readyState < 1) {
+      d.want = Math.max(0, at);
       return;
     }
-    const cover = this.covers.find((c) => this.t >= c.start - 1e-4 && this.t < Math.min(c.end, this.film) - 1e-4) ?? null;
-    const i = this.clips.indexOf(main);
-    const next = this.clips[i + 1] ?? null;
-    const nextCover = this.covers.find((c) => c.start > this.t + 1e-4 && c !== cover) ?? null;
-    const soon = [next && next.start - this.t < AHEAD_S ? next : null, nextCover && nextCover.start - this.t < AHEAD_S ? nextCover : null].filter(
-      (p): p is Placed<Clip> => !!p,
-    );
-    const both = [main, ...(cover ? [cover] : [])];
-    this.fetch([...both, ...soon].map((p) => p.item).filter((c) => c.still));
-    const wanted = new Set([...both, ...soon].flatMap((p) => (p.item.still ? [] : [p.item.id])));
-
-    const front = both.filter((p) => !p.item.still);
-    for (const p of front) {
-      const s = this.hold(p.item, wanted);
-      const at = Math.min(p.item.inS + (this.t - p.start), Math.max(p.item.inS, p.item.outS - 0.001));
-      const off = Math.abs((s.want ?? s.v.currentTime) - at);
-      // While it runs, the main clip IS the time: never move it for a few ms.
-      const far = !this.on ? off > 0.004 : p === main ? off > 0.3 : off > DRIFT_S;
-      if (jumped || far) this.move(s, at);
-      const vol = p.item.volume * this.clipSound;
-      s.v.muted = vol < 0.001;
-      if (Math.abs(s.v.volume - vol) > 0.004) s.v.volume = Math.max(0, Math.min(1, vol));
-      if (this.on) {
-        if (s.v.paused && !s.v.ended && s.want == null) void s.v.play().catch(() => {});
-      } else if (!s.v.paused) s.v.pause();
+    const off = at - v.currentTime;
+    if (d.want == null && !v.seeking && !v.ended && (seen ? off < -FAR_S : Math.abs(off) > FAR_S)) {
+      this.stats.jumps++;
+      this.go(d, Math.max(0, at));
     }
-    for (const p of soon) {
-      // A split nobody moved apart just plays on: the element goes over to the
-      // second half at the cut (see hold) and nothing needs loading.
-      if (p.item.still || (p === next && this.continues(main, next))) continue;
-      const s = this.hold(p.item, wanted);
-      if (!s.v.paused) s.v.pause();
-      if (Math.abs((s.want ?? s.v.currentTime) - p.item.inS) > 0.004) this.move(s, p.item.inS);
-    }
-    for (const s of this.slots) if ((!s.id || !wanted.has(s.id)) && !s.v.paused) s.v.pause();
-
-    const top = cover ?? main;
-    this.reveal(this.slots.find((s) => s.id === top.item.id) ?? null, top.item);
-    this.sing(main);
+    if (v.paused && !v.ended && d.want == null) void v.play().catch(() => {});
+    const most = d.loud > 0.001 ? 0.015 : 0.08;
+    const rate = Math.abs(off) < 0.008 ? this.rate : this.rate * (1 + Math.max(-most, Math.min(most, off * 0.8)));
+    // A hundredth faster is heard as nothing; stretching it would be.
+    if (v.preservesPitch !== (this.rate !== 1)) v.preservesPitch = this.rate !== 1;
+    if (Math.abs(v.playbackRate - rate) > 0.0015) v.playbackRate = rate;
   }
 
-  private continues(a: Placed<Clip>, b: Placed<Clip>) {
-    return a.item.path === b.item.path && Math.abs(a.item.outS - b.item.inS) < 0.02;
-  }
-
-  /** The element holding this clip, finding it one if it has none. */
-  private hold(clip: Clip, wanted: Set<string>): Slot {
-    const src = this.url(clip.path);
-    let s = this.slots.find((x) => x.id === clip.id);
-    if (!s) {
-      const i = this.clips.findIndex((p) => p.item.id === clip.id);
-      const prev = i > 0 ? this.clips[i - 1] : null;
-      if (prev && this.continues(prev, this.clips[i]) && Math.abs(this.t - this.clips[i].start) < 0.05) s = this.slots.find((x) => x.id === prev.item.id);
+  /** The element holding this stretch, finding it one if it has none. */
+  private hold(p: { clip: Clip; key: string; inS: number }, wanted: Set<string>, now?: Part): Slot {
+    const src = this.url(p.clip.path);
+    let s = this.slots.find((x) => x.key === p.key);
+    if (!s && now) {
+      // The stretch before it, going on.
+      const before = this.parts[this.parts.indexOf(now) - 1];
+      if (before?.run === now.run) s = this.slots.find((x) => x.key === before.key);
     }
     if (!s) {
-      const free = this.slots.filter((x) => !x.id || !wanted.has(x.id));
+      const free = this.slots.filter((x) => !x.key || !wanted.has(x.key));
       // Not the one on screen if another will do: it stays up until this one
       // has something to show.
       const rank = (x: Slot) => (x.src === src ? 0 : 2) + (this.slots.indexOf(x) === this.shown ? 1 : 0);
       s = [...free].sort((a, b) => rank(a) - rank(b) || a.used - b.used)[0] ?? this.slots[0];
     }
-    s.id = clip.id;
+    s.key = p.key;
+    s.clip = p.clip;
+    s.path = p.clip.path;
     s.used = ++this.turn;
     if (s.src !== src) {
       s.src = src;
       s.lit = false;
-      s.want = clip.inS;
-      s.v.src = src;
+      s.want = p.inS;
+      if (src) s.v.src = src;
+      else s.v.removeAttribute("src");
       s.v.load();
     }
     return s;
@@ -385,16 +566,15 @@ export class Player {
 
   /** Go to `at` as soon as the file allows it. Only the newest wish counts, so
    *  a fast scrub never queues up. */
-  private move(s: Slot, at: number) {
-    s.want = at;
-    this.apply(s);
+  private go(d: Deck, at: number) {
+    d.want = at;
+    this.apply(d);
   }
-  private apply(s: Slot) {
-    if (s.want == null || s.v.readyState < 1 || s.v.seeking) return;
-    const at = s.want;
-    s.want = null;
-    if (Math.abs(s.v.currentTime - at) > 0.002) s.v.currentTime = at;
-    if (this.on && !this.peek) this.sync();
+  private apply(d: Deck) {
+    if (d.want == null || d.v.readyState < 1 || d.v.seeking) return;
+    const at = d.want;
+    d.want = null;
+    if (Math.abs(d.v.currentTime - at) > 0.002) d.v.currentTime = at;
   }
 
   private reveal(s: Slot | null, clip: Clip | null) {
@@ -412,24 +592,48 @@ export class Player {
     this.say.show(i, clip);
   }
 
-  private sing(main: Placed<Clip>) {
-    // Hold the song while the picture is loading, or it runs ahead.
-    const s = this.slots.find((x) => x.id === main.item.id);
-    const waiting = main.item.still ? !this.ready(main.item) : !s || s.v.readyState < 3 || s.want != null;
-    for (const p of this.tunes) {
-      const a = this.songs.get(p.item.id)!;
-      const end = Math.min(p.end, this.film);
-      const here = this.t >= p.start - 1e-3 && this.t < end - 1e-3;
-      if (!this.on || !here || (waiting && performance.now() - this.moved > 250)) {
-        if (!a.paused) a.pause();
+  // ── the sounds with an element of their own ──────────────────────────────
+
+  private hush() {
+    for (const d of this.tunes.values()) this.rest(d);
+  }
+  private sing(jumped: boolean) {
+    // Hold them while the picture is loading, or they run ahead.
+    const still = !this.rate || this.stepping || !!this.starting || (!!this.held && performance.now() - this.held > 120);
+    for (const q of this.others) {
+      const near = q.voices.some((v) => this.t > v.at - 6 && this.t < v.at + v.outS - v.inS + 0.5);
+      let d = this.tunes.get(q.key);
+      if (!near) {
+        // A long film can have hundreds: only those around the playhead load.
+        if (d) this.drop(q.key, d);
         continue;
       }
-      const at = p.item.inS + (this.t - p.start);
-      const left = end - this.t;
-      const fade = p.item.fadeOut > 0.01 ? Math.min(1, left / p.item.fadeOut) : 1;
-      a.volume = Math.max(0, Math.min(1, p.item.volume * fade));
-      if (Math.abs(a.currentTime - at) > DRIFT_S + 0.03) a.currentTime = at;
-      if (a.paused) void a.play().catch(() => {});
+      const src = this.url(q.path);
+      if (!src) continue;
+      if (!d) {
+        d = { v: new Audio(), src: "", want: null, gain: null, loud: 0 };
+        d.v.preload = "auto";
+        this.plug(d);
+        const mine = d;
+        for (const what of ["loadedmetadata", "seeked"]) d.v.addEventListener(what, () => this.apply(mine));
+        this.tunes.set(q.key, d);
+      }
+      if (d.src !== src) {
+        d.src = src;
+        d.v.src = src;
+      }
+      const at = this.t - q.offset;
+      const on = q.voices.find((v) => this.t >= v.at - LEAD_S && this.t < v.at + v.outS - v.inS);
+      if (still || !on) {
+        this.rest(d);
+        const to = Math.max(0, on ? at : (q.voices.find((v) => v.at > this.t)?.inS ?? 0) - LEAD_S);
+        if ((jumped || !this.rate || !on) && Math.abs((d.want ?? d.v.currentTime) - to) > 0.02) this.go(d, to);
+        continue;
+      }
+      if (at < 0) continue;
+      if (jumped) this.go(d, at);
+      this.level(d, this.rate > 2 ? 0 : this.loudness(q.voices, this.t));
+      this.steer(d, at, false);
     }
   }
 }

@@ -39,12 +39,14 @@ jobs:
         run: npm run check
       - name: Photo grid layout rules
         run: node scripts/check-grid-layout.mjs
-      - name: Edit rules (3,000 random editing sessions)
+      - name: Edit films, names and exports
         run: node scripts/check-edit-model.mjs
       - name: Edit timeline rules (random sessions)
         run: node scripts/check-edit-tracks.mjs 1000
       - name: Edit catching and keys
         run: node scripts/check-edit-snap.mjs
+      - name: Edit sound never clips
+        run: node scripts/check-limiter.mjs
       - name: Camera names and Google copies
         run: node scripts/check-library.mjs
       - name: Stacks
