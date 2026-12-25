@@ -70,6 +70,9 @@ pub(crate) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
             removed_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_removed_stored ON removed(stored);
+        CREATE TABLE IF NOT EXISTS apart (
+            rel TEXT PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS trash_marks (
             stored TEXT PRIMARY KEY,
             marks  TEXT NOT NULL
@@ -108,15 +111,16 @@ pub(crate) fn put_camera(conn: &Connection, rel: &str, c: &CameraRow) -> rusqlit
 
 /// The caches a moved file takes along (`Catalog::move_media_entries`): its
 /// camera, its length and its shape. Without this a move would read them again.
+/// And that it was taken out of its stack.
 pub(crate) fn move_caches(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
-    for table in ["cameras", "durations", "shapes"] {
+    for table in ["cameras", "durations", "shapes", "apart"] {
         conn.execute(&format!("UPDATE OR REPLACE {table} SET rel = ?2 WHERE rel = ?1"), params![from, to])?;
     }
     Ok(())
 }
 
 pub(crate) fn forget_caches(conn: &Connection, rel: &str) {
-    for table in ["cameras", "durations", "shapes"] {
+    for table in ["cameras", "durations", "shapes", "apart"] {
         let _ = conn.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel]);
     }
 }
@@ -139,6 +143,20 @@ fn removed_row(r: &Row<'_>) -> rusqlite::Result<RemovedRow> {
 }
 
 impl Catalog {
+    // ── stacks ──────────────────────────────────────────────────────────────
+
+    /// Files that were taken out of their stack for good.
+    pub fn apart_all(&self) -> HashSet<String> {
+        let conn = self.conn.lock();
+        let Ok(mut st) = conn.prepare("SELECT rel FROM apart") else { return HashSet::new() };
+        let rows = st.query_map([], |r| r.get(0));
+        rows.map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn set_apart(&self, rels: &[String], on: bool) {
+        self.for_each(if on { "INSERT OR IGNORE INTO apart(rel) VALUES(?1)" } else { "DELETE FROM apart WHERE rel = ?1" }, rels);
+    }
+
     // ── cameras ─────────────────────────────────────────────────────────────
 
     /// Every remembered camera under a folder ("" = the whole drive).
@@ -329,6 +347,17 @@ mod tests {
     }
     fn cam(model: &str, taken: Option<i64>) -> CameraRow {
         CameraRow { shot: Shot { make: "samsung".into(), model: model.into(), taken, taken_ms: None }, mtime: 5, size: 9 }
+    }
+
+    #[test]
+    fn a_file_taken_out_of_its_stack_stays_out() {
+        let c = temp("apart");
+        c.set_apart(&["a/1.NEF".into(), "a/1.JPG".into()], true);
+        c.move_media_entries(&[("a/1.NEF".into(), "b/1.NEF".into())]).unwrap();
+        c.forget(&["a/1.JPG".into()]);
+        assert_eq!(c.apart_all(), HashSet::from(["b/1.NEF".to_string()]));
+        c.set_apart(&["b/1.NEF".into()], false);
+        assert!(c.apart_all().is_empty());
     }
 
     #[test]

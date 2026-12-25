@@ -43,7 +43,7 @@
   } = $props();
 
   const GAP = 6;
-  /** Between lines: room for a stack's gold line and the pick/reject tabs. */
+  /** Between lines: room for a stack's edge or line and the pick/reject tabs. */
   const LINE_GAP = 14;
   const PAD = 14;
   const OVERSCAN = 700;

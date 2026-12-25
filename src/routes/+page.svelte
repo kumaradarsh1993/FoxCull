@@ -39,6 +39,8 @@
   import CompareGrid from "$lib/components/CompareGrid.svelte";
   import { origins } from "$lib/origins.svelte";
   import { follow } from "$lib/place";
+  import { glide } from "$lib/glide";
+  import { partlyRejected, stacks, type Shown, type StackTile } from "$lib/stack-view.svelte";
   import { sum, tallies } from "$lib/tally.svelte";
   import { commonFolder, folderRange, shownIn, toggleFolder } from "$lib/folder-set";
   import OriginFilters from "$lib/components/OriginFilters.svelte";
@@ -616,318 +618,6 @@
     return runs;
   });
 
-  type RelatedBadge = "RAW+JPEG" | "Subclip" | "Crop/Edit" | "Burst" | "Motion";
-  type RelatedRole = "mother" | "derivative" | "sidecar" | "burst";
-  type StemRelation = "original" | "subclip" | "edit" | "burst";
-
-  type RelatedStem = {
-    parent: string;
-    stem: string;
-    root: string;
-    relation: StemRelation;
-    badges: RelatedBadge[];
-    explicit: boolean;
-  };
-
-  type RelatedEntry = {
-    item: MediaItem;
-    order: number;
-    stem: RelatedStem;
-  };
-
-  type RelatedGroup = {
-    id: string;
-    items: MediaItem[];
-    representative: MediaItem;
-    mother: MediaItem;
-    badges: RelatedBadge[];
-    entries: RelatedEntry[];
-    /** True when every member is an edit/export and the original source is gone
-     *  — so there's no true mother to tag; we show a "no original" marker. */
-    orphaned: boolean;
-  };
-
-  type RelatedMeta = {
-    group: RelatedGroup;
-    index: number;
-    count: number;
-    role: RelatedRole;
-    relation: StemRelation;
-  };
-
-  type RelatedIndex = {
-    groups: RelatedGroup[];
-    metaByPath: Map<string, RelatedMeta>;
-    groupByPath: Map<string, RelatedGroup>;
-  };
-
-  let expandedRelatedGroups = $state<Set<string>>(new Set());
-
-  function stemOf(it: MediaItem): string {
-    return basename(it.name || it.path).replace(/\.[^.]+$/, "");
-  }
-
-  function addBadge(values: RelatedBadge[], badge: RelatedBadge) {
-    if (!values.includes(badge)) values.push(badge);
-  }
-
-  function relatedStem(it: MediaItem): RelatedStem {
-    const parent = parentOf(it.path).toLowerCase();
-    const stem = stemOf(it);
-    let root = stem;
-    let relation: StemRelation = "original";
-    let explicit = false;
-    const badges: RelatedBadge[] = [];
-
-    for (let guard = 0; guard < 3; guard++) {
-      const before = root;
-      if (/(?:[_\-. ]sub(?:clip)?[_\-. ]?0*\d+)$/i.test(root)) {
-        root = root.replace(/(?:[_\-. ]sub(?:clip)?[_\-. ]?0*\d+)$/i, "");
-        relation = "subclip";
-        explicit = true;
-        addBadge(badges, "Subclip");
-      }
-      // Edit/derivative suffixes — includes FoxCull's own export tags (ig, reel,
-      // sq, wide, crop, trim, mobile) so an Instagram/lossless export nests under
-      // its original. NOTE: "mix" is deliberately absent — a composite of two
-      // sources is its own third state, not part of either parent's stack.
-      if (/(?:[_\-. ](?:cut|reel|crop|cropped|square|sq|wide|landscape|mobile|edit|edited|final|export|ig|trim)(?:[_\-. ]?0*\d+)?)$/i.test(root)) {
-        root = root.replace(/(?:[_\-. ](?:cut|reel|crop|cropped|square|sq|wide|landscape|mobile|edit|edited|final|export|ig|trim)(?:[_\-. ]?0*\d+)?)$/i, "");
-        relation = relation === "subclip" ? relation : "edit";
-        explicit = true;
-        addBadge(badges, "Crop/Edit");
-      }
-      const burst = root.match(/^(.+?)(?:[_\-. ](?:burst|bursts|burstshot)[_\-. ]?0*\d+)$/i);
-      if (burst?.[1]) {
-        root = burst[1];
-        relation = relation === "original" ? "burst" : relation;
-        explicit = true;
-        addBadge(badges, "Burst");
-      }
-      if (root === before) break;
-    }
-
-    return { parent, stem, root: root.toLowerCase(), relation, badges, explicit };
-  }
-
-  function relatedKey(stem: RelatedStem): string {
-    return `${stem.parent}\0${stem.root}`;
-  }
-
-  function hasRawJpeg(entries: RelatedEntry[]): boolean {
-    return entries.some((e) => e.item.kind === "raw") && entries.some((e) => e.item.kind === "image");
-  }
-
-  function hasMotionPair(entries: RelatedEntry[]): boolean {
-    return entries.some((e) => e.item.kind === "image") && entries.some((e) => e.item.kind === "video");
-  }
-
-  function groupBadges(entries: RelatedEntry[], extra: RelatedBadge[] = []): RelatedBadge[] {
-    const badges: RelatedBadge[] = [];
-    if (hasRawJpeg(entries)) addBadge(badges, "RAW+JPEG");
-    if (hasMotionPair(entries)) addBadge(badges, "Motion");
-    for (const e of entries) for (const b of e.stem.badges) addBadge(badges, b);
-    for (const b of extra) addBadge(badges, b);
-    return badges;
-  }
-
-  function shouldKeepRelatedRoot(entries: RelatedEntry[]): boolean {
-    if (entries.length < 2) return false;
-    if (entries.some((e) => e.stem.explicit)) return true;
-    if (hasRawJpeg(entries) || hasMotionPair(entries)) return true;
-    const stems = new Set(entries.map((e) => e.stem.stem.toLowerCase()));
-    const exts = new Set(entries.map((e) => e.item.ext.toLowerCase()));
-    return stems.size === 1 && exts.size > 1;
-  }
-
-  function makeRelatedGroup(id: string, entries: RelatedEntry[], extraBadges: RelatedBadge[] = []): RelatedGroup {
-    const inputOrder = [...entries].sort((a, b) => a.order - b.order);
-    const badges = groupBadges(inputOrder, extraBadges);
-    const rank = (e: RelatedEntry) => {
-      if (e.stem.relation === "original") {
-        if (badges.includes("RAW+JPEG") && e.item.kind === "raw") return 0;
-        if (badges.includes("Motion") && e.item.kind === "image") return 0;
-        return 1;
-      }
-      if (e.stem.relation === "burst") return 2;
-      if (e.item.kind === "image" || e.item.kind === "raw") return 3;
-      if (e.stem.relation === "subclip" || e.stem.relation === "edit") return 5;
-      return 4;
-    };
-    const ordered = [...inputOrder].sort((a, b) => rank(a) - rank(b) || a.order - b.order);
-    const mother = ordered[0].item;
-    const orphaned =
-      inputOrder.some((e) => e.stem.explicit) && !inputOrder.some((e) => e.stem.relation === "original");
-    return {
-      id,
-      entries: ordered,
-      items: ordered.map((e) => e.item),
-      representative: mother,
-      mother,
-      badges,
-      orphaned,
-    };
-  }
-
-  function burstCandidate(e: RelatedEntry): { key: string; n: number } | null {
-    if (e.stem.explicit || e.item.kind === "video" || e.item.kind === "other") return null;
-    const s = e.stem.stem.toLowerCase();
-    let m = s.match(/^((?:img|pxl|mvimg|dsc|dscf|vid)[_\-. ]?\d{8}[_\-. ]\d{6}[_\-. ])(\d{2,4})$/i);
-    if (m) return { key: `${e.stem.parent}\0${m[1].toLowerCase()}`, n: Number(m[2]) };
-    m = s.match(/^((?:img|pxl|mvimg)[_\-. ])(\d{3,6})$/i);
-    if (m) return { key: `${e.stem.parent}\0${m[1].toLowerCase()}`, n: Number(m[2]) };
-    return null;
-  }
-
-  function looksLikeBurstRun(entries: RelatedEntry[]): boolean {
-    if (entries.length < 3 || entries.length > 24) return false;
-    const times = entries.map((e) => captureOf(e.item)).sort((a, b) => a - b);
-    const span = times[times.length - 1] - times[0];
-    let maxGap = 0;
-    for (let i = 1; i < times.length; i++) maxGap = Math.max(maxGap, times[i] - times[i - 1]);
-    return span <= 8 && maxGap <= 3;
-  }
-
-  function relatedRole(e: RelatedEntry, group: RelatedGroup): RelatedRole {
-    if (e.stem.relation === "subclip" || e.stem.relation === "edit") return "derivative";
-    if (group.badges.includes("Burst")) return "burst";
-    if (hasRawJpeg(group.entries)) return e.item.kind === "raw" ? "mother" : "sidecar";
-    if (group.badges.includes("Motion")) return e.item.kind === "video" ? "sidecar" : "mother";
-    return e.stem.relation === "original" ? "mother" : "derivative";
-  }
-
-  function buildRelatedIndex(source: MediaItem[]): RelatedIndex {
-    const entries: RelatedEntry[] = source.map((item, order) => ({ item, order, stem: relatedStem(item) }));
-
-    // ── Task 1: scalable stack re-rooting ──────────────────────────────────
-    // The whitelist in relatedStem() only strips KNOWN export suffixes, so a
-    // hand-named derivative like `DJI_0679_IG_reel_nv.mp4` (the `_nv` isn't in
-    // the list) stays a singleton and never nests under `DJI_0679.MP4`. This
-    // folder-wide pass applies the user's own convention: a file whose stem
-    // starts with ANOTHER file's stem + a separator ([_-. ]) belongs to that
-    // file's stack. For every entry whose root is still a singleton (didn't
-    // join a same-root group above), re-root it to the LONGEST sibling root R
-    // in the same parent that it prefix-matches on a separator boundary. The
-    // R.length >= 4 guard avoids degenerate short-prefix collisions.
-    {
-      const rootsByParent = new Map<string, Set<string>>();
-      const rootCounts = new Map<string, number>(); // parent\0root → files sharing it
-      for (const e of entries) {
-        const known = rootsByParent.get(e.stem.parent);
-        if (known) known.add(e.stem.root);
-        else rootsByParent.set(e.stem.parent, new Set([e.stem.root]));
-        const k = relatedKey(e.stem);
-        rootCounts.set(k, (rootCounts.get(k) ?? 0) + 1);
-      }
-      const isSep = (c: string) => c === "_" || c === "-" || c === "." || c === " ";
-      for (const e of entries) {
-        // Only files that didn't already share their root with a sibling — a
-        // shared root is already a stack anchor and must not be re-parented.
-        if ((rootCounts.get(relatedKey(e.stem)) ?? 0) > 1) continue;
-        const roots = rootsByParent.get(e.stem.parent);
-        if (!roots) continue;
-        // Look up each prefix that ends at a separator, longest first. (Trying
-        // every file's root against every other file's was fine at 300 photos
-        // and took a sixth of a second at 3,000.)
-        const own = e.stem.root;
-        let best: string | null = null;
-        for (let k = own.length - 1; k >= 4 && !best; k--) {
-          if (isSep(own[k]) && roots.has(own.slice(0, k))) best = own.slice(0, k);
-        }
-        if (best) {
-          e.stem.root = best;
-          if (e.stem.relation !== "subclip") e.stem.relation = "edit";
-          e.stem.explicit = true;
-          addBadge(e.stem.badges, "Crop/Edit");
-        }
-      }
-    }
-
-    // Mutate-in-place bucket fill: the index rebuilds whenever the folder listing
-    // changes (not on mark edits — the stack ranking does not read ratings), so
-    // per-entry array respreads would make big stacks quadratic.
-    const rootBuckets = new Map<string, RelatedEntry[]>();
-    for (const e of entries) {
-      const key = relatedKey(e.stem);
-      const bucket = rootBuckets.get(key);
-      if (bucket) bucket.push(e);
-      else rootBuckets.set(key, [e]);
-    }
-
-    const groups: RelatedGroup[] = [];
-    const used = new Set<string>();
-    for (const [key, bucket] of rootBuckets) {
-      if (!shouldKeepRelatedRoot(bucket)) continue;
-      const group = makeRelatedGroup(`root:${key}`, bucket);
-      groups.push(group);
-      for (const e of bucket) used.add(e.item.path);
-    }
-
-    const burstBuckets = new Map<string, { e: RelatedEntry; n: number }[]>();
-    for (const e of entries) {
-      if (used.has(e.item.path)) continue;
-      const c = burstCandidate(e);
-      if (!c) continue;
-      const bucket = burstBuckets.get(c.key);
-      if (bucket) bucket.push({ e, n: c.n });
-      else burstBuckets.set(c.key, [{ e, n: c.n }]);
-    }
-    for (const [key, bucket] of burstBuckets) {
-      const ordered = [...bucket].sort((a, b) => a.n - b.n);
-      let run: { e: RelatedEntry; n: number }[] = [];
-      const flush = () => {
-        if (looksLikeBurstRun(run.map((r) => r.e))) {
-          const group = makeRelatedGroup(`burst:${key}:${run[0].n}-${run[run.length - 1].n}`, run.map((r) => r.e), ["Burst"]);
-          groups.push(group);
-          for (const r of run) used.add(r.e.item.path);
-        }
-      };
-      for (const b of ordered) {
-        if (run.length && b.n !== run[run.length - 1].n + 1) {
-          flush();
-          run = [];
-        }
-        run.push(b);
-      }
-      flush();
-    }
-
-    const metaByPath = new Map<string, RelatedMeta>();
-    const groupByPath = new Map<string, RelatedGroup>();
-    for (const group of groups) {
-      group.entries.forEach((entry, index) => {
-        const meta = {
-          group,
-          index,
-          count: group.items.length,
-          role: relatedRole(entry, group),
-          relation: entry.stem.relation,
-        };
-        metaByPath.set(entry.item.path, meta);
-        groupByPath.set(entry.item.path, group);
-      });
-    }
-    return { groups, metaByPath, groupByPath };
-  }
-
-  function groupExpanded(group: RelatedGroup): boolean {
-    return settings.s.relatedMode === "expanded" || expandedRelatedGroups.has(group.id);
-  }
-
-  function hasBurstLikeNames(source: MediaItem[]): boolean {
-    const buckets = new Map<string, number>();
-    for (let order = 0; order < source.length; order++) {
-      const item = source[order];
-      if (item.kind !== "image" && item.kind !== "raw") continue;
-      const candidate = burstCandidate({ item, order, stem: relatedStem(item) });
-      if (!candidate) continue;
-      const count = (buckets.get(candidate.key) ?? 0) + 1;
-      if (count >= 3) return true;
-      buckets.set(candidate.key, count);
-    }
-    return false;
-  }
-
   // Section helpers for the grouped grid (folder · type · year · month · week
   // · day). Dates are read as UTC because that is how capture times are
   // stored: a photo's EXIF time is the camera's wall clock, saved as if it
@@ -1088,28 +778,9 @@
       .map((r) => r.it);
   });
 
-  let relatedIndex = $derived(buildRelatedIndex(baseView));
-  let relatedGroupCount = $derived(relatedIndex.groups.length);
-
-  let view = $derived.by(() => {
-    if (inTrashFolder) return baseView; // no stacks in the Trash: every file stands alone
-    const out: MediaItem[] = [];
-    for (const it of baseView) {
-      const group = relatedIndex.groupByPath.get(it.path);
-      if (!group) {
-        out.push(it);
-        continue;
-      }
-      // A stack stands where the photo it's named after belongs. Going by its
-      // first file instead put a RAW pair in the middle of Photos, or an old
-      // shot under today because its export is new, and split that section in two.
-      if (group.representative.path !== it.path) continue;
-      if (groupExpanded(group)) out.push(...group.items);
-      else out.push(group.representative);
-    }
-    return out;
-  });
-  let relatedHiddenCount = $derived(Math.max(0, baseView.length - view.length));
+  // Stacks (stack-view.svelte.ts): a folded one is one tile.
+  stacks.source = () => ({ items: baseView, off: inTrashFolder });
+  let view = $derived(stacks.view);
 
   // Grouped grid sections over the sorted view. Group + subgroup render as true
   // nested headers: the parent carries a total count, the child owns the cells.
@@ -1130,7 +801,11 @@
     const manyYears = dated && yearOf(view[0]) !== yearOf(view[view.length - 1]);
     const size = (g: typeof settings.s.groupBy) => (g === "day" ? "day" : "title") as "day" | "title";
     for (const it of view) {
-      const anchor = relatedIndex.groupByPath.get(it.path)?.representative ?? it;
+      const stack = stacks.of(it.path);
+      const anchor = stack?.items[0] ?? it;
+      // Headings count files; a folded stack is one tile with several.
+      const files = stack && stacks.folded(stack) ? stack.items : [it];
+      const clips = files.reduce((n, f) => n + (f.kind === "video" ? 1 : 0), 0);
       const pk = sectionPartKey(anchor, primaryBy);
       if (pk !== primaryKey) {
         primary = {
@@ -1154,15 +829,17 @@
           out.push(leaf);
           subKey = sk;
         }
-        if (primary) primary.count++;
-        if (primary && it.kind === "video") primary.videos++;
+        if (primary) {
+          primary.count += files.length;
+          primary.videos += clips;
+        }
         if (leaf) {
-          leaf.count++;
+          leaf.count += files.length;
           leaf.cellCount = (leaf.cellCount ?? 0) + 1;
         }
       } else if (primary) {
-        primary.count++;
-        if (it.kind === "video") primary.videos++;
+        primary.count += files.length;
+        primary.videos += clips;
         primary.cellCount = (primary.cellCount ?? 0) + 1;
       }
     }
@@ -1178,9 +855,18 @@
   let grouped = $derived((settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none") && viewMode === "grid" && !inTrashFolder);
 
   let active = $derived(view.length ? view[Math.min(activeIndex, view.length - 1)] : null);
+  /** Selected, itself or as the folded stack it stands for: a stack's cover can
+   *  change under a selection. */
+  const chosen = (it: MediaItem) => {
+    if (selected.has(it.path)) return true;
+    const s = selected.size ? stacks.of(it.path) : undefined;
+    return !!s && stacks.folded(s) && s.items.some((i) => selected.has(i.path));
+  };
+  /** The files every action means: marks, tags, events, moving, deleting, Edit,
+   *  exporting. A folded stack is all its files (`stacks.expand`). */
   let actionTargets = $derived.by(() => {
-    if (selected.size > 1) return items.filter((i) => selected.has(i.path));
-    return active ? [active] : [];
+    if (selected.size > 1) return stacks.expand(items.filter((i) => selected.has(i.path)));
+    return active ? stacks.expand([active]) : [];
   });
   let allTargetsRejected = $derived(actionTargets.length > 0 && actionTargets.every((i) => i.flag === "reject"));
   // "?" entries are excluded from the counts that drive the delete sweep — a
@@ -1507,6 +1193,7 @@
       wasView = view;
       wasIndex = activeIndex;
       items = found;
+      stacks.open(found, keep);
       void origins.open(scopeDir, found, keep);
       folderRefreshKey++;
       writable = await api.folderWritable(dir);
@@ -1660,23 +1347,25 @@
     // Switched over from squares: this folder's shapes were never asked for.
     if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes());
   });
-  let aspects = $derived.by(() => {
+  // A long panorama or a tall screenshot keeps to these and shows whole, with
+  // a margin: one photo must not take a line of its own.
+  let aspectOf = $derived.by(() => {
     if (settings.s.tileShape === "square") return null;
-    // A long panorama or a tall screenshot keeps to these and shows whole, with
-    // a margin: one photo must not take a line of its own.
-    return view.map((it) => Math.min(3.2, Math.max(0.5, shapes[it.path] ?? (it.kind === "video" ? 16 / 9 : it.kind === "raw" ? 1.5 : 4 / 3))));
+    return new Map(baseView.map((it) => [it, Math.min(3.2, Math.max(0.5, shapes[it.path] ?? (it.kind === "video" ? 16 / 9 : it.kind === "raw" ? 1.5 : 4 / 3)))]));
   });
+  let aspects = $derived(aspectOf && view.map((it) => aspectOf!.get(it) ?? 1.5));
 
   // The tick beside a heading. One selected photo is just the one you're on.
   const selectedIn = (start: number, n: number) => {
     if (selected.size < 2) return 0;
     let c = 0;
-    for (let i = start; i < start + n; i++) if (view[i] && selected.has(view[i].path)) c++;
+    for (let i = start; i < start + n; i++) if (view[i] && chosen(view[i])) c++;
     return c;
   };
   function selectSection(start: number, n: number, on: boolean) {
     const next = selected.size < 2 ? new Set<string>() : new Set(selected);
-    for (const it of view.slice(start, start + n)) {
+    const tiles = view.slice(start, start + n);
+    for (const it of on ? tiles : stacks.expand(tiles)) {
       if (on) next.add(it.path);
       else next.delete(it.path);
     }
@@ -1709,8 +1398,10 @@
     let unknown = 0;
     let others = 0;
     let bytes = 0;
-    for (const it of items) {
-      if (!selected.has(it.path)) continue;
+    const piles = new Set<Shown>();
+    for (const it of actionTargets) {
+      const s = stacks.of(it.path);
+      if (s && stacks.folded(s)) piles.add(s);
       bytes += it.size;
       if (it.kind === "video") {
         videos++;
@@ -1723,7 +1414,8 @@
     if (videos) parts.push(`${videos} video${videos === 1 ? "" : "s"} · ${unknown ? "≥ " : ""}${fmtDur(secs)}`);
     if (others) parts.push(`${others} photo${others === 1 ? "" : "s"}`);
     parts.push(fmtBytes(bytes));
-    return { count: selected.size, text: parts.join(" · ") };
+    const n = actionTargets.length;
+    return { count: n, name: `${n} files selected`, text: [...(piles.size ? [`${piles.size} stack${piles.size === 1 ? "" : "s"}`] : []), ...parts].join(" · ") };
   });
 
   function openMerge() {
@@ -1742,7 +1434,7 @@
   /** Whether the current view depends on real capture dates. */
   // Event blocks ordered by date need real capture times too — an event's rank
   // is its earliest shot, and mtime would rank a re-copied folder wrongly.
-  let needCaptures = $derived(DATE_GROUPS.has(settings.s.groupBy) || DATE_GROUPS.has(settings.s.subgroupBy) || settings.s.sortBy === "capture" || hasBurstLikeNames(items));
+  let needCaptures = $derived(DATE_GROUPS.has(settings.s.groupBy) || DATE_GROUPS.has(settings.s.subgroupBy) || settings.s.sortBy === "capture");
 
   let capturesDir: string | null = null;
   async function fetchCaptures(paths: string[]) {
@@ -1852,7 +1544,7 @@
     if (!viewerOn) return null;
     return {
       item: active ? $state.snapshot(active) : null,
-      position: active ? `${activeIndex + 1} of ${view.length}` : "",
+      position: active ? `${activeIndex + 1} of ${view.length}${selected.size < 2 && actionTargets.length > 1 ? `, stack of ${actionTargets.length}` : ""}` : "",
       showInfo: showInfoOverlay,
       origin: active && showInfoOverlay ? origins.info(active) : null,
       casting: !!castDevice,
@@ -1927,7 +1619,13 @@
       comparePaths = [];
       return;
     }
-    const picked = view.filter((i) => selected.has(i.path) && i.kind !== "other");
+    let picked = view.filter((i) => chosen(i) && i.kind !== "other");
+    // On a stack it is the stack that you compare, opened first.
+    const s = picked.length < 2 ? inStack(active) : undefined;
+    if (s && s.items.length <= 4) {
+      if (stacks.folded(s)) toggleStack(active?.path);
+      picked = s.items;
+    }
     if (picked.length < 2) return showUndoToast("Select 2 to 4 shots, then press C to see them side by side");
     if (picked.length > 4) return showUndoToast("Compare takes up to 4 shots at a time");
     comparePaths = picked.map((i) => i.path);
@@ -2181,13 +1879,13 @@
   function pathsForDrag(item: MediaItem): string[] {
     // Never hand a "?" entry to a move — there is no file to move, and the
     // catalog row it stands for is resolved by relinking, not by dragging.
-    if (selected.size > 1 && selected.has(item.path))
+    if (selected.size > 1 && chosen(item))
       return targets().filter((i) => !i.missing).map((i) => i.path);
-    return item.missing ? [] : [item.path];
+    return item.missing ? [] : stacks.expand([item]).map((i) => i.path);
   }
 
   function beginMediaDrag(e: DragEvent, item: MediaItem, i: number) {
-    if (!(selected.size > 1 && selected.has(item.path))) setActiveTo(i);
+    if (!(selected.size > 1 && chosen(item))) setActiveTo(i);
     const paths = pathsForDrag(item);
     draggingPaths = paths;
     mediaDrag.count = paths.length;
@@ -2373,9 +2071,9 @@
     if (!path) return -1;
     const exact = view.findIndex((i) => i.path === path);
     if (exact >= 0) return exact;
-    const group = relatedIndex.groupByPath.get(path);
-    if (!group) return -1;
-    return view.findIndex((i) => i.path === group.representative.path);
+    const s = stacks.of(path); // folded: where its cover is
+    const cover = s && stacks.cover(s).path;
+    return cover ? view.findIndex((i) => i.path === cover) : -1;
   }
 
   async function refreshAfterMediaOutput(selectPath?: string | null) {
@@ -2384,102 +2082,81 @@
     await openFolder(currentDir, { selectPath: selectPath ?? active?.path ?? null, selectIndex: activeIndex });
   }
 
-  function settleActivePath(path: string | null | undefined) {
-    requestAnimationFrame(() => {
-      const idx = displayIndexForPath(path);
-      if (idx >= 0) setActiveTo(idx);
-      else if (activeIndex >= view.length) setActiveTo(Math.max(0, view.length - 1));
+  // ── stacks ────────────────────────────────────────────────────────────────
+  // Your place follows by itself (`follow`): folding a stack from its fifth file
+  // leaves you on the stack.
+  const inStack = (it: MediaItem | null) => (it ? stacks.of(it.path) : undefined);
+  function toggleStack(path = active?.path) {
+    const s = stacks.of(path);
+    if (!s) return showUndoToast(stacks.count ? "This one isn't in a stack" : "Nothing here stacks: RAW with JPEG, bursts and edited copies do");
+    outOfCover();
+    stacks.toggle(s);
+  }
+  function outOfCover() {
+    glide((path) => {
+      const s = stacks.of(path);
+      return s && stacks.cover(s).path;
     });
   }
-
-  function setRelatedMode(mode: typeof settings.s.relatedMode) {
-    const keep = active?.path ?? null;
-    if (mode === "expanded") expandedRelatedGroups = new Set();
-    settings.set({ relatedMode: mode });
-    settleActivePath(keep);
+  function toggleStacks() {
+    if (!stacks.count) return showUndoToast("Nothing here stacks: RAW with JPEG, bursts and edited copies do");
+    outOfCover();
+    stacks.fold(!stacks.allFolded);
+    showUndoToast(stacks.allFolded ? "Stacks folded: a mark goes to the whole stack" : "Stacks open: each file on its own");
   }
-
-  function expandRelatedGroup(group: RelatedGroup, path = active?.path ?? group.representative.path) {
-    expandedRelatedGroups = new Set([...expandedRelatedGroups, group.id]);
-    settleActivePath(path);
-  }
-
-  function collapseRelatedGroup(group: RelatedGroup, path = active?.path ?? group.representative.path) {
-    const next = new Set(expandedRelatedGroups);
-    next.delete(group.id);
-    expandedRelatedGroups = next;
-    if (settings.s.relatedMode === "expanded") settings.set({ relatedMode: "collapsed" });
-    settleActivePath(path);
-  }
-
-  function collapseAllRelated() {
-    const keep = active?.path ?? null;
-    expandedRelatedGroups = new Set();
-    settings.set({ relatedMode: "collapsed" });
-    settleActivePath(keep);
-  }
-
-  function relatedFor(it: MediaItem): RelatedMeta | undefined {
-    return relatedIndex.metaByPath.get(it.path);
-  }
-
-  function relatedCollapsed(meta: RelatedMeta | undefined): boolean {
-    return !!meta && !groupExpanded(meta.group);
-  }
-
-  function isCollapsedRepresentative(it: MediaItem, meta = relatedFor(it)): boolean {
-    return relatedCollapsed(meta) && meta?.group.representative.path === it.path;
-  }
-  /** A mark on a folded stack goes to the file on top only, so when some of its
-   *  files are rejected and some aren't, its count says so ("✕ 1 of 2"). */
-  function stackCount(meta: RelatedMeta): { text: string; title: string; part: boolean } {
-    const n = meta.group.items.filter((i) => i.flag === "reject").length;
-    if (!n || n === meta.count) return { text: `${meta.count}`, title: `${meta.count} files in this stack`, part: false };
-    return { text: `✕ ${n} of ${meta.count}`, title: `${n} of the ${meta.count} files in this stack ${n === 1 ? "is" : "are"} rejected. Right-click to reject ${meta.count === 2 ? "both" : "them all"}.`, part: true };
-  }
-  function rejectStack(meta: RelatedMeta) {
-    const ts = meta.group.items.filter((i) => i.flag !== "reject" && !i.missing);
-    const before = snapMarks(ts);
-    for (const i of ts) i.flag = "reject";
-    api.setFlagMany(ts.map((i) => i.path), "reject").catch(() => {});
-    commitUndo("Reject", before);
-  }
-
-  // Clicking the golden stack line on a tile toggles its group between the
-  // single-line (expanded) and double-line (collapsed) states. Stops the click
-  // from also selecting/activating the underlying tile.
-  function toggleStack(e: MouseEvent, meta: RelatedMeta | undefined, path: string) {
-    if (!meta) return;
+  /** The line or the badge on a tile: it doesn't choose the photo as well. */
+  function stackClick(e: MouseEvent, path: string) {
     e.stopPropagation();
     e.preventDefault();
-    if (relatedCollapsed(meta)) expandRelatedGroup(meta.group, path);
-    else collapseRelatedGroup(meta.group, path);
+    toggleStack(path);
   }
-
-  function relatedRoleLabel(meta: RelatedMeta | undefined): string {
-    if (!meta) return "";
-    if (meta.role === "mother") return "Original";
-    if (meta.relation === "subclip") return "Subclip";
-    if (meta.relation === "edit") return "Edit";
-    if (meta.role === "burst") return "Burst";
-    if (meta.role === "sidecar") return meta.group.badges.includes("RAW+JPEG") ? "Sidecar" : "Motion";
-    return "Related";
+  /** "Keep this one, reject the rest": the end of looking through a burst. */
+  function keepOnly(it = active) {
+    const s = inStack(it);
+    if (!it || !s) return showUndoToast("This one isn't in a stack");
+    if (stacks.folded(s) && !s.burst) return showUndoToast("Open the stack first (O), then choose the file to keep");
+    const rest = new Set(stacks.rest(it.path));
+    const mine = s.items.filter((i) => !rest.has(i) && i.flag === "reject"); // it was out, now it is the one
+    const before = snapMarks([...new Set([it, ...rest, ...mine])]); // with the kept one, so undo stays on it
+    for (const i of rest) i.flag = "reject";
+    for (const i of mine) i.flag = null;
+    api.setFlagMany([...rest].map((i) => i.path), "reject").catch(() => {});
+    if (mine.length) api.setFlagMany(mine.map((i) => i.path), null).catch(() => {});
+    commitUndo("Keep one of the stack", before);
+    showUndoToast(`Kept ${it.name}, rejected ${rest.size}`);
   }
-
-  function relatedTitle(it: MediaItem): string {
-    const meta = relatedFor(it);
-    if (!meta) return it.name;
-    const badges = meta.group.badges.join(", ");
-    const state = isCollapsedRepresentative(it, meta) ? `; showing 1 of ${meta.count}` : "";
-    return `${it.name} - ${relatedRoleLabel(meta)} in ${meta.count}-item group${badges ? ` (${badges})` : ""}${state}`;
+  async function setApart(path: string, apart: boolean) {
+    try {
+      await stacks.setApart(path, apart);
+      showUndoToast(apart ? "Taken apart for good. Right-click one of them to stack them again" : "They stack again");
+    } catch (e) {
+      openAsk({ title: "That couldn't be saved", body: String(e) });
+    }
   }
-
-  function shortRelatedBadge(meta: RelatedMeta | undefined): string {
-    const b = meta?.group.badges[0];
-    if (!b) return "";
-    if (b === "RAW+JPEG") return "R+J";
-    if (b === "Crop/Edit") return "Edit";
-    return b;
+  function stackMenu(ctx: MediaItem): MenuEntry[] {
+    const s = inStack(ctx);
+    if (!s) return stacks.isApart(ctx.path) ? [{ label: "Stack it again", icon: "⧉", action: () => void setApart(ctx.path, false) }] : [];
+    const folded = stacks.folded(s);
+    return [
+      { label: folded ? `Open the stack of ${s.items.length}` : "Fold the stack", icon: folded ? "⊞" : "⊟", keys: "O", action: () => toggleStack(ctx.path) },
+      ...(s.burst || !folded ? [{ label: "Keep this one, reject the rest", icon: "✓", keys: `${isMac ? "⇧" : "Shift+"}X`, action: () => keepOnly(ctx) } as MenuEntry] : []),
+      { label: "Take this stack apart for good", icon: "✂", action: () => void setApart(ctx.path, true) },
+    ];
+  }
+  /** What a stack is, in words. */
+  function stackSays(t: StackTile): string {
+    const { stack, items: files, burst } = t.shown;
+    const what = burst
+      ? `Burst of ${new Set(files.map((f) => stacks.entry(f.path)?.shot)).size}`
+      : stack.kinds.includes("RAW+JPEG")
+        ? files.length > 2 ? `RAW, JPEG and ${files.length - 2} more` : "RAW and JPEG of one photo"
+        : stack.kinds[0] === "Motion"
+          ? "Photo with its clip"
+          : stack.orphaned
+            ? `${files.length} edits, the original isn't here`
+            : `${files.length} versions of one ${files[0].kind === "video" ? "video" : "photo"}`;
+    const part = t.folded ? partlyRejected(files) : null;
+    return `${what}${part ? `. ${part.long}` : ""}. ${t.folded ? "Open it (O)" : "Fold it (O)"}`;
   }
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2580,9 +2257,6 @@
   //  no longer does: Focus and armed grid tiles both decode frames live, so the
   //  prefetch was spending disk and CPU on artifacts nothing reads.)
 
-  // Restore grid position when returning from Focus: bring the shot you were
-  // looking at back into the middle of the grid, instead of snapping to the top
-  // (which happened because the grid component remounts at scroll 0).
   let prevViewMode: ViewMode = "grid";
   $effect(() => {
     const vm = viewMode;
@@ -2592,11 +2266,12 @@
       // of stuttering behind the warmer.
       api.cancelWarm();
     }
-    if (vm !== "loupe" && prevViewMode === "loupe") {
-      const i = activeIndex;
-      requestAnimationFrame(() => gridComp?.scrollToIndex(i, true));
-    }
     prevViewMode = vm;
+  });
+  // The grid is back, from Focus, Details or a comparison: the photo you're on in
+  // the middle, not the top of the folder (it is a new component, at scroll 0).
+  $effect(() => {
+    if (gridComp) requestAnimationFrame(() => gridComp?.scrollToIndex(activeIndex, true));
   });
 
   // ── Build previews: pre-cache a folder's Focus previews up front ──────────
@@ -2761,6 +2436,14 @@
     let tagsTouched = false;
     let done = 0;
     let away: string | null = null;
+    // Saved together per value, like the marks themselves: one write for a
+    // whole selection, not one per file.
+    const writes = new Map<string, { paths: string[]; save: (paths: string[]) => Promise<unknown> }>();
+    const write = (key: string, path: string, save: (paths: string[]) => Promise<unknown>) => {
+      const w = writes.get(key);
+      if (w) w.paths.push(path);
+      else writes.set(key, { paths: [path], save });
+    };
     for (const [n, s] of snaps.entries()) {
       let it: MarkSnap | undefined = byPath.get(s.path);
       if (!it && !shownIn(openDirs, parentOf(s.path), settings.s.includeSub) && currentDir && samePath(rootForDir(s.path), rootForDir(currentDir))) {
@@ -2771,30 +2454,31 @@
       done++;
       if (it.rating !== s.rating) {
         it.rating = s.rating;
-        api.setRating(s.path, s.rating).catch(() => {});
+        write(`rating ${s.rating}`, s.path, (all) => api.setRatingMany(all, s.rating));
       }
       if (it.label !== s.label) {
         it.label = s.label;
-        api.setLabel(s.path, s.label).catch(() => {});
+        write(`label ${s.label}`, s.path, (all) => api.setLabelMany(all, s.label));
       }
       if (it.flag !== s.flag) {
         it.flag = s.flag;
-        api.setFlag(s.path, s.flag).catch(() => {});
+        write(`flag ${s.flag}`, s.path, (all) => api.setFlagMany(all, s.flag));
       }
       const cur = new Set(it.tags);
       const want = new Set(s.tags);
-      for (const t of want) if (!cur.has(t)) api.addTag([s.path], t).catch(() => {});
-      for (const t of cur) if (!want.has(t)) api.removeTag([s.path], t).catch(() => {});
+      for (const t of want) if (!cur.has(t)) write(`tag ${t}`, s.path, (all) => api.addTag(all, t));
+      for (const t of cur) if (!want.has(t)) write(`untag ${t}`, s.path, (all) => api.removeTag(all, t));
       if (cur.size !== want.size || [...cur].some((t) => !want.has(t))) {
         it.tags = [...s.tags];
         tagsTouched = true;
       }
     }
-    if (tagsTouched) refreshTags();
+    const saved = Promise.all([...writes.values()].map((w) => w.save(w.paths).catch(() => {})));
+    if (tagsTouched) void saved.then(refreshTags);
     // An undo you can't see is a guess: go to the photo it changed.
     if (byPath.size && !(here && byPath.has(here))) {
-      const i = Math.min(...[...byPath.keys()].map(displayIndexForPath).filter((i) => i >= 0));
-      if (Number.isFinite(i)) {
+      const i = view.findIndex((x) => stacks.expand([x]).some((f) => byPath.has(f.path)));
+      if (i >= 0) {
         setActiveTo(i);
         spot = { view, index: i, follows: true, flags: flagFilter }; // chosen in the new list, which the photo may just have joined
         requestAnimationFrame(scrollActive);
@@ -3428,7 +3112,7 @@
       setActiveTo(i, { extend: true });
     } else if (e.ctrlKey || e.metaKey) {
       const next = new Set(selected);
-      if (next.has(it.path)) next.delete(it.path);
+      if (chosen(it)) for (const x of stacks.expand([it])) next.delete(x.path);
       else next.add(it.path);
       selected = next;
       activeIndex = i;
@@ -3454,7 +3138,6 @@
   function mediaMenuEntries(ctx: MediaItem, ts: MediaItem[]): MenuEntry[] {
     const allPick = ts.length > 0 && ts.every((i) => i.flag === "pick");
     const allReject = ts.length > 0 && ts.every((i) => i.flag === "reject");
-    const rel = relatedFor(ctx);
     // A "?" entry has no file behind it, so the menu becomes a relink menu:
     // everything that would touch the disk is replaced by the three ways out —
     // point at the file, point at the folder it moved to, or forget it.
@@ -3578,9 +3261,6 @@
       { colour: same((i) => i.label), set: label },
       { label: "Pick", icon: "✓", keys: "P", on: allPick, action: () => flag("pick") },
       { label: "Reject", icon: "✕", keys: "X", on: allReject, action: () => flag("reject") },
-      ...(rel && ts.length === 1 && relatedCollapsed(rel) && rel.group.items.some((i) => i.flag !== "reject")
-        ? [{ label: rel.count === 2 ? "Reject both files" : `Reject all ${rel.count} files of the stack`, icon: "✕", action: () => rejectStack(rel) } as MenuEntry]
-        : []),
       { separator: true },
       ...(videos
         ? [
@@ -3611,13 +3291,7 @@
         : []),
       { separator: true },
       events,
-      ...(rel
-        ? [
-            relatedCollapsed(rel)
-              ? ({ label: `Open this stack of ${rel.count}`, icon: "⊞", action: () => expandRelatedGroup(rel.group, ctx.path) } as MenuEntry)
-              : ({ label: "Fold this stack", icon: "⊟", action: () => collapseRelatedGroup(rel.group, ctx.path) } as MenuEntry),
-          ]
-        : []),
+      ...(selected.size > 1 ? [] : stackMenu(ctx)),
       { separator: true },
       ...(videos ? [{ label: "Copy, to paste in Edit", icon: "⧉", keys: `${MOD}C`, action: () => void copyClips() } as MenuEntry] : []),
       { label: "Cut, to move to another folder", icon: "✂", keys: `${MOD}X`, action: cutSelection },
@@ -3658,7 +3332,7 @@
   function openContextMenu(e: MouseEvent, ctx: MediaItem, i: number) {
     e.preventDefault();
     // Focus the right-clicked item unless it's already in a multi-selection.
-    if (!(selected.size > 1 && selected.has(ctx.path))) setActiveTo(i);
+    if (!(selected.size > 1 && chosen(ctx))) setActiveTo(i);
     else activeIndex = i;
     menu = { x: e.clientX, y: e.clientY, entries: mediaMenuEntries(ctx, targets()) };
   }
@@ -4313,6 +3987,8 @@
     if (e.key >= "1" && e.key <= "5") { rate(Number(e.key)); return; }
     if (e.key === "`") { rate(0); return; }
     if (e.key in LABEL_BY_DIGIT) { label(LABEL_BY_DIGIT[e.key]); return; }
+    if (k === "o" && !e.ctrlKey && !e.metaKey && !e.altKey && !inTrashFolder) { if (!e.repeat) (e.shiftKey ? toggleStacks : toggleStack)(); return; }
+    if (k === "x" && e.shiftKey) { if (!e.repeat) keepOnly(); return; }
     if (k === "x") { flag("reject"); return; }
     if (k === "p") { flag("pick"); return; }
     if (k === "u") { unset(); return; }
@@ -4389,6 +4065,7 @@
       case "fullscreen": if (viewerOn) void viewerFullscreen(); else void toggleFullscreen(); break;
       case "toggleFilmstrip": toggleFilmstrip(); break;
       case "info": showInfoOverlay = !showInfoOverlay; break;
+      case "stack": toggleStack(); break;
       case "help": padHelpOpen = !padHelpOpen; break;
     }
   }
@@ -4444,23 +4121,18 @@
     return null;
   }
 
-  // Per-item RAW/JPG corner tag. A raw file is ALWAYS tagged "RAW" (stacked or
-  // standalone) so raws are recognisable at a glance; a plain image is tagged
-  // "JPG" only when it's the sibling of a raw in a RAW+JPEG stack (otherwise
-  // every ordinary photo in the folder would sprout a redundant tag).
-  function rawKindTag(item: MediaItem, meta = relatedFor(item)): "RAW" | "JPG" | null {
+  /** The kind on a tile's corner. A RAW always says so; a JPEG only beside its
+   *  RAW, or every ordinary photo would carry a tag. */
+  function tileKind(item: MediaItem, st: StackTile | undefined): string | null {
+    const role = st && stacks.entry(item.path)?.role;
+    if (st?.folded && st.shown.items.some((i) => i.kind === "raw") && st.shown.items.some((i) => i.kind === "image")) return "RAW+JPEG";
     if (item.kind === "raw") return "RAW";
-    if (item.kind === "image" && meta?.group.badges.includes("RAW+JPEG")) return "JPG";
-    return null;
+    if (!st || st.folded) return null;
+    if (role === "jpeg") return "JPEG";
+    if (role === "motion") return "Clip";
+    if (derivativeBadge(item.name)) return null; // says what it is on the other corner
+    return role === "edit" ? "Edit" : role === "subclip" ? "Subclip" : null;
   }
-  // An open RAW+JPEG pair says RAW on one half and JPG on the other, and the
-  // gold line says they belong together; a folded one says RAW+JPEG. Every tile
-  // used to carry both, plus "Original" and "Sidecar".
-  const tileKind = (item: MediaItem, meta: RelatedMeta | undefined) =>
-    isCollapsedRepresentative(item, meta) && meta?.group.badges.includes("RAW+JPEG") ? null : rawKindTag(item, meta);
-  const stackBadges = (item: MediaItem, meta: RelatedMeta) =>
-    meta.group.badges.filter((b) => b !== "RAW+JPEG" || isCollapsedRepresentative(item, meta)).slice(0, 2);
-  const pairOnly = (meta: RelatedMeta) => meta.group.badges.length === 1 && meta.group.badges[0] === "RAW+JPEG";
 </script>
 
 <svelte:window {onkeydown} {onmouseup} onkeyup={(e) => (e.code === "Backslash" || e.key === "\\") && (develop.before = false)} onblur={() => { develop.before = false; develop.save(); }} onbeforeunload={() => develop.save()} oncontextmenu={onGlobalContextMenu} onpointerdown={onGlobalPointerDown} />
@@ -4488,24 +4160,29 @@
         </button>
 {/snippet}
 
+<!-- A stack on a tile: its edge above the photo (folded), or the line that joins
+     its open tiles; and the badge with its number. Either folds or opens it. -->
+{#snippet stackEdge(st: StackTile, path: string)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <span class="stk" class:folded={st.folded} class:first={st.first} class:last={st.last} role="button" tabindex="-1" title={stackSays(st)} onclick={(e) => stackClick(e, path)}></span>
+{/snippet}
+{#snippet stackBadge(st: StackTile, path: string)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <span class="chp pile" class:open={!st.folded} role="button" tabindex="-1" title={stackSays(st)} onclick={(e) => stackClick(e, path)}>{@html glyphSvg("⧈", 12)}{st.shown.items.length}</span>
+{/snippet}
+
 {#snippet gridCell(item: MediaItem, i: number)}
-  {@const rel = relatedFor(item)}
+  {@const st = stacks.tile(item.path)}
   {@const trow = inTrashFolder ? trashRowFor(item) : undefined}
   {@const len = settings.s.tileInfo.duration && item.kind === "video" ? durations[item.path] : undefined}
   <button
     class="cell"
+    data-path={item.path}
     class:active={i === activeIndex}
-    class:selected={selected.has(item.path)}
+    class:selected={chosen(item)}
     class:pick={item.flag === "pick"}
     class:reject={item.flag === "reject"}
     class:gone={item.missing}
-    class:related={!!rel}
-    class:rel-start={!!rel && rel.index === 0}
-    class:rel-mid={!!rel && rel.index > 0 && rel.index < rel.count - 1}
-    class:rel-end={!!rel && rel.index === rel.count - 1}
-    class:rel-collapsed={isCollapsedRepresentative(item, rel)}
-    class:rel-mother={rel?.role === "mother"}
-    class:rel-derivative={rel?.role === "derivative"}
     onclick={(e) => gridCellClick(e, i)}
     ondblclick={() => { setActiveTo(i); setView("loupe"); }}
     oncontextmenu={(e) => openContextMenu(e, item, i)}
@@ -4514,26 +4191,10 @@
     ondragend={endMediaDrag}
     title={item.missing
       ? `File not found — ${item.path}\nIts marks are kept. Right-click to relink or forget it.`
-      : relatedFor(item)
-        ? relatedTitle(item)
-        : undefined}
+      : undefined}
   >
-    {#if rel}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <span
-        class="stackline"
-        class:dbl={relatedCollapsed(rel)}
-        role="button"
-        tabindex="-1"
-        title={relatedCollapsed(rel) ? `Expand stack (${rel.count})` : "Collapse stack"}
-        onclick={(e) => toggleStack(e, rel, item.path)}
-      ></span>
-    {/if}
-    <!-- The stack line lives OUTSIDE this clipping wrapper (as a sibling above)
-         so its bar can bleed past the tile edge into the grid gap — see
-         .stackline CSS. Everything that still needs rounded-corner clipping
-         (the thumbnail image, reject dim, badges) moves in here instead. -->
+    {#if st}{@render stackEdge(st, item.path)}{/if}
+    <!-- The stack's edge is outside this clipping wrapper, in the gap above. -->
     <div class="cellclip" class:named={settings.s.tileInfo.name || inTrashFolder}>
       <Thumb {item} size={gridThumbTier} armed={i === activeIndex} badge={false} />
       {#if inTrashFolder}
@@ -4548,19 +4209,14 @@
              themselves, so none has to be placed around the others. -->
         <span class="edge top"><span class="tl">
           {#if item.flag === "pick"}<span class="fl pick">✓</span>{:else if item.flag === "reject"}<span class="fl x">✕</span>{/if}
-          {#if tileKind(item, rel)}<span class="chp kind" class:raw={item.kind === "raw"}>{tileKind(item, rel)}</span>{/if}
-          {#if rel}
-            {#each stackBadges(item, rel) as b}<span class="chp stk">{b}</span>{/each}
-            {#if !pairOnly(rel)}<span class="chp rel-role">{relatedRoleLabel(rel)}</span>{/if}
-            {#if rel.group.orphaned && rel.index === 0}
-              <span class="chp rel-orphan" title="Original source is no longer present — these are its edits/exports">no orig</span>
-            {/if}
-          {/if}
+          {#if st?.folded && partlyRejected(st.shown.items)}
+            {@const part = partlyRejected(st.shown.items)!}
+            <span class="chp part" title={part.long}><span class="all">{part.short} rejected</span><span class="few">✕ {part.short}</span></span>
+          {:else if tileKind(item, st)}<span class="chp kind" class:raw={item.kind === "raw"}>{#if st?.folded}<span class="all">{tileKind(item, st)}</span><span class="few">{item.kind === "raw" ? "RAW" : "JPEG"}</span>{:else}{tileKind(item, st)}{/if}</span>{/if}
         </span>
         <span class="tr">
           {#if origins.sign(item.path)}<span class="chp gcopy" title="From Google Photos, usually compressed">{@html glyphSvg("☁", 13)}</span>{/if}
           {#if derivativeBadge(item.name)}<span class="chp deriv" title="Exported by FoxCull ({derivativeBadge(item.name)})">{derivativeBadge(item.name)}</span>{/if}
-          {#if item.missing}<span class="gonemark" title="File not found — right-click to relink">?</span>{/if}
           {#if item.label}<span class="lbl-dot" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
         </span></span>
         <span class="edge bottom"><span class="bl">
@@ -4574,7 +4230,7 @@
           {#if item.tags.length}
             <span class="chp tagdot" title={item.tags.join(", ")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.2V4.5a1 1 0 0 1 1-1h6.7a2 2 0 0 1 1.4.6l7.3 7.3a2 2 0 0 1 0 2.8l-5.7 5.7a2 2 0 0 1-2.8 0l-7.3-7.3a2 2 0 0 1-.6-1.4z"/><circle cx="8" cy="8" r="1.4"/></svg></span>
           {/if}
-          {#if rel && isCollapsedRepresentative(item, rel)}{@const c = stackCount(rel)}<span class="chp rel-count" class:part={c.part} title={c.title}>{c.text}</span>{/if}
+          {#if st?.first}{@render stackBadge(st, item.path)}{/if}
           {#if len != null}<span class="chp dur">{fmtDur(len)}</span>{/if}
         </span></span>
       </span>
@@ -4583,44 +4239,23 @@
 {/snippet}
 
 {#snippet stripCellSnip(item: MediaItem, i: number)}
-  {@const rel = relatedFor(item)}
+  {@const st = stacks.tile(item.path)}
   <button
     class="scell"
+    data-path={item.path}
     class:active={i === activeIndex}
-    class:selected={selected.has(item.path)}
+    class:selected={chosen(item)}
     class:pick={item.flag === "pick"}
     class:reject={item.flag === "reject"}
     class:gone={item.missing}
-    class:related={!!rel}
-    class:rel-start={!!rel && rel.index === 0}
-    class:rel-mid={!!rel && rel.index > 0 && rel.index < rel.count - 1}
-    class:rel-end={!!rel && rel.index === rel.count - 1}
-    class:rel-collapsed={isCollapsedRepresentative(item, rel)}
     onclick={(e) => gridCellClick(e, i)}
     ondblclick={() => { setActiveTo(i); setView("loupe"); }}
     oncontextmenu={(e) => openContextMenu(e, item, i)}
-    title={rel ? relatedTitle(item) : undefined}
   >
-    {#if rel}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <span
-        class="stackline"
-        class:dbl={relatedCollapsed(rel)}
-        role="button"
-        tabindex="-1"
-        title={relatedCollapsed(rel) ? `Expand stack (${rel.count})` : "Collapse stack"}
-        onclick={(e) => toggleStack(e, rel, item.path)}
-      ></span>
-    {/if}
-    <!-- Same reasoning as gridCell: keep the stack line out of the clipped
-         wrapper so it can bleed into the strip gap between same-stack tiles. -->
+    {#if st}{@render stackEdge(st, item.path)}{/if}
     <div class="cellclip">
       <Thumb {item} size={stripThumbTier} armed={i === activeIndex} badge={false} />
-      {#if rel}
-        {#if stackBadges(item, rel).length}<span class="s-rel">{shortRelatedBadge(rel)}</span>{/if}
-        {#if isCollapsedRepresentative(item, rel)}{@const c = stackCount(rel)}<span class="s-count" class:part={c.part}>{c.text}</span>{/if}
-      {/if}
+      {#if st?.first}<span class="s-count" class:part={st.folded && !!partlyRejected(st.shown.items)}>{@render stackBadge(st, item.path)}</span>{/if}
       {#if item.label}<span class="s-lbl" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
       {#if openFilm.has(item.path)}<span class="chp filmdot s-film" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
       {#if item.rating > 0}<span class="s-stars">{"★".repeat(item.rating)}</span>{/if}
@@ -4629,7 +4264,7 @@
       {#if item.flag === "pick"}<span class="s-pick">✓</span>{/if}
       {#if item.missing}<span class="gonemark sm" title="File not found — right-click to relink">?</span>{/if}
       {#if derivativeBadge(item.name)}<span class="s-deriv">{derivativeBadge(item.name)}</span>{/if}
-      {#if tileKind(item, rel)}<span class="s-kind" class:raw={item.kind === "raw"}>{tileKind(item, rel)}</span>{/if}
+      {#if !st?.folded && tileKind(item, st)}<span class="s-kind" class:raw={item.kind === "raw"}>{tileKind(item, st)}</span>{/if}
     </div>
   </button>
 {/snippet}
@@ -4798,7 +4433,19 @@
 
       <span class="div"></span>
 
-      <!-- sort + grouping + stack display -->
+      {#if stacks.count}
+        <button
+          class="chip stacksBtn"
+          class:on={stacks.allFolded}
+          aria-pressed={stacks.allFolded}
+          onclick={toggleStacks}
+          title={`${stacks.count} ${stacks.count === 1 ? "stack" : "stacks"} here: RAW with JPEG, bursts, edited copies. ${stacks.allFolded ? "Folded, each is one photo and a mark goes to all of it. Open them all" : "Open, each file is on its own. Fold them all"} (${isMac ? "⇧" : "Shift+"}O), or the one you're on (O)`}
+        >
+          {@html glyphSvg("⧈", 15)}<span>{stacks.count}</span>
+        </button>
+      {/if}
+
+      <!-- sort + grouping -->
       <div class="grp arrange">
         <button
           class="chip arrangeBtn"
@@ -5100,8 +4747,8 @@
         bind:page={settingsPage}
         onclose={closeSettings}
         onfilmstrip={setFilmstripDock}
-        onstacks={(m) => (m === "expanded" ? setRelatedMode("expanded") : collapseAllRelated())}
-        foldableCount={relatedHiddenCount}
+        onstacks={(m) => stacks.fold(m === "collapsed")}
+        foldableCount={stacks.hidden}
         currentDir={several ? openLabel : currentDir}
         folderCount={inTrashFolder ? 0 : baseView.filter((i) => !i.missing).length}
         {preparing}
@@ -5143,6 +4790,10 @@
             <div class="kbRow"><span class="keys"><kbd>I</kbd></span><span>Info overlay</span></div>
             <div class="kbRow"><span class="keys"><kbd>B</kbd></span><span>Hide / show the filmstrip</span></div>
             <div class="kbRow"><span class="keys"><kbd>Tab</kbd></span><span>Hide / show the sidebar (Focus)</span></div>
+            <div class="kbGroup">Stacks</div>
+            <div class="kbRow"><span class="keys"><kbd>O</kbd></span><span>Fold or open the stack you're on</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>O</kbd></span><span>Fold or open all of them</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>X</kbd></span><span>Keep this one, reject the rest of its stack</span></div>
             <div class="kbGroup">Edit</div>
             <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Edit: a photo in Develop, videos into the open film</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Start a new film with the selected videos</span></div>
@@ -5427,7 +5078,11 @@
           <DetailsView
             items={view}
             {activeIndex}
-            {selected}
+            isChosen={chosen}
+            stackOf={(it) => {
+              const t = stacks.tile(it.path);
+              return t?.folded ? { n: t.shown.items.length, title: stackSays(t) } : null;
+            }}
             onrowclick={gridCellClick}
             onrowdblclick={(i) => { setActiveTo(i); setView("loupe"); }}
             onrowcontext={(e, item, i) => openContextMenu(e, item, i)}
@@ -5483,7 +5138,7 @@
       <div class="info trashInfo">
         <span class="activeIdentity">
           {#if selectionSummary}
-            <span class="name" title={`Active: ${active.name}`}>{selectionSummary.count} selected</span>
+            <span class="name" title={`Active: ${active.name}`}>{selectionSummary.name}</span>
             <span class="meta selSum">{selectionSummary.text}</span>
           {:else}
             <span class="name" title={active.path}>{active.name}</span>
@@ -5501,7 +5156,7 @@
       <div class="info">
         <span class="activeIdentity">
           {#if selectionSummary}
-            <span class="name" title={`Active: ${active.name}`}>{selectionSummary.count} selected</span>
+            <span class="name" title={`Active: ${active.name}`}>{selectionSummary.name}</span>
             <span class="meta selSum">{selectionSummary.text}</span>
           {:else}
             <span class="name" title={active.path}>{active.name}</span>
@@ -5511,7 +5166,7 @@
                 {@html glyphSvg("🗑", 13)} {row ? `from ${row.orig}` : "origin unknown"}
               </span>
             {:else}
-              <span class="meta">{active.kind.charAt(0).toUpperCase() + active.kind.slice(1)} · {activeIndex + 1} of {view.length}</span>
+              <span class="meta">{actionTargets.length > 1 ? `1 stack, ${actionTargets.length} files` : active.kind.charAt(0).toUpperCase() + active.kind.slice(1)} · {activeIndex + 1} of {view.length}</span>
             {/if}
           {/if}
         </span>
@@ -5657,7 +5312,8 @@
   {/if}
 
   {#if menu}
-    <ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onclose={() => (menu = null)} />
+    <!-- "?": its rows are worked out once more while it closes. -->
+    <ContextMenu x={menu?.x ?? 0} y={menu?.y ?? 0} entries={menu?.entries ?? []} onclose={() => (menu = null)} />
   {/if}
 </div>
 
@@ -6195,10 +5851,10 @@
   .scanHint { margin: 4px 0 0; font-size: var(--fs-sm); max-width: 380px; color: var(--text-faint); line-height: 1.5; }
 
   /* The photo is the tile: it fills the cell to its edge. What marks it (the
-     selection ring, the stack's gold line, the pick and reject tabs) sits in
+     selection ring, a stack's edge, the pick and reject tabs) sits in
      the gaps around it, so nothing covers the picture or changes its size.
      Clipping to the rounded corners is .cellclip's job, not the cell's: the
-     gold line has to reach past the tile into the gap. */
+     edge has to reach past the tile into the gap. */
   .cell { position: relative; display: block; width: 100%; height: 100%; padding: 0; border: 0; border-radius: var(--radius-sm); background: none; }
   .cell .cellclip { border-radius: var(--radius-sm); }
   .cell .cellclip::after {
@@ -6224,10 +5880,8 @@
   .app[data-badges="minimal"] .cell .br,
   .app[data-badges="minimal"] .cell .gcopy,
   .app[data-badges="minimal"] .cell .tl .chp { display: none; }
-  .cell .br > *,
-  .cell .rel-role { transition: opacity var(--dur-fast) ease; }
-  .app[data-badges="standard"] .cell:not(:hover):not(.active):not(.selected) .br > :is(.cutdot, .evtdot, .tagdot),
-  .app[data-badges="standard"] .cell:not(:hover):not(.active):not(.selected) .rel-role { opacity: 0; }
+  .cell .br > * { transition: opacity var(--dur-fast) ease; }
+  .app[data-badges="standard"] .cell:not(:hover):not(.active):not(.selected) .br > :is(.cutdot, .evtdot, .tagdot) { opacity: 0; }
   /* Pick and reject, readable across a whole grid at a glance: a short green
      tab standing on the top edge of a picked tile, a red one hanging from the
      bottom edge of a rejected one (owner's ask, 2026-10-04). Unmarked tiles
@@ -6267,75 +5921,40 @@
   .scell.gone { border-style: dashed; border-color: color-mix(in srgb, var(--warn, #d9a441) 60%, transparent); }
   .scell.gone.active { border-color: var(--accent); }
 
-  /* Clips the thumbnail + overlay badges to the tile's rounded corners — the
-     job .cell's own overflow:hidden used to do before it had to let the
-     stackline bleed out. Sits below .stackline (lower in DOM, no z-index
-     conflict since stackline is a sibling, not a descendant). */
+  /* Clips the picture and its badges to the tile's rounded corners. */
   .cellclip { position: relative; width: 100%; height: 100%; overflow: hidden; border-radius: var(--radius-xs); }
   .scell .cellclip { border-radius: var(--radius-xs); }
 
-  /* Related/stack tiles: a single golden line on top for an expanded stack,
-     a double line for a collapsed stack. The band is the click target (toggles
-     expand/collapse) and shows a subtle hover wash. */
-  .stackline {
-    position: absolute;
-    top: 0; left: 0; right: 0;
-    height: 8px;
-    z-index: 5;
-    cursor: pointer;
-    background: transparent;
-    transition: background 0.12s ease;
-  }
-  /* The bar runs full-bleed by default so adjacent tiles of the SAME stack join
-     into one continuous golden line. Only the group's outer ends get a rounded
-     cap — which both closes off a lone/collapsed stack and leaves a clear break
-     between two neighbouring stacks. Non-edge sides extend past the tile by
-     border-width(2px) + half the grid/strip gap(3px) so two neighbouring
-     same-stack bars meet (with a safe 1px overlap) in the middle of the gap
-     instead of stopping dead at each tile's own edge. .cell/.scell no longer
-     clip (see .cellclip above), so this bleed is actually visible. */
-  .stackline::before {
+  /* Stacks, said quietly. Folded: the edge of a second print behind the photo.
+     Open: a hairline over its photos, joined across the gaps between them. The
+     band above the tile folds and opens it. */
+  .stk { position: absolute; top: -10px; left: 0; right: 0; height: 9px; z-index: 5; cursor: pointer; }
+  .stk::before {
     content: "";
     position: absolute;
-    left: -5px; right: -5px;
-    top: 2.5px;
-    height: 2.5px;
-    background: var(--stack);
-    transition: background 0.12s ease, top 0.12s ease;
+    left: -3px;
+    right: -3px;
+    top: 3px;
+    height: 2px;
+    background: color-mix(in srgb, var(--text) 40%, transparent);
+    transition: background var(--dur-fast) ease;
   }
-  .stackline.dbl::before { top: 1px; }
-  .stackline.dbl::after {
-    content: "";
-    position: absolute;
-    left: -5px; right: -5px;
-    top: 4.5px;
-    height: 2.5px;
-    background: var(--stack);
-    transition: background 0.12s ease;
-  }
-  /* Rounded cap at the true start / end of a stack (and both, when a stack is
-     collapsed to a single representative tile). */
-  .rel-start .stackline::before,
-  .rel-start .stackline.dbl::after { left: 3px; border-top-left-radius: 2px; border-bottom-left-radius: 2px; }
-  .rel-end .stackline::before,
-  .rel-end .stackline.dbl::after { right: 3px; border-top-right-radius: 2px; border-bottom-right-radius: 2px; }
-  .rel-collapsed .stackline::before,
-  .rel-collapsed .stackline.dbl::after { left: 3px; right: 3px; border-radius: 2px; }
-  .stackline:hover { background: color-mix(in srgb, var(--stack) 16%, transparent); }
-  .stackline:hover::before,
-  .stackline:hover::after { background: var(--stack-strong); }
-
-  .cell .stackline { top: -10px; } /* in the gap above the photo */
+  .stk.first::before { left: 2px; border-radius: 2px 0 0 2px; }
+  .stk.last::before { right: 2px; border-radius: 0 2px 2px 0; }
+  .stk.folded::before { left: 6px; right: 6px; top: 6px; height: 3px; border-radius: 3px 3px 0 0; }
+  /* The ring takes the first 4 px of the gap: the edge stands on top of it. */
+  :is(.active, .selected) > .stk.folded::before { top: 2px; }
+  .stk:hover::before { background: color-mix(in srgb, var(--text) 72%, transparent); }
   .ov { container: tile / inline-size; position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 3; pointer-events: none; }
   .edge { position: absolute; left: 6px; right: 6px; display: flex; justify-content: space-between; gap: 4px; }
   .edge.top { top: 6px; }
   .edge.bottom { bottom: 6px; }
   .tl, .tr, .bl, .br { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .tr, .bl, .br { flex: 0 0 auto; }
-  .stars .few { display: none; }
+  .few { display: none; }
   @container tile (max-width: 150px) {
-    .stars .all { display: none; }
-    .stars .few { display: inline; }
+    .all { display: none; }
+    .few { display: inline; }
   }
   /* A narrow portrait clip has room for its length and nothing beside it. */
   @container tile (max-width: 112px) {
@@ -6368,9 +5987,10 @@
   .chp.devdot svg, .s-dev svg { display: block; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
   .s-dev { position: absolute; right: 3px; bottom: 3px; padding: 1px 2px; border-radius: 4px; background: rgba(12, 13, 14, 0.62); color: #fff; }
   .chp.dur { font-variant-numeric: tabular-nums; }
-  .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
-  .chp.rel-count.part, .s-count.part { background: color-mix(in srgb, var(--reject) 78%, #000); color: #fff; }
-  .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }
+  .chp.pile { gap: 3px; padding: 0 5px; font-variant-numeric: tabular-nums; pointer-events: auto; cursor: pointer; transition: background var(--dur-fast) ease; }
+  .chp.pile.open { background: rgba(255, 255, 255, 0.82); color: #17181b; }
+  .chp.pile:hover { background: rgba(12, 13, 15, 0.92); color: #fff; }
+  .chp.part { background: color-mix(in srgb, var(--reject) 80%, #000); }
   .chp.deriv { background: color-mix(in srgb, var(--accent) 88%, #000); color: var(--accent-on); letter-spacing: 0.03em; }
   .chp.gcopy { padding: 0 4px; opacity: 0.85; }
   .chp.tagdot, .chp.filmdot { padding: 0 4px; }
@@ -6405,14 +6025,10 @@
   .scell { position: relative; width: 100%; height: 100%; border: 2px solid transparent; border-radius: var(--radius-xs); padding: 0; background: var(--viewport-bg); }
   .scell.selected { border-color: var(--select); }
   .scell.active { border-color: var(--accent); }
-  .scell.reject { opacity: 0.45; }
-  /* Strip tiles: same golden stack line, sized down and drawn over the top edge
-     (no reserved band) so strip layout stays compact. */
-  .scell .stackline { height: 6px; }
-  .scell .stackline::before { top: 1.5px; height: 2px; }
-  .scell .stackline.dbl::before { top: 0.5px; }
-  .scell .stackline.dbl::after { top: 3px; height: 2px; }
-  .scell.related .s-rel { top: 8px; }
+  .scell.reject .cellclip { opacity: 0.45; } /* not the line of its stack */
+  .scell > .stk { top: -9px; left: -2px; right: -2px; height: 8px; }
+  .scell > .stk.folded::before { top: 4px; }
+  .scell > .stk:not(.folded)::before { top: 4px; }
   .s-lbl { position: absolute; top: 3px; right: 3px; width: 10px; height: 10px; border-radius: 2px; }
   .s-deriv {
     position: absolute; bottom: 2px; right: 3px;
@@ -6436,21 +6052,10 @@
   .s-stars { position: absolute; bottom: 2px; left: 3px; font-size: var(--fs-xs); color: var(--photo-star); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
   .s-x { position: absolute; top: 2px; left: 4px; color: var(--photo-reject); font-weight: var(--fw-semibold); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
   .s-pick { position: absolute; top: 2px; left: 4px; color: var(--photo-pick); font-weight: var(--fw-semibold); text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
-  .scell.related .s-x,
-  .scell.related .s-pick { top: 21px; }
-  .s-rel,
-  .s-count {
-    position: absolute;
-    z-index: 3;
-    border-radius: var(--radius-xs);
-    background: rgba(0,0,0,0.6);
-    color: #fff;
-    font-weight: var(--fw-semibold);
-    text-shadow: none;
-    line-height: 1;
-  }
-  .s-rel { top: 3px; left: 3px; max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 4px; font-size: var(--fs-xs); }
-  .s-count { right: 3px; bottom: 3px; min-width: 15px; padding: 2px 3px; font-size: var(--fs-xs); text-align: center; }
+  .s-count { position: absolute; right: 2px; top: 2px; z-index: 3; }
+  .scell:has(.s-count) .s-lbl { right: 36px; }
+  .s-count.part .chp { background: color-mix(in srgb, var(--reject) 80%, #000); }
+  .s-count .chp { height: 15px; padding: 0 4px; line-height: 15px; }
 
   .info { display: flex; align-items: center; gap: 10px; padding: 5px 12px; border-top: 1px solid var(--border); background: var(--bg-panel); }
   .info .name { font-weight: var(--fw-semibold); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
