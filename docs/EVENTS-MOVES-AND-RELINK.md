@@ -45,7 +45,7 @@ Two consequences worth internalising:
 
 ### What an event is
 
-A named virtual collection — "Munnar trip", "Rashi's birthday" — stored as
+A named virtual collection — "Munnar trip", "Mum's birthday" — stored as
 metadata, **not** as a folder. The photos stay exactly where they are filed. An
 event spans any number of directories, which is the whole point: shots from your
 S23 Ultra, your sister's S22+, your dad's S23 and the Mavic Mini can live in four
@@ -292,7 +292,7 @@ foxcull.exe catalog --drive P: move --batch moves.jsonl
 # events and tags
 foxcull.exe catalog --drive P: event add    --name "Munnar trip" --paths paths.txt
 foxcull.exe catalog --drive P: event cover  --name "Munnar trip" --path  "…/DSC_0042.JPG"
-foxcull.exe catalog --drive P: tag   add    --tag  "people:rashi" --paths paths.txt
+foxcull.exe catalog --drive P: tag   add    --tag  "people:mum" --paths paths.txt
 
 # housekeeping
 foxcull.exe catalog --drive P: scan --relink     # same pass the app runs

@@ -43,6 +43,8 @@ jobs:
         run: node scripts/check-edit-model.mjs
       - name: Camera names and Google copies
         run: node scripts/check-library.mjs
+      - name: Nothing private in a public repo
+        run: node scripts/check-private.mjs
       - name: Frontend build
         run: npm run build
       # tauri-build's resource check requires the ffmpeg sidecar path to exist;

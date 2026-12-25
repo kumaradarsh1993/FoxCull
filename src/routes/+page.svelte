@@ -11,7 +11,6 @@
     LABEL_BY_DIGIT,
     LABEL_VAR,
     type MediaItem,
-    type PhotoExportOptions,
     type TreeDir,
     type LibraryInfo,
     type TrashItem,
@@ -45,6 +44,12 @@
   import FilmChip from "$lib/components/edit/FilmChip.svelte";
   import FilmSaid from "$lib/components/edit/FilmSaid.svelte";
   import { hear, tell, type PlayerState, type ViewerInfo, type ViewerKey, type ViewerShow } from "$lib/second-screen";
+  import { develop, isPhoto, type DevelopUndo } from "$lib/develop-session.svelte";
+  import DevelopPanel from "$lib/components/develop/DevelopPanel.svelte";
+  import DevelopStage from "$lib/components/develop/DevelopStage.svelte";
+  import DevelopMenu from "$lib/components/develop/DevelopMenu.svelte";
+  import ExportSheet from "$lib/components/develop/ExportSheet.svelte";
+  import { photoExport, type Outcome } from "$lib/photo-export.svelte";
   import { pad, PAD_ACTIONS, buttonName, type PadActionId } from "$lib/gamepad.svelte";
 
   type FlagFilter = "all" | "pick" | "reject" | "unflagged";
@@ -490,13 +495,14 @@
 
   /** True while any toolbar popover/menu is open (they share light-dismiss). */
   function anyPopoverOpen(): boolean {
-    return filtersOpen || arrangeOpen || clearOpen || castOpen;
+    return filtersOpen || arrangeOpen || clearOpen || castOpen || developOpen;
   }
   function closeAllPopovers() {
     filtersOpen = false;
     arrangeOpen = false;
     clearOpen = false;
     castOpen = false;
+    developOpen = false;
   }
   // Light dismiss, the way every native menu works: pressing anywhere outside
   // an open popover (or its toggle) closes it. Toggles keep working because
@@ -504,7 +510,7 @@
   function onGlobalPointerDown(e: PointerEvent) {
     if (!anyPopoverOpen()) return;
     const t = e.target as HTMLElement | null;
-    if (t?.closest(".filtermenu, .arrangeMenu, .clearMenu, .castMenu, .arrange, .filterwrap, .clearWrap, .castWrap, .gear")) return;
+    if (t?.closest(".filtermenu, .arrangeMenu, .clearMenu, .castMenu, .arrange, .filterwrap, .clearWrap, .castWrap, .developWrap, .gear")) return;
     closeAllPopovers();
   }
   let treeCollapsed = $state(false);
@@ -558,7 +564,7 @@
   };
 
   // ── events ────────────────────────────────────────────────────────────────
-  // An event ("Monar trip", "Rashi's birthday") is a virtual collection stored
+  // An event ("Monar trip", "Mum's birthday") is a virtual collection stored
   // as catalog metadata, deliberately NOT a folder: the same event spans any
   // number of directories, so the block it forms in the grid stays whole no
   // matter how the shots are filed on disk. An item may belong to several; the
@@ -1843,7 +1849,10 @@
   });
   onMount(() => {
     const offs = [
-      hear("viewer-hello", () => viewerShow && tell("viewer", "viewer-show", viewerShow)),
+      hear("viewer-hello", () => {
+        if (viewerShow) tell("viewer", "viewer-show", viewerShow);
+        tell("viewer", "viewer-live", developLive);
+      }),
       hear("viewer-closed", onViewerClosed),
       hear("viewer-player", (s) => (viewerPlayer = s)),
       hear("viewer-pick", (path) => activatePath(path)),
@@ -2012,6 +2021,121 @@
     await api.stashSet("clips", clipRefs(ts));
     const vids = ts.filter((i) => i.kind === "video").length;
     showUndoToast(vids ? `Copied ${vids} video${vids === 1 ? "" : "s"}. Click a place on the timeline in Edit and press ${MOD}V.` : "Copied, but a film only takes videos");
+  }
+
+  // ── Develop: light, colour and looks for photos ───────────────────────────
+  // The settings live in $lib/develop-session.svelte.ts, the panel and the live
+  // picture in components/develop/. Here is only what ties them to the library.
+  develop.onundo = (e) => {
+    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "develop", ...e }];
+    redoStack = [];
+    api.logEvent(`DEVELOP ${e.label}`);
+  };
+  develop.say = (m) => showUndoToast(m);
+  let developTargets = $derived(actionTargets.filter((i) => isPhoto(i) && !i.missing));
+  let developStage = $state<ReturnType<typeof DevelopStage> | null>(null);
+  /** The live picture lies over the photo in Focus. */
+  let developing = $derived(develop.open && viewMode === "loupe" && !viewerOn && !!develop.item && !develop.item.missing && !develop.failed);
+  /** The panel was closed: the live picture stays until Focus has its own. */
+  let developLeaving = $state<{ item: MediaItem; develop: typeof develop.shown } | null>(null);
+  let developTurn = 0; // which way the last step went
+  let developAt = 0;
+  let developNear = $derived.by(() => {
+    if (!developing) return [];
+    const i = activeIndex;
+    const dir = untrack(() => developTurn) < 0 ? -1 : 1;
+    // Four photos are kept open by the engine: this one, two ahead, one back.
+    return [view[i + dir], view[i + 2 * dir], view[i - dir]].filter((it) => isPhoto(it) && !it.missing).map((it) => ({ item: it, develop: develop.saved.get(it.path) ?? null }));
+  });
+  $effect.pre(() => {
+    const it = develop.open && !inTrashFolder ? active : null;
+    const i = activeIndex;
+    untrack(() => {
+      developTurn = i - developAt;
+      developAt = i;
+      develop.show(it);
+    });
+  });
+  // On the second screen the picture follows the sliders too.
+  let developLive = $derived(develop.open && develop.item && !develop.item.missing ? { path: develop.item.path, develop: develop.shown, before: develop.before } : null);
+  $effect(() => {
+    if (viewerOn) tell("viewer", "viewer-live", developLive);
+  });
+  let beforeTimer: ReturnType<typeof setTimeout> | undefined;
+  // Which photos of this folder have settings (the marks on the tiles).
+  $effect(() => {
+    void [items, items.length, currentDir];
+    untrack(() => void develop.learn(items.filter(isPhoto).map((i) => i.path)));
+  });
+  /** Develop for the whole selection, over the bottom bar. */
+  let developOpen = $state(false);
+  function openDevelopMenu() {
+    closeAllPopovers();
+    develop.start();
+    developOpen = true;
+  }
+  /** Every way to export photos leads to the one window. */
+  function openExport(ts: MediaItem[]) {
+    const photos = ts.filter((i) => isPhoto(i) && !i.missing);
+    if (!photos.length) return showUndoToast("Nothing to export here: this is for photos");
+    closeAllPopovers();
+    photoExport.open(photos);
+  }
+  async function afterExport(o: Outcome) {
+    if (currentDir && (o.made.length || o.rejected.length)) await refreshAfterMediaOutput(active?.path ?? null);
+  }
+  function showRejects() {
+    clearAllFilters();
+    settings.set({ typeFilter: "raw" });
+    flagFilter = "reject";
+    setView("grid");
+  }
+  /** It keeps its place while you visit the grid; it only shows with a photo. */
+  let developShown = $derived(develop.open && !inTrashFolder && (viewMode === "loupe" || viewerOn));
+  function toggleDevelop() {
+    if (developShown) {
+      if (developing && develop.item) {
+        const left = { item: develop.item, develop: develop.shown };
+        developLeaving = left;
+        setTimeout(() => developLeaving === left && (developLeaving = null), 6000);
+      }
+      develop.open = false;
+      return;
+    }
+    if (inTrashFolder || !currentDir) return;
+    developLeaving = null;
+    develop.start();
+    develop.open = true;
+    if (viewMode !== "loupe" && !viewerOn) setView("loupe");
+  }
+  /** Keys of Develop, before the library's own. True when it was one. */
+  function developKey(e: KeyboardEvent, k: string): boolean {
+    if (inTrashFolder) return false;
+    const mod = e.ctrlKey || e.metaKey;
+    const paths = () => developTargets.map((i) => i.path);
+    if (mod && e.shiftKey && k === "e" && developTargets.length) {
+      openExport(developTargets);
+      e.preventDefault();
+      return true;
+    }
+    if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
+    else if (mod && e.shiftKey && k === "v" && developTargets.length) develop.paste(paths());
+    else if (mod && e.altKey && k === "v" && developTargets.length) develop.asPrevious(paths());
+    else if (mod || e.altKey) return false;
+    // E edits: a photo here, a video in the film. In a mixed selection the active
+    // one decides.
+    else if (k === "e" && !e.shiftKey && active?.kind !== "video" && (developTargets.length || develop.open)) { if (!e.repeat) toggleDevelop(); }
+    else if (k === "a" && developTargets.length) { if (!e.repeat) void (developTargets.length === 1 && develop.path === developTargets[0].path ? develop.autoHere() : develop.autoMany(paths())); }
+    else if (k === "z" && developing) developStage?.zoom();
+    else if ((e.code === "Backslash" || e.key === "\\") && develop.open) {
+      develop.before = develop.changed;
+      // Pressed over on the second screen, the key is never heard to come up.
+      clearTimeout(beforeTimer);
+      if (viewerOn) beforeTimer = setTimeout(() => (develop.before = false), 900);
+    }
+    else return false;
+    e.preventDefault();
+    return true;
   }
 
   function targets(): MediaItem[] {
@@ -2379,7 +2503,8 @@
     const near: string[] = [];
     const tryAt = (i: number) => {
       const it = view[i];
-      if (it && (it.kind === "image" || it.kind === "raw")) near.push(it.path);
+      // With the Develop panel open its stage gets the neighbours ready itself.
+      if (it && (it.kind === "image" || it.kind === "raw") && !(develop.open && develop.saved.has(it.path))) near.push(it.path);
     };
     for (let k = 1; k <= PREFETCH_AHEAD; k++) tryAt(activeIndex + dir * k);
     // 4K previews are four times the memory, so only the last one stays warm.
@@ -2500,7 +2625,8 @@
    *  NOT redoable: "redo" on a delete would silently re-trash files while the
    *  user is stepping back through history. */
   type DeleteEntry = { kind: "delete"; label: string; stored: string[] };
-  type UndoEntry = MarkEntry | DeleteEntry;
+  type DevelopEntry = { kind: "develop" } & DevelopUndo;
+  type UndoEntry = MarkEntry | DeleteEntry | DevelopEntry;
   const UNDO_CAP = 100;
   let undoStack = $state<UndoEntry[]>([]);
   let redoStack = $state<UndoEntry[]>([]);
@@ -2611,6 +2737,7 @@
     if (tagsTouched) refreshTags();
   }
   async function undoLast() {
+    develop.save(); // a slider moved a moment ago is the last thing done
     const e = undoStack.at(-1);
     if (!e) {
       showUndoToast("Nothing to undo");
@@ -2644,7 +2771,8 @@
     }
     undoStack = undoStack.slice(0, -1);
     redoStack = [...redoStack, e];
-    await applySnaps(e.before);
+    if (e.kind === "develop") await develop.write(e.before);
+    else await applySnaps(e.before);
     showUndoToast(`Undid: ${e.label}`);
     api.logEvent(`UNDO ${e.label}`);
   }
@@ -2657,7 +2785,8 @@
     redoStack = redoStack.slice(0, -1);
     if (e.kind === "delete") return; // never re-delete from history (see DeleteEntry)
     undoStack = [...undoStack, e];
-    await applySnaps(e.after);
+    if (e.kind === "develop") await develop.write(e.after);
+    else await applySnaps(e.after);
     showUndoToast(`Redid: ${e.label}`);
     api.logEvent(`REDO ${e.label}`);
   }
@@ -3348,7 +3477,6 @@
 
     const videos = ts.filter((i) => i.kind === "video").length;
     const stills = ts.length - videos;
-    const raws = ts.filter((i) => i.kind === "raw").length;
     const same = <T,>(f: (i: MediaItem) => T): T | null => (ts.every((i) => f(i) === f(ts[0])) ? f(ts[0]) : null);
 
     // Events: a tick means the whole selection is in it, and choosing it again
@@ -3393,8 +3521,25 @@
         : []),
       ...(videos >= 2 ? [{ label: "Merge into one video…", icon: "⧉", action: openMerge } as MenuEntry] : []),
       ...(videos ? [{ label: "Make a reel to music…", icon: "♫", action: () => void openReel() } as MenuEntry] : []),
-      ...(stills ? [{ label: "Export to a folder…", icon: "⇩", action: () => exportTargets() } as MenuEntry] : []),
-      ...(raws ? [{ label: raws > 1 ? "Make JPEGs beside the RAWs" : "Make a JPEG beside the RAW", icon: "⤓", action: () => exportRawToJpeg(ctx) } as MenuEntry] : []),
+      ...(stills
+        ? [
+            {
+              label: "Develop",
+              icon: "≡",
+              sub: [
+                { label: stills > 1 ? `Auto for ${stills} photos` : "Auto", icon: "⚡", keys: "A", action: () => void develop.autoMany(developTargets.map((i) => i.path)) },
+                { label: "Looks…", icon: "▦", action: openDevelopMenu },
+                { separator: true },
+                { label: "Copy settings", icon: "⧉", keys: `${MOD}${isMac ? "⇧" : "Shift+"}C`, disabled: !develop.saved.has(ctx.path), action: () => develop.copy(ctx.path) },
+                { label: "Paste settings", icon: "⤓", keys: `${MOD}${isMac ? "⇧" : "Shift+"}V`, disabled: !develop.clip, action: () => develop.paste(developTargets.map((i) => i.path)) },
+                { label: "Reset", icon: "⟲", disabled: !ts.some((i) => develop.saved.has(i.path)), action: () => develop.resetMany(developTargets.map((i) => i.path)) },
+                { separator: true },
+                { label: developShown ? "Close the panel" : "Open the panel", icon: "⛶", keys: ctx.kind === "video" ? undefined : "E", action: toggleDevelop },
+              ],
+            } as MenuEntry,
+            { label: stills > 1 ? `Export ${stills} photos…` : "Export photo…", icon: "⇩", keys: `${MOD}${isMac ? "⇧" : "Shift+"}E`, action: () => openExport(ts) } as MenuEntry,
+          ]
+        : []),
       { separator: true },
       events,
       ...(rel
@@ -3741,64 +3886,6 @@
     await applyFs(fsMode > 0 ? 0 : 1);
   }
 
-  // ── export (RAW → JPEG from its own data; edits applied) ───────────
-  async function exportTargets() {
-    const ts = targets().filter((i) => i.kind === "image" || i.kind === "raw");
-    if (!ts.length) {
-      activity.error("export-result", "Nothing to export (photos and RAW only)");
-      return;
-    }
-    const dest = await api.pickFolder();
-    if (!dest) return;
-    const rawCount = ts.filter((i) => i.kind === "raw").length;
-    const imageCount = ts.length - rawCount;
-    openAsk({
-      title: `Export ${ts.length} file${ts.length === 1 ? "" : "s"}?`,
-      body:
-        `To ${dest}. ` +
-        (rawCount ? `${rawCount} RAW file${rawCount === 1 ? " becomes a full-size JPEG" : "s become full-size JPEGs"}. ` : "") +
-        (imageCount ? `${imageCount} photo${imageCount === 1 ? " is copied as it is, or saved with its" : "s are copied as they are, or saved with their"} edits. ` : "") +
-        `The originals don't change.`,
-      confirmLabel: "Export",
-      onconfirm: () => runExport(ts, dest),
-    });
-  }
-  async function runExport(ts: MediaItem[], dest: string) {
-    if (!(await exportPhotos(ts, { place: "folder", folder: dest }, "export"))) return;
-    if (currentDir && shownIn(openDirs, dest, settings.s.includeSub)) {
-      await refreshAfterMediaOutput(active?.path ?? null);
-    }
-    // Show the result where the files are: open the destination folder.
-    api.openExternal(dest);
-  }
-  /** Run an export and say what went wrong. True when there are new files. */
-  async function exportPhotos(ts: MediaItem[], options: PhotoExportOptions, job: string): Promise<boolean> {
-    try {
-      const r = await api.exportPhotos(ts.map((i) => i.path), options, job);
-      if (r.failed.length) {
-        activity.error(`${job}-result`, `${r.failed.length} of ${ts.length} could not be exported: ${r.failed[0].reason}`);
-      }
-      return r.made.length > 0;
-    } catch (e) {
-      activity.error(`${job}-result`, `Export failed (${e})`);
-      return false;
-    }
-  }
-
-  // ── bulk RAW → JPEG (in-place, next to each source) ──────────────────────
-  async function exportRawToJpeg(ctx?: MediaItem) {
-    // Prefer the current selection/active targets; fall back to the right-clicked
-    // item so the context-menu entry works even on an unselected tile.
-    const pool = targets().length ? targets() : ctx ? [ctx] : [];
-    const raws = pool.filter((i) => i.kind === "raw");
-    if (!raws.length) {
-      activity.error("raw-export", "No RAW files to convert");
-      return;
-    }
-    // The new JPEGs land beside their RAWs and stack with them by name.
-    if (await exportPhotos(raws, { place: "beside" }, "raw-export")) await refreshAfterMediaOutput(active?.path ?? null);
-  }
-
   // ── in-app Trash (per-drive recycle folder) ──────────────────────────────
   // A mode of the library view, not an overlay: the grid, Details and Focus
   // still work (previewing a clip before deciding was the point of making the
@@ -3951,6 +4038,10 @@
     // Settings is a modal sheet with its own keys (Esc, ⌘F); nothing reaches
     // the library behind it. ⌘, opens it, as in every Mac app.
     if (settingsOpen) return;
+    if (photoExport.stage !== "closed") {
+      if (e.key === "Escape") photoExport.close();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       openSettings();
       e.preventDefault();
@@ -4004,6 +4095,7 @@
       // Moving files out of the Trash by cut/paste would skip Restore's bookkeeping.
       if ((e.ctrlKey || e.metaKey) && (k === "x" || k === "v")) return;
     }
+    if (developKey(e, k)) return;
     if ((e.ctrlKey || e.metaKey) && k === "z") {
       void (e.shiftKey ? redoLast() : undoLast());
       e.preventDefault();
@@ -4298,7 +4390,7 @@
   const pairOnly = (meta: RelatedMeta) => meta.group.badges.length === 1 && meta.group.badges[0] === "RAW+JPEG";
 </script>
 
-<svelte:window {onkeydown} {onmouseup} oncontextmenu={onGlobalContextMenu} onpointerdown={onGlobalPointerDown} />
+<svelte:window {onkeydown} {onmouseup} onkeyup={(e) => (e.code === "Backslash" || e.key === "\\") && (develop.before = false)} onblur={() => { develop.before = false; develop.save(); }} onbeforeunload={() => develop.save()} oncontextmenu={onGlobalContextMenu} onpointerdown={onGlobalPointerDown} />
 
 {#snippet viewModes()}
       <div class="tool-group viewGroup">
@@ -4402,6 +4494,7 @@
           {#if item.rating > 0}<span class="chp stars"><span class="all">{"★".repeat(item.rating)}</span><span class="few">★ {item.rating}</span></span>{/if}
         </span>
         <span class="br">
+          {#if develop.saved.has(item.path)}<span class="chp devdot" title="Developed: it has its own light, colour or look"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></span>{/if}
           {#if openFilm.has(item.path)}<span class="chp filmdot" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
           {#if item.ranges?.length}<span class="chp cutdot" title={`${item.ranges.length} in/out range${item.ranges.length === 1 ? "" : "s"} marked: ${item.ranges.length === 1 ? "it goes" : "they go"} to Edit as ${item.ranges.length === 1 ? "a segment" : "separate segments"}`}>✂{item.ranges.length > 1 ? item.ranges.length : ""}</span>{/if}
           {#if item.events.length}<span class="chp evtdot" title={`Event: ${item.events.join(", ")}`}>✦</span>{/if}
@@ -4458,6 +4551,7 @@
       {#if item.label}<span class="s-lbl" style="background:var({LABEL_VAR[item.label]})"></span>{/if}
       {#if openFilm.has(item.path)}<span class="chp filmdot s-film" title="In the film “{openFilm.now?.name}”"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M8 15v4M13 15v4"/></svg></span>{/if}
       {#if item.rating > 0}<span class="s-stars">{"★".repeat(item.rating)}</span>{/if}
+      {#if develop.saved.has(item.path)}<span class="s-dev" title="Developed"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></span>{/if}
       {#if item.flag === "reject"}<span class="s-x">✕</span>{/if}
       {#if item.flag === "pick"}<span class="s-pick">✓</span>{/if}
       {#if item.missing}<span class="gonemark sm" title="File not found — right-click to relink">?</span>{/if}
@@ -4912,6 +5006,10 @@
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="13" height="10" rx="1.6"/><path d="M8.5 14.5V18M5 18h7"/><rect x="17.5" y="9" width="4.5" height="9" rx="1"/></svg>
         </button>
+        <button class="btn sm developBtn" class:on={developShown} disabled={inTrashFolder || !currentDir} aria-pressed={developShown} onclick={toggleDevelop} title="Develop (E): Auto, looks, light and colour for photos">
+          <svg class="btn-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>
+          <span class="actionText">Develop</span>
+        </button>
         <!-- Edit is its own window (2026-10-04). With a film open, the chip goes
              to it and this button adds to it. -->
         <FilmChip onerror={editFailed} />
@@ -4973,8 +5071,8 @@
             <div class="kbRow"><span class="keys"><kbd>B</kbd></span><span>Hide / show the filmstrip</span></div>
             <div class="kbRow"><span class="keys"><kbd>Tab</kbd></span><span>Hide / show the sidebar (Focus)</span></div>
             <div class="kbGroup">Edit</div>
-            <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Selected videos into the open film, or a new one</span></div>
-            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Start a new film with them</span></div>
+            <div class="kbRow"><span class="keys"><kbd>E</kbd></span><span>Edit: a photo in Develop, videos into the open film</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Start a new film with the selected videos</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>C</kbd></span><span>Copy videos, to paste on the timeline</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Tab</kbd></span><span>Library ⇄ Edit</span></div>
             <div class="kbGroup">Files</div>
@@ -4990,6 +5088,13 @@
             <div class="kbRow"><span class="keys"><kbd>`</kbd></span><span>Clear stars</span></div>
             <div class="kbRow"><span class="keys"><kbd>6</kbd>–<kbd>9</kbd></span><span>Color label</span></div>
             <div class="kbRow"><span class="keys">{#if isMac}<kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd>+<kbd>Z</kbd>{:else}<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd>{/if}</span><span>Undo / redo marks</span></div>
+            <div class="kbGroup">Develop (photos)</div>
+            <div class="kbRow"><span class="keys"><kbd>A</kbd></span><span>Auto, on everything selected</span></div>
+            <div class="kbRow"><span class="keys"><kbd>\</kbd></span><span>Hold to see the photo as it came</span></div>
+            <div class="kbRow"><span class="keys"><kbd>Z</kbd></span><span>100 % and back (or click the photo)</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>C</kbd> / <kbd>V</kbd></span><span>Copy / paste settings</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⌥" : "Alt"}</kbd>+<kbd>V</kbd></span><span>Same as the photo before</span></div>
+            <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌘" : "Ctrl"}</kbd>+<kbd>{isMac ? "⇧" : "Shift"}</kbd>+<kbd>E</kbd></span><span>Export photos</span></div>
             <div class="kbGroup">Video (Focus or second screen)</div>
             <div class="kbRow"><span class="keys"><kbd>Space</kbd></span><span>Play / pause</span></div>
             <div class="kbRow"><span class="keys"><kbd>{isMac ? "⌃" : "Ctrl"}</kbd>+<kbd>Space</kbd></span><span>Glimpse — sweep the clip to see what's in it</span></div>
@@ -5109,6 +5214,10 @@
       </div>
     {/if}
 
+    {#if photoExport.stage !== "closed"}
+      <ExportSheet {writable} ondone={afterExport} onrejects={showRejects} />
+    {/if}
+
     <!-- Confirm/notice modal: filesystem actions that undo can trigger, and
          delete failures whose real reason doesn't fit in the activity chip. -->
     {#if ask}
@@ -5212,6 +5321,8 @@
         {:else if viewMode === "loupe"}
           <Loupe
             item={active}
+            covered={developing}
+            onshown={() => (developLeaving = null)}
             showInfo={showInfoOverlay}
             origin={active && showInfoOverlay ? origins.info(active) : null}
             onshow={showOther}
@@ -5225,7 +5336,20 @@
               if (it) it.ranges = r;
             }}
             bind:this={loupeComp}
-          />
+          >
+            {#if developing || developLeaving}
+              <DevelopStage
+                item={developing ? develop.item! : developLeaving!.item}
+                develop={developing ? develop.shown : developLeaving!.develop}
+                before={develop.before}
+                near={developNear}
+                tile={stripThumbTier}
+                onopened={(path, info) => path === develop.path && (develop.info = info)}
+                onfail={(path, reason) => path === develop.path && (develop.failed = reason)}
+                bind:this={developStage}
+              />
+            {/if}
+          </Loupe>
         {:else if viewMode === "details"}
           <DetailsView
             items={view}
@@ -5329,6 +5453,22 @@
         {/each}
         <button class="btn sm" class:on={active.flag === "pick"} onclick={() => flag("pick")} title="Pick (P)">Pick</button>
         <button class="btn sm danger" class:on={active.flag === "reject"} onclick={() => flag("reject")} title="Reject (X)">{active.flag === "reject" ? "Unreject" : "Reject"}</button>
+        {#if developTargets.length && (viewMode !== "loupe" || developTargets.length > 1)}
+          <div class="grp developWrap">
+            <button class="btn sm" class:on={developOpen} aria-expanded={developOpen} onclick={() => (developOpen ? closeAllPopovers() : openDevelopMenu())} title={developTargets.length > 1 ? `Auto, looks and settings for the ${developTargets.length} selected photos` : "Auto, looks and settings for this photo"}>Develop{developTargets.length > 1 ? ` ${developTargets.length}` : ""}</button>
+            {#if developOpen}
+              <div class="developMenu">
+                <DevelopMenu
+                  photos={developTargets}
+                  example={isPhoto(active) && !active.missing ? active : developTargets[0]}
+                  onopen={() => { closeAllPopovers(); if (!isPhoto(active)) activatePath(developTargets[0].path); if (!developShown) toggleDevelop(); }}
+                  onexport={() => openExport(developTargets)}
+                  onclose={closeAllPopovers}
+                />
+              </div>
+            {/if}
+          </div>
+        {/if}
         <!-- Clear lives with the marks it clears (it was on the top toolbar
              until 2026-10-04, next to a red Delete: the audit's L1). -->
         <div class="grp clearWrap">
@@ -5433,6 +5573,10 @@
       {/if}
     {/if}
   </main>
+
+  {#if developShown && fsMode !== 2}
+    <DevelopPanel item={active} targets={developTargets} onclose={toggleDevelop} onedit={() => void toEdit()} onexport={() => openExport(developTargets)} />
+  {/if}
 
   <!-- dim / lights-out scrim: darkens all chrome, the photo viewport stays lit -->
   {#if dimLevel > 0}
@@ -6146,6 +6290,10 @@
   .chp.kind { letter-spacing: 0.03em; }
   .chp.stars { color: var(--photo-star); font-size: 12px; letter-spacing: 0.04em; }
   .chp.evtdot { color: #a9c6ff; }
+  .developWrap { position: relative; }
+  .developMenu { position: absolute; bottom: 40px; left: 0; z-index: 130; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elev); box-shadow: var(--shadow); }
+  .chp.devdot svg, .s-dev svg { display: block; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
+  .s-dev { position: absolute; right: 3px; bottom: 3px; padding: 1px 2px; border-radius: 4px; background: rgba(12, 13, 14, 0.62); color: #fff; }
   .chp.dur { font-variant-numeric: tabular-nums; }
   .chp.rel-count { justify-content: center; min-width: 22px; background: color-mix(in srgb, var(--stack) 78%, #000); }
   .chp.rel-orphan { background: rgba(150, 90, 20, 0.85); }

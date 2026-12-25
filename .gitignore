@@ -25,3 +25,6 @@ node_modules/
 !.vscode/extensions.json
 static/dev-sample.mp4
 static/dev-sprite.jpg
+
+# words check-private.mjs looks for; never commit them
+.private-words

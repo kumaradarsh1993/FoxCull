@@ -1,5 +1,11 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (midday) — nothing personal in a public repo
+
+The docs were cleaned of an email address, names and home paths, and commits now use GitHub's
+private address. `scripts/check-private.mjs` checks for the usual slips. **Older commits still
+hold them**; whether to rewrite history is the owner's decision, so don't do it unasked.
+
 ## 2026-12-25 (morning) — films, copy and paste, an export queue (nightly.29)
 
 Ledger: `docs/changes/2026-12-25-films-and-export-queue.md`.
@@ -265,7 +271,7 @@ list first.
 
 ### How the owner works (mirrors this Mac's local memory)
 
-- **The owner is Kumar Adarsh**, a product manager who builds their own tools. Explain
+- **The owner** builds their own tools and isn't a programmer. Explain
   in plain language and give runnable commands. Requests come as long
   voice-note transcripts: read for intent ("theta memory" = "the memory": the
   handover docs and Claude's memory).
@@ -273,11 +279,8 @@ list first.
   to GitHub. Work on `main`.
 - **Never replace the installed app while the owner may be testing.** Install
   a nightly only when asked (steps under "Second dev machine" in CLAUDE.md).
-- **Commits:** author `Kumar Adarsh <kumar.adarsh.cse12@itbhu.ac.in>`. On
-  the Mac, pass it per commit; push through `gh`. Commits pushed between
-  09-30 and 10-04 carry the Mac's default identity (shivangikumar029, the
-  owner's sister's laptop). The owner said leave them: never rewrite pushed
-  history for it.
+- **Commits:** author and email as in CLAUDE.md, set in the repo's git config on
+  every machine. On the Mac, push through `gh`.
 - **Keep the owner's files:** Merge never deletes its sources ("if you end up merging these
   files successfully - dont delete - i need them").
 - **Corner cases and no silent failures:** the owner asks for every

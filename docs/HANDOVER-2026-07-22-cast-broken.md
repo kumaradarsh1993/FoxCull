@@ -166,8 +166,8 @@ work. So neither reflects the owner's test run.
 The two paths were:
 
 ```
-C:\Users\kadar\AppData\Roaming\com.foxcull.app\foxcull.log
-C:\Users\kadar\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\com.foxcull.app\foxcull.log
+%APPDATA%\com.foxcull.app\foxcull.log
+%LOCALAPPDATA%\Packages\Claude_…\LocalCache\Roaming\com.foxcull.app\foxcull.log
 ```
 
 Identical size and timestamp strongly suggests **these are the same file seen
