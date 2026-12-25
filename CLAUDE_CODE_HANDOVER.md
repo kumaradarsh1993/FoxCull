@@ -1,5 +1,12 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (afternoon, 6) — what is on screen is what is saved
+
+Nightly .35. Ledger `docs/changes/2026-12-25-marks-that-stay.md`, audit of every long job `docs/design/activity.md`.
+**Every mark is saved through `save(...)`** (`saves.svelte.ts`), never with a bare `.catch(() => {})`. ffmpeg ends with FoxCull,
+films have a hidden name until they are whole. Not tried: a card with its lock on, a full or pulled drive, macOS.
+**Next:** People (merged on a branch, .36), video moments, then one place for all running jobs.
+
 ## 2026-12-25 (afternoon, 5) — quick leafing, crop and turn
 
 Nightly .34. Ledger `docs/changes/2026-12-25-develop-engine.md`, contract `docs/design/develop.md`. Two RAWs are read at a

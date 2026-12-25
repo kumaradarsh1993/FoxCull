@@ -1,26 +1,27 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Go through RAWs as fast as you like, and crop them
+## What you see is what is saved
 
-**Fixed: photos that took minutes to appear.** With the Develop panel open, going through RAWs quickly made FoxCull read every
-photo you passed, all at once. Now it skips the ones you passed. The camera's own preview shows at once, and the finished
-picture follows about one and a half seconds after you stop. This was in nightlies 30 to 33.
+**A star or reject that can't be saved no longer looks saved.** FoxCull tries again for a few seconds. If that fails, the mark
+goes back, and a line says how many files and why, with Try again.
 
-**Crop, turn and straighten,** in the Develop panel. Press Shift+C, drag the box or pick a shape (4:5, square, 9:16, 16:9),
-tilt by up to 15 degrees, and press Enter. Tiles, the second screen and exported photos all show the crop. The original file
-isn't changed, and Whole photo takes the crop off.
+**A drive that can't be written to shows your own stars.** Until now it could look as if every star was gone. You can look, and a
+line says that new marks won't be saved.
 
-Copying settings to other photos leaves the crop out, because a crop belongs to its photo. Use Copy with crop if you do want it.
+**Ctrl+Z during a delete stops the delete** and brings back what already went. Before, it took back the reject mark while
+the files kept going to the Trash.
 
-**Sliders follow your hand on a 4K screen.** While you drag you see a lighter picture, and the sharp one follows when you stop.
+**A failed export says so,** with how many photos and the reason. Before, it could end as done.
+
+**No more half films.** If a merge is stopped, or FoxCull is closed or ended by force, no unfinished video is left behind
+under its final name, and nothing keeps running in the background.
 
 ## New since nightly 30
 
+- **Crop, turn and straighten** in the Develop panel (Shift+C), and quick browsing of RAWs with the panel open.
 - **Moved photos keep their stars** on Windows. Nightlies 3 to 32 left them behind.
 - **Stacks:** a RAW and its JPEG, a burst, or a photo and its crops act as one when folded. O opens or folds one, Shift+O all of
   them, Shift+X keeps one and rejects the rest.
 - **Deleting takes seconds,** and undo brings stars, tags and events back.
 - **A list of deleted files** for cleaning up Google Photos, in Settings → Files & catalog.
-
-**Known limit:** at 100 % zoom, sliders on a RAW move in steps, about three pictures a second.
