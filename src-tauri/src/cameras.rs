@@ -14,7 +14,7 @@ use std::path::Path;
 use crate::media::{self, Kind};
 
 /// What one file says about its own making. Empty strings when it doesn't.
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Shot {
     pub make: String,
     pub model: String,

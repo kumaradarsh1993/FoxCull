@@ -168,6 +168,7 @@ function storeWrite(v: Record<string, unknown>) {
 let callbackId = 1;
 
 /** Missing entries the user removed from the (fake) catalog. */
+const deleted = new Set<string>();
 const forgotten = new Set<string>();
 /** Jobs stopped through cancel_job. */
 const stopped = new Set<string>();
@@ -276,6 +277,8 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     on_drive: true,
     writable: true,
   }),
+  removed_count: () => 1240,
+  save_removed_list: (a) => ({ path: a.path, items: 1201, kept: 37, unread: 2 }),
   library_info: () => HANDLERS.set_library_root({ root: SD }),
   // Slow enough that Settings' Prepare progress and Stop can be seen.
   warm_thumbnails: async (a) => {
@@ -292,7 +295,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     }
     return [a.dir, ...((a.also as string[] | undefined) ?? [])]
       .flatMap(folderItems)
-      .filter((i) => !(i.missing && forgotten.has(i.path)))
+      .filter((i) => !(i.missing && forgotten.has(i.path)) && !deleted.has(i.path))
       .map(({ seed: _s, aspect: _a, ...rest }) => rest);
   },
   folder_writable: () => true,
@@ -495,10 +498,16 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   ],
   list_rejected: () => [],
   list_trash: () => trashFor(SD),
+  // Just deleted: gone from the folder, and back with Ctrl+Z (not in the Trash's list).
+  dispose_rejected: (a) => {
+    for (const p of a.paths as string[]) deleted.add(p);
+    return { deleted: a.paths.length, failed: [], errors: [], trashed: a.paths };
+  },
   restore_trash: (a) => {
     const n = trashFor(SD).length;
     trashRows = trashFor(SD).filter((r) => !(a.stored as string[]).includes(r.stored));
-    return { restored: n - trashRows.length, failed: [] };
+    const back = (a.stored as string[]).filter((p) => deleted.delete(p)).length;
+    return { restored: n - trashRows.length + back, failed: [] };
   },
   purge_trash: (a) => {
     const n = trashFor(SD).length;
@@ -609,6 +618,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   },
   "plugin:event|emit": (a) => mockEmit(a.event, a.payload),
   "plugin:event|emit_to": (a) => mockEmit(a.event, a.payload, a.target?.label ?? null),
+  "plugin:dialog|save": (a) => `/Users/demo/Desktop/${a.options?.defaultPath ?? "list.json"}`,
   "plugin:dialog|open": () => `${SD}/DCIM`,
   "plugin:window|set_fullscreen": () => null,
   // Native page zoom can't be reproduced from page JS; audit a zoomed size by
