@@ -53,7 +53,8 @@ export interface MediaItem {
 export interface ClipRef {
   path: string;
   name: string;
-  kind: "image" | "raw" | "video" | "other";
+  /** "audio": a song copied in Explorer. */
+  kind: "image" | "raw" | "video" | "audio" | "other";
   ext: string;
   mtime: number;
   size: number;
@@ -62,12 +63,14 @@ export interface ClipRef {
   missing?: boolean;
 }
 
-/** What the library sends the Edit window. `seed` only fills an EMPTY
- *  timeline (the toolbar's Edit button); `append` always adds. */
+/** What the library sends the Edit window: clips for the open film (a new one
+ *  when none is), or for a new film whatever is open. */
 export interface EditInbox {
   type: "add";
   clips: ClipRef[];
-  mode: "append" | "seed";
+  to: "open" | "new";
+  /** The owner stayed in the library: say there what happened. */
+  stay: boolean;
 }
 
 /** What the library sends the Reel window. */
@@ -293,12 +296,28 @@ export interface EditExportRequest {
   sounds?: EditSound[] | null;
   /** Hold the bitrate under Instagram's 25 Mbps. */
   cap_bitrate?: boolean;
+  /** Keep spaces and punctuation in the name. */
+  friendly_name?: boolean;
 }
 
-export interface EditExportOutcome {
-  path: string;
-  mode: string;
+/** An export of the Edit window, running or waiting its turn. */
+export interface ExportNow {
+  id: number;
+  name: string;
+  waiting: boolean;
+  pct: number;
+}
+/** How one ended. */
+export interface ExportEnded {
+  id: number;
+  name: string;
+  /** The finished film. */
+  path: string | null;
   reencoded: boolean;
+  seconds: number;
+  stopped: boolean;
+  /** Why it failed, in a sentence. */
+  error: string | null;
 }
 
 export interface EditSnapshotRequest {

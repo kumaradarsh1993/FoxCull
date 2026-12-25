@@ -89,9 +89,6 @@ pub struct AppState {
     /// Focus and "Build previews" bump too: any of those landing during a scan
     /// cancelled it, and a full folder came up as "No photos or videos".
     pub scan_gen: Arc<AtomicU64>,
-    /// Bumped by `cancel_edit_export` (and by each new export) so the in-flight
-    /// export's ffmpeg child gets killed and its partial output deleted.
-    pub export_gen: Arc<AtomicU64>,
 }
 
 /// `<catalogDir>/thumbs` — the cache lives beside whatever catalog file is in use.
@@ -231,6 +228,15 @@ fn resolve_library(data_root: &Path, root: &Path) -> Library {
     }
 }
 
+/// Where the catalog of the drive `root` knows files of these names: the index
+/// in `names`, and the path from the drive's root. Only looks: a drive FoxCull
+/// has no catalog for stays untouched.
+pub(crate) fn catalog_names(data_root: &Path, root: &Path, names: &[String]) -> Vec<(usize, String)> {
+    let on_drive = root.join(LIB_DIRNAME).join("catalog.sqlite");
+    let here = data_root.join("libraries").join(drive_id(root)).join("catalog.sqlite");
+    [on_drive, here].iter().filter(|p| p.is_file()).flat_map(|p| crate::catalog::names_in(p, names)).collect()
+}
+
 /// One-time move of an existing hidden `_FoxCull\recycle` into the visible
 /// `<drive>\FoxCull Trash`, flattening the mirrored folder tree.
 ///
@@ -341,9 +347,8 @@ pub(crate) fn emit_job(app: &AppHandle, a: Activity) {
 }
 
 // Stop buttons. A job that can be stopped registers a flag under its activity
-// id; `cancel_job` sets it and the job's loop notices at its next chunk. Kept
-// apart from `export_gen` on purpose: a merge running in the background must
-// not be killed because an Edit export started (they used to share it).
+// id; `cancel_job` sets it and the job's loop notices at its next chunk. Edit's
+// exports queue up and have a Stop each: exports.rs.
 static JOB_CANCELS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -365,11 +370,9 @@ fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
 /// Stop a running job (a move, a merge). Returns false when nothing by that id
 /// is running any more.
 #[tauri::command]
-pub fn cancel_job(state: State<'_, AppState>, id: String) -> bool {
-    // Edit exports predate the registry and stop through their generation.
+pub fn cancel_job(id: String) -> bool {
     if id == "edit-export" {
-        state.export_gen.fetch_add(1, Ordering::SeqCst);
-        return true;
+        return crate::exports::stop(None);
     }
     let found = match JOB_CANCELS.lock().get(&id) {
         Some(flag) => {
@@ -592,7 +595,7 @@ fn validate_media_anywhere(state: &AppState, path: &str) -> Result<PathBuf, Stri
     Ok(p)
 }
 
-fn is_audio_file(path: &Path) -> bool {
+pub(crate) fn is_audio_file(path: &Path) -> bool {
     matches!(
         media::ext_lower(path).as_str(),
         "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aif" | "aiff"
@@ -3394,7 +3397,6 @@ pub async fn merge_videos(
         let watch = ExportWatch {
             app: app.clone(),
             job: "merge",
-            gen: None,
             flag: Some(flag.clone()),
             label,
             detail: None,
@@ -3568,7 +3570,6 @@ fn merge_items_copy(ffmpeg: &Path, items: &[MergeItem], dest: &Path, watch: Opti
             let w = watch.map(|w| ExportWatch {
                 app: w.app.clone(),
                 job: w.job,
-                gen: w.gen.clone(),
                 flag: w.flag.clone(),
                 label: w.label.clone(),
                 detail: Some(if it.cut.is_some() {
@@ -3600,7 +3601,6 @@ fn merge_items_copy(ffmpeg: &Path, items: &[MergeItem], dest: &Path, watch: Opti
         let w = watch.map(|w| ExportWatch {
             app: w.app.clone(),
             job: w.job,
-            gen: w.gen.clone(),
             flag: w.flag.clone(),
             label: w.label.clone(),
             detail: None,
@@ -3771,7 +3771,6 @@ fn merge_convert(ffmpeg: &Path, items: &[MergeItem], conv: &MergeConvert, dest: 
         watch.map(|w| ExportWatch {
             app: w.app.clone(),
             job: w.job,
-            gen: w.gen.clone(),
             flag: w.flag.clone(),
             label: w.label.clone(),
             detail: Some(detail),
@@ -4906,10 +4905,7 @@ struct ExportWatch {
     app: AppHandle,
     /// Activity id the run reports under: "edit-export" or "merge".
     job: &'static str,
-    /// Edit exports: cancelled when `export_gen` moves past the run's own value.
-    gen: Option<(Arc<AtomicU64>, u64)>,
-    /// Merges: their own stop flag (`cancel_job("merge")`), so starting an Edit
-    /// export can't kill a merge that's running in the background.
+    /// This run's own Stop.
     flag: Option<Arc<AtomicBool>>,
     label: String,
     /// Second line in the job centre ("Converting clip 3 of 12").
@@ -4929,8 +4925,7 @@ struct ExportWatch {
 
 impl ExportWatch {
     fn cancelled(&self) -> bool {
-        self.gen.as_ref().is_some_and(|(g, mine)| g.load(Ordering::SeqCst) != *mine)
-            || self.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+        self.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
             || crate::procs::quitting()
     }
     fn emit(&self, pct: u64, state: &str) {
@@ -4973,7 +4968,7 @@ impl ExportWatch {
             m.detail = detail;
         }
         if self.job == "edit-export" {
-            let _ = self.app.emit("export-progress", pct);
+            crate::exports::progress(&self.app, pct);
         }
     }
 }
@@ -5000,7 +4995,7 @@ fn fmt_bytes(b: u64) -> String {
 
 /// Like `run_ffmpeg`, but streams `-progress pipe:1` (the caller must add those
 /// args before the output path), emits percentage events, and kills the child +
-/// deletes the partial `dest` when the export generation is bumped (cancel).
+/// deletes the partial `dest` when the run is stopped.
 /// stderr is drained on a side thread so a chatty ffmpeg can't deadlock the pipe.
 fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
     let Some(w) = watch else {
@@ -5018,6 +5013,20 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Reachable by Pause (a merge) and by Quit (kill it, delete `dest`).
     let token = crate::procs::register(&child, Some(dest), w.job == "merge");
+    // Stop works at once, also while ffmpeg says nothing: a drive that went
+    // away can hold it for a minute.
+    let over = Arc::new(AtomicBool::new(false));
+    if let Some(stop) = w.flag.clone() {
+        let over = over.clone();
+        std::thread::spawn(move || {
+            while !over.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
+                    return crate::procs::kill(token);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
+    }
     let stderr_thread = child.stderr.take().map(|mut err| {
         std::thread::spawn(move || {
             use std::io::Read;
@@ -5055,6 +5064,7 @@ fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path
         }
     }
     let status = child.wait();
+    over.store(true, Ordering::SeqCst);
     crate::procs::unregister(token);
     let status = status.map_err(|e| e.to_string())?;
     let err_text = stderr_thread
@@ -5690,6 +5700,16 @@ fn export_reencoded(
     })
 }
 
+/// Another encoder wouldn't help: the owner stopped it, a file went away, the
+/// drive is full.
+fn export_over(e: &str, req: &EditExportRequest, dest: &Path) -> bool {
+    e == EXPORT_CANCELLED || export_why(e, req, dest).is_some()
+}
+fn export_why(e: &str, req: &EditExportRequest, dest: &Path) -> Option<String> {
+    let sources: Vec<&str> = req.clips.iter().map(|c| c.path.as_str()).chain(req.sounds.iter().flatten().map(|s| s.path.as_str())).chain(req.music_path.as_deref()).collect();
+    crate::exports::why(e, &sources, dest, dest.parent().and_then(|d| fs4::available_space(d).ok()))
+}
+
 /// Run a re-encode, honouring the encoder choice (auto = NVENC then x264 on
 /// failure). Returns the mode string. `tonemap` controls whether HDR clips are
 /// tone-mapped this attempt.
@@ -5703,8 +5723,9 @@ fn reencode_pick_encoder(
     match req.encoder.as_str() {
         "auto" => match export_reencoded(ffmpeg, req, dest, "nvenc", tonemap, false, watch) {
             Ok(()) => Ok("reencoded-nvenc".into()),
-            // A user cancel ends the ladder — never "retry" a cancelled export.
-            Err(e) if e == EXPORT_CANCELLED => Err(e),
+            // A user cancel ends the ladder — never "retry" a cancelled export —
+            // and so does a cause the processor can't get around either.
+            Err(e) if export_over(&e, req, dest) => Err(e),
             Err(e) => {
                 crate::log::line(&format!("EXPORT nvenc failed, using the processor: {e}"));
                 export_reencoded(ffmpeg, req, dest, "x264", tonemap, false, watch)?;
@@ -5727,7 +5748,7 @@ pub async fn edit_export(
     app: AppHandle,
     state: State<'_, AppState>,
     mut req: EditExportRequest,
-) -> Result<EditExportOutcome, String> {
+) -> Result<u64, String> {
     if req.clips.is_empty() {
         return Err("nothing to export".into());
     }
@@ -5771,17 +5792,33 @@ pub async fn edit_export(
         s.path = p.to_string_lossy().to_string();
     }
     if let Some(dest) = &mut req.destination {
-        let p = canonical_dir(Path::new(dest))?;
+        let p = canonical_dir(Path::new(dest)).map_err(|_| format!("The folder {} isn't there any more. Choose another one.", file_label(dest)))?;
         *dest = p.to_string_lossy().to_string();
     }
     let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    // New export claims the generation token — cancelling bumps it again.
-    let my_gen = state.export_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let gen = state.export_gen.clone();
-
-    tauri::async_runtime::spawn_blocking(move || run_edit_export(app, &ffmpeg, req, "edit-export", Some((gen, my_gen)), None, None))
-        .await
-        .map_err(|e| e.to_string())?
+    // It waits for the exports before it; how it ends reaches the window as an
+    // event, so a window opened since then hears it too.
+    let name = req.basename.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| file_label(&req.clips[0].path));
+    let place = crate::exports::join(Some(app.clone()), &name);
+    let id = place.id;
+    std::thread::spawn(move || {
+        let went = place.wait();
+        let from = Instant::now();
+        let res = if went {
+            run_edit_export(app.clone(), &ffmpeg, req, "edit-export", place.stop.clone(), Some(format!("Exporting {name}")))
+        } else {
+            Err(EXPORT_CANCELLED.into())
+        };
+        drop(place);
+        let mut end = crate::exports::ExportEnded { id, name, seconds: from.elapsed().as_secs_f64(), ..Default::default() };
+        match res {
+            Ok(out) => (end.path, end.reencoded) = (Some(out.path), out.reencoded),
+            Err(e) if e == EXPORT_CANCELLED => end.stopped = true,
+            Err(e) => end.error = Some(e),
+        }
+        let _ = app.emit("export-ended", end);
+    });
+    Ok(id)
 }
 
 /// The body of an Edit export (and a Reel export, which is one with its own
@@ -5791,8 +5828,7 @@ fn run_edit_export(
     ffmpeg: &Path,
     req: EditExportRequest,
     job: &'static str,
-    gen: Option<(Arc<AtomicU64>, u64)>,
-    flag: Option<Arc<AtomicBool>>,
+    stop: Arc<AtomicBool>,
     label: Option<String>,
 ) -> Result<EditExportOutcome, String> {
     let ffmpeg = ffmpeg.to_path_buf();
@@ -5808,8 +5844,7 @@ fn run_edit_export(
     let watch = ExportWatch {
         app,
         job,
-        gen,
-        flag,
+        flag: Some(stop),
         label: label.unwrap_or_else(|| format!("Exporting {first_name}")),
         detail: None,
         total_s,
@@ -5833,6 +5868,10 @@ fn run_edit_export(
         }
     };
     let w = Some(&watch);
+    // Written under another name until it is whole (exports.rs).
+    let final_dest = dest;
+    crate::exports::sweep(final_dest.parent().unwrap_or(&final_dest));
+    let dest = crate::exports::part_path(&final_dest);
     let run = || -> Result<EditExportOutcome, String> {
         if reencode {
             let mode = if req.normalize && req.keep_hdr {
@@ -5841,10 +5880,10 @@ fn run_edit_export(
                 // succeeds — the mode string records what actually happened.
                 match export_reencoded(&ffmpeg, &req, &dest, "x264", false, true, w) {
                     Ok(()) => "reencoded-hdr".to_string(),
-                    Err(e) if e == EXPORT_CANCELLED => return Err(e),
+                    Err(e) if export_over(&e, &req, &dest) => return Err(e),
                     Err(_) => match reencode_pick_encoder(&ffmpeg, &req, &dest, true, w) {
                         Ok(m) => format!("{m}-sdr-fallback"),
-                        Err(e) if e == EXPORT_CANCELLED => return Err(e),
+                        Err(e) if export_over(&e, &req, &dest) => return Err(e),
                         Err(_) => reencode_pick_encoder(&ffmpeg, &req, &dest, false, w)?,
                     },
                 }
@@ -5854,7 +5893,7 @@ fn run_edit_export(
                 // it so the export still succeeds — just without HDR→SDR.
                 match reencode_pick_encoder(&ffmpeg, &req, &dest, true, w) {
                     Ok(m) => m,
-                    Err(e) if e == EXPORT_CANCELLED => return Err(e),
+                    Err(e) if export_over(&e, &req, &dest) => return Err(e),
                     Err(e) => {
                         if req.normalize {
                             reencode_pick_encoder(&ffmpeg, &req, &dest, false, w)?
@@ -5882,7 +5921,25 @@ fn run_edit_export(
             })
         }
     };
-    let res = run();
+    let res = run()
+        .and_then(|mut out| {
+            // ffmpeg calls it a success when a source stops being readable half
+            // way: it just ends the film there.
+            let got = ffmpeg_banner(&ffmpeg, &dest).map(|e| parse_banner_duration(&e)).unwrap_or(0.0);
+            if got > 0.0 && got + 1.0 + total_s * 0.02 < total_s {
+                return Err(format!("The film came out {} long instead of {}: one of its clips can't be read to the end.", fmt_secs(got), fmt_secs(total_s)));
+            }
+            let named = uniquify(final_dest.clone());
+            crate::exports::finish(&dest, &named).map_err(|e| format!("The film is ready but couldn't be given its name: {e}"))?;
+            out.path = named.to_string_lossy().to_string();
+            Ok(out)
+        })
+        .map_err(|e| {
+            if e != EXPORT_CANCELLED {
+                crate::log::line(&format!("EXPORT failed: {e}"));
+            }
+            export_why(&e, &req, &dest).filter(|_| e != EXPORT_CANCELLED).unwrap_or(e)
+        });
     match &res {
         Ok(out) => {
             let name = Path::new(&out.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -5899,17 +5956,15 @@ fn run_edit_export(
                     ..Default::default()
                 },
             );
-            let _ = watch.app.emit("export-progress", 100u64);
             let _ = watch.app.emit("media-output", out.path.clone());
         }
         // Terminal state reaches the frontend via the command result — only
         // the activity chip needs closing here.
         Err(e) if e == EXPORT_CANCELLED => {
-            emit_activity(&watch.app, job, "Export cancelled", 100, 100, "done");
+            let _ = std::fs::remove_file(&dest);
+            emit_activity(&watch.app, job, "Export stopped", 100, 100, "done");
         }
         Err(e) => {
-            // The name was free when we took it, so whatever is there is the
-            // failed attempt (often 0 bytes).
             let _ = std::fs::remove_file(&dest);
             emit_activity(&watch.app, job, e, 0, 100, "error");
         }
@@ -6089,19 +6144,12 @@ pub async fn reel_export(app: AppHandle, state: State<'_, AppState>, req: ReelEx
     let label = format!("Exporting reel → {name}.mp4");
     let res = tauri::async_runtime::spawn_blocking({
         let flag = flag.clone();
-        move || run_edit_export(app, &ffmpeg, edit, "reel-export", None, Some(flag), Some(label))
+        move || run_edit_export(app, &ffmpeg, edit, "reel-export", flag, Some(label))
     })
     .await
     .map_err(|e| e.to_string());
     job_finished("reel-export", &flag);
     res?
-}
-
-/// Cancel the in-flight edit export: the watched ffmpeg child is killed at the
-/// next progress line and its partial output file deleted.
-#[tauri::command]
-pub fn cancel_edit_export(state: State<'_, AppState>) {
-    state.export_gen.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Does a path already exist? Used by the export dialog to warn that the chosen
@@ -6624,6 +6672,9 @@ pub async fn move_media_files(
         out.cancelled,
         out.dest
     ));
+    if !copy_mode {
+        crate::films::moved(&app, out.files.iter().map(|f| (f.from.clone(), f.to.clone())).collect());
+    }
     Ok(out)
 }
 
@@ -6704,6 +6755,7 @@ fn rel_name(rel: &str) -> &str {
 ///    flagged so the UI can show a "?" and let the user point at the file.
 #[tauri::command]
 pub async fn catalog_scan(
+    app: AppHandle,
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     relink: bool,
@@ -6827,6 +6879,7 @@ pub async fn catalog_scan(
             catalog
                 .move_media_entries(&relinked)
                 .map_err(|e| format!("relink failed: {e}"))?;
+            crate::films::moved(&app, abs_pairs(&root, &relinked));
             let resolved: HashSet<String> = relinked.iter().map(|(f, _)| f.clone()).collect();
             missing.retain(|m| !resolved.contains(m));
         }
@@ -6856,6 +6909,12 @@ pub async fn catalog_scan(
     Ok(report)
 }
 
+/// Catalog paths as the full paths films use.
+fn abs_pairs(root: &Path, rels: &[(String, String)]) -> Vec<(String, String)> {
+    let abs = |rel: &str| root.join(rel).to_string_lossy().to_string();
+    rels.iter().map(|(a, b)| (abs(a), abs(b))).collect()
+}
+
 /// Every unresolved "?" entry, so the UI can offer a relink list.
 #[tauri::command]
 pub fn list_missing(catalog: State<'_, Catalog>) -> Vec<String> {
@@ -6865,6 +6924,7 @@ pub fn list_missing(catalog: State<'_, Catalog>) -> Vec<String> {
 /// Point one missing catalog entry at the file the user picked.
 #[tauri::command]
 pub fn relink_missing(
+    app: AppHandle,
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     rel: String,
@@ -6880,8 +6940,9 @@ pub fn relink_missing(
         return Ok(to);
     }
     catalog
-        .move_media_entries(&[(rel, to.clone())])
+        .move_media_entries(&[(rel.clone(), to.clone())])
         .map_err(|e| format!("relink failed: {e}"))?;
+    crate::films::moved(&app, abs_pairs(&root, &[(rel, to.clone())]));
     Ok(to)
 }
 
@@ -6897,6 +6958,7 @@ pub struct RelinkOutcome {
 /// flat filename match in `new_dir` as the fallback.
 #[tauri::command]
 pub fn relink_folder(
+    app: AppHandle,
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     // Invoked from JS as `relDir` / `newDir` — Tauri 2 camelCases argument
@@ -6935,6 +6997,7 @@ pub fn relink_folder(
         catalog
             .move_media_entries(&pairs)
             .map_err(|e| format!("relink failed: {e}"))?;
+        crate::films::moved(&app, abs_pairs(&root, &pairs));
     }
     crate::log::line(&format!(
         "RELINK-FOLDER from={prefix} to={dest_rel} relinked={} unresolved={}",

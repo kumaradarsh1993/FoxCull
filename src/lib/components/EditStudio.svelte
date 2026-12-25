@@ -1,7 +1,19 @@
 <script module lang="ts">
   /** What a drop, a paste or E brought, for the notice about it. */
-  export type AddResult = { clips: number; segments: number; photos: number; missing: number; other: number; paths: string[] };
-  export type Note = (text: string, o?: { warn?: boolean; action?: { label: string; run: () => void } }) => void;
+  export type AddResult = {
+    clips: number;
+    segments: number;
+    songs: number;
+    photos: number;
+    missing: number;
+    other: number;
+    paths: string[];
+    /** Where they went, in words. */
+    where: string;
+    /** Take exactly these out again, whatever was done since. */
+    undo: () => void;
+  };
+  export type Note = (text: string, o?: { warn?: boolean; action?: { label: string; run: () => void }; about?: string }) => void;
 </script>
 
 <script lang="ts">
@@ -12,7 +24,7 @@
   import { onMount, untrack } from "svelte";
   import { api } from "$lib/api";
   import { loadVideoFilmstrip } from "$lib/thumbnail-loader";
-  import type { BeatInfo, ClipRef, EditExportRequest, FilmstripInfo, MediaProbe } from "$lib/types";
+  import type { BeatInfo, ClipRef, EditExportRequest, ExportNow, FilmstripInfo, MediaProbe } from "$lib/types";
   import {
     EMPTY,
     History,
@@ -22,14 +34,16 @@
     addCovers,
     addSong,
     clipAt,
+    copyOf,
     dropIntoFilm,
     duplicate,
     filmLength,
     insertClips,
     lengthOf,
     liftToCover,
-    load,
+    nearestCut,
     newId,
+    pasteInto,
     patch,
     patchSong,
     pictures,
@@ -45,34 +59,71 @@
     type Clip,
     type Edit,
     type Look,
-    type Saved,
+    type Pieces,
     type ShapeId,
+    type Song,
   } from "$lib/edit/model";
-  import { baseName, difference, frameAspect, learn, type Plan } from "$lib/edit/export";
-  import { MOD, REVEAL, ZOOM } from "$lib/platform";
+  import { baseName, difference, frameAspect, type Plan } from "$lib/edit/export";
+  import { repath, type FileFacts, type Film } from "$lib/edit/film-file";
+  import { clipsFromDrop, films, isClipDrag, runtime, samePath } from "$lib/edit/films";
+  import { MOD, REVEAL, ZOOM, isMac } from "$lib/platform";
   import ContextMenu, { type MenuEntry } from "./ContextMenu.svelte";
   import EditExport from "./edit/EditExport.svelte";
+  import ExportBar from "./edit/ExportBar.svelte";
   import EditFrame from "./edit/EditFrame.svelte";
   import EditPanel from "./edit/EditPanel.svelte";
   import EditTimeline, { type DropPlace } from "./edit/EditTimeline.svelte";
 
   let {
+    start,
+    name,
+    named,
+    exports,
+    onexport,
+    onstopexport,
     onchange,
+    onview,
+    onfilms,
+    onrename,
+    onlibrary,
     onsidebyside,
     onadded,
+    onpaste,
+    oncopied,
     note,
   }: {
-    /** The edit changed (debounce and keep it). */
-    onchange?: (s: Saved) => void;
+    /** The film to open. Another film is another studio (`{#key}`). */
+    start: Film;
+    name: string;
+    /** The owner chose that name. */
+    named: boolean;
+    exports: ExportNow[];
+    onexport: (req: EditExportRequest, p: Plan, keepHdr: boolean) => void;
+    onstopexport: (id: number) => void;
+    /** The film changed (keep it: `snapshot`). */
+    onchange: () => void;
+    /** Only where you are in it did. */
+    onview: () => void;
+    /** Back to the list of films. */
+    onfilms: () => void;
+    onrename: (name: string) => void;
+    /** Bring the library forward, at this file's folder when given. */
+    onlibrary: (path: string | null) => void;
     onsidebyside?: () => void;
     /** Clips were dropped on the timeline (the window says what happened). */
-    onadded?: (r: AddResult) => void;
+    onadded: (r: AddResult) => void;
+    /** "Paste" in a menu (the window knows what was copied). */
+    onpaste: () => void;
+    /** Clips, covers or songs were copied (or cut). */
+    oncopied: (p: Pieces) => void;
     note: Note;
   } = $props();
 
   // ── the edit ────────────────────────────────────────────────────────────
-  const history = new History(EMPTY);
-  let edit = $state.raw<Edit>(EMPTY);
+  // svelte-ignore state_referenced_locally
+  const first = start;
+  const history = new History(first.edit);
+  let edit = $state.raw<Edit>(first.edit);
   let canUndo = $state(false);
   let canRedo = $state(false);
   function change(next: Edit, key = "") {
@@ -107,10 +158,15 @@
       settled();
     }
   }
+  /** Takes the last change back, or, when more was done since, just `ids` out. */
+  function undoer(ids: string[]) {
+    const after = history.now;
+    return () => (history.now === after ? undo() : change(remove(edit, new Set(ids))));
+  }
 
   let film = $derived(filmLength(edit));
   let empty = $derived(!edit.clips.length);
-  let sel = $state.raw<Set<string>>(new Set());
+  let sel = $state.raw<Set<string>>(new Set(first.view.sel.filter((id) => [...first.edit.clips, ...first.edit.covers, ...first.edit.songs].some((c) => c.id === id))));
   let t = $state(0);
   let playing = $state(false);
   let snap = $state(true);
@@ -141,7 +197,12 @@
   let posters = $state<Record<string, string | null>>({});
   let strips = $state<Record<string, FilmstripInfo | null>>({});
   let waves = $state<Record<string, BeatInfo | null>>({});
+  /** Files that aren't where they were, and files that are but can't be used. */
   let gone = $state.raw<Set<string>>(new Set());
+  let bad = $state<Record<string, string>>({});
+  /** Files known to be there (and this window may open them). */
+  let ready = $state.raw<Set<string>>(new Set());
+  const facts: Record<string, FileFacts> = { ...first.files };
   let making = $state<string | null>(null);
   let sizes = $derived(Object.fromEntries(Object.entries(probes).map(([p, x]) => [p, { w: x.width, h: x.height }]).filter(([, s]) => (s as { w: number }).w)) as Record<string, { w: number; h: number }>);
   let videoPaths = $derived([...new Set([...edit.clips, ...edit.covers].map((c) => c.path))]);
@@ -180,16 +241,109 @@
     urls[path] = api.fileSrc(proxy ?? path);
   }
 
+  // Are they there? Asked once for each file, all of a film's in one go; the
+  // answer also says whether what the film remembers about a file still holds.
+  const asking = new Set<string>();
+  let alive = true;
+  $effect(() => {
+    const paths = [...new Set([...edit.clips, ...edit.covers, ...edit.songs].map((c) => c.path))].filter((p) => !asking.has(p));
+    if (!paths.length) return;
+    paths.forEach((p) => asking.add(p));
+    untrack(() => void look(paths));
+  });
+  async function look(paths: string[], again = false): Promise<string[]> {
+    const got = await films.files(paths);
+    if (!alive) return [];
+    const there: string[] = [];
+    const lost: string[] = [];
+    paths.forEach((p, i) => {
+      const f = got[i];
+      if (!f) return void lost.push(p);
+      there.push(p);
+      const had = facts[p];
+      const same = had?.size === f.size && had.mtime === f.mtime;
+      if (same && had.probe && !probes[p]) {
+        probes[p] = had.probe;
+        asked.set(p, Promise.resolve(had.probe));
+      }
+      facts[p] = { ...f, probe: same ? had.probe : null };
+    });
+    if (there.length) {
+      ready = new Set([...ready, ...there]);
+      if (there.some((p) => gone.has(p))) gone = new Set([...gone].filter((p) => !there.includes(p)));
+    }
+    if (lost.length && !again) {
+      gone = new Set([...gone, ...lost]);
+      void hunt(lost);
+    }
+    return there;
+  }
+  /** A catalog may know where they went; else say so, once. */
+  async function hunt(lost: string[]) {
+    const found = await films.find(lost.map((path) => ({ path, size: facts[path]?.size ?? 0 })));
+    if (!alive) return;
+    const pairs = lost.flatMap((p, i): [string, string][] => (found[i] ? [[p, found[i]]] : []));
+    if (pairs.length) {
+      follow(pairs);
+      note(`${pairs.length === 1 ? `${baseName(pairs[0][0])} had moved` : `${pairs.length} files had moved`}: found ${pairs.length === 1 ? "it" : "them"} again.`);
+    }
+    const left = lost.filter((p) => gone.has(p));
+    if (left.length)
+      note(`${left.length === 1 ? `${baseName(left[0])} isn't` : `${left.length} files aren't`} where ${left.length === 1 ? "it was" : "they were"}. If ${left.length === 1 ? "its" : "their"} drive is unplugged, plug it in and ${left.length === 1 ? "it comes" : "they come"} back by ${left.length === 1 ? "itself" : "themselves"}.`, {
+        warn: true,
+        action: { label: "Find it…", run: () => void findFile(left[0]) },
+      });
+  }
+  /** Files moved: every step of the undo list follows. */
+  export function follow(pairs: [string, string][]) {
+    const before = edit;
+    history.rewrite((e) => repath(e, pairs, samePath));
+    edit = history.now;
+    if (edit === before) return;
+    for (const [from, to] of pairs)
+      for (const p of Object.keys(facts))
+        if (samePath(p, from)) {
+          facts[to] = facts[p];
+          asking.delete(to);
+        }
+    gone = new Set([...gone].filter((p) => !pairs.some(([a]) => samePath(a, p))));
+  }
+  /** Point at one; the others may be in the same folder. */
+  async function findFile(path: string) {
+    const to = await films.pickFile(baseName(path));
+    if (!to) return;
+    const dir = to.replace(/[^\\/]*$/, "");
+    const others = [...gone].filter((p) => p !== path);
+    const maybe = others.map((p) => dir + baseName(p));
+    const got = await films.files(maybe);
+    const pairs: [string, string][] = [[path, to], ...others.flatMap((p, i): [string, string][] => (got[i] && (!facts[p]?.size || got[i]!.size === facts[p].size) ? [[p, maybe[i]]] : []))];
+    follow(pairs);
+    note(pairs.length === 1 ? `${baseName(to)} is back in the film.` : `${pairs.length} files are back: the others were in the same folder.`);
+  }
+  /** A drive was plugged in, perhaps: look again for what is missing. */
+  export async function recheck() {
+    if (!gone.size) return;
+    const back = await look([...gone], true);
+    if (back.length) note(`${back.length === 1 ? `${baseName(back[0])} is` : `${back.length} files are`} back.`);
+  }
+  onMount(() => {
+    const every = setInterval(() => void recheck(), 5000);
+    return () => {
+      alive = false;
+      clearInterval(every);
+    };
+  });
+
   // Pictures for the timeline: a still first (usually there from the library),
   // then the clip's filmstrip, one clip at a time and never while playing.
   const stripQueue: string[] = [];
   let stripping = false;
   $effect(() => {
     const paths = videoPaths;
-    const away = gone;
+    const there = ready;
     untrack(() => {
       for (const p of paths) {
-        if (away.has(p)) continue;
+        if (!there.has(p)) continue;
         void probe(p);
         void locate(p);
         if (!(p in posters)) {
@@ -204,14 +358,15 @@
   async function pumpStrips() {
     if (stripping) return;
     stripping = true;
-    while (stripQueue.length) {
-      while (playing) await new Promise((r) => setTimeout(r, 600));
+    while (stripQueue.length && alive) {
+      while (playing && alive) await new Promise((r) => setTimeout(r, 600));
       const p = stripQueue.shift()!;
       if (p in strips) continue;
       strips[p] = null;
       try {
-        const f = (await api.videoFilmstripCached(p)) ?? (await loadVideoFilmstrip(p));
-        if (f) strips[p] = { ...f, src: api.fileSrc(f.src) };
+        // One made just now comes with its address, one from the cache doesn't.
+        const had = await api.videoFilmstripCached(p);
+        strips[p] = had ? { ...had, src: api.fileSrc(had.src) } : await loadVideoFilmstrip(p);
       } catch {
         /* it keeps its still */
       }
@@ -220,7 +375,7 @@
   }
   // A song's outline and beats. Asking for them also lets the window play it.
   $effect(() => {
-    const paths = [...new Set(edit.songs.map((s) => s.path))];
+    const paths = [...new Set(edit.songs.map((s) => s.path))].filter((p) => ready.has(p));
     untrack(() => {
       for (const p of paths) {
         if (p in waves) continue;
@@ -232,7 +387,7 @@
             urls[p] = api.fileSrc(p);
           })
           .catch((e) => {
-            gone = new Set([...gone, p]);
+            bad[p] = `${e}`;
             note(`${baseName(p)}: ${e}`, { warn: true });
           });
       }
@@ -240,12 +395,12 @@
   });
   /** A file the window can't play as it is gets a playable copy, once. */
   async function makePlayable(path: string) {
-    if (making || gone.has(path) || urls[path] !== api.fileSrc(path)) return;
+    if (making || gone.has(path) || bad[path] || urls[path] !== api.fileSrc(path)) return;
     making = `Making a copy of ${baseName(path)} this window can play…`;
     try {
       urls[path] = api.fileSrc(await api.videoProxy(path));
     } catch (e) {
-      gone = new Set([...gone, path]);
+      bad[path] = `${baseName(path)} can't be shown here`;
       note(`${baseName(path)} can't be shown here: ${e}`, { warn: true });
     } finally {
       making = null;
@@ -259,11 +414,12 @@
   /** Library clips as clips of the film: each in/out range marked there is a
    *  piece of its own. Photos and missing files are counted, not lost quietly. */
   async function toClips(refs: ClipRef[]): Promise<{ made: Clip[]; res: AddResult }> {
-    const res: AddResult = { clips: 0, segments: 0, photos: 0, missing: 0, other: 0, paths: [] };
+    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
     const all = [...edit.clips, ...edit.covers];
     const look = all.length && all.every((c) => sameLook(c.look, all[0].look)) ? all[0].look : PLAIN;
     const usable = refs.filter((r) => {
+      if (r.kind === "audio") return false; // addClips takes those
       if (r.missing) res.missing++;
       else if (r.kind === "image" || r.kind === "raw") res.photos++;
       else if (r.kind !== "video") res.other++;
@@ -287,14 +443,88 @@
   }
   export async function addClips(refs: ClipRef[], at: DropPlace | null = null): Promise<AddResult> {
     const { made, res } = await toClips(refs);
+    const ids = made.map((c) => c.id);
+    let next = edit;
     if (made.length) {
-      if (at?.lane === "cover") change(addCovers(edit, made.map((c) => ({ ...c, volume: edit.clips.length ? 0 : 1 })), at.t));
-      else change(insertClips(edit, made, at?.index));
-      sel = new Set(made.length === 1 ? [made[0].id] : []);
-      const p = [...placeClips(edit), ...placeCovers(edit)].find((x) => x.item.id === made[0].id);
-      if (p && !playing) seek(p.start);
+      if (at?.lane === "cover" && edit.clips.length) {
+        next = addCovers(edit, made.map((c) => ({ ...c, volume: 0 })), at.t);
+        res.where = "over the film";
+      } else {
+        const i = at?.lane === "film" ? at.index : edit.clips.length;
+        res.where = beside(i);
+        next = insertClips(edit, made, i);
+      }
+    }
+    for (const r of refs.filter((r) => r.kind === "audio")) {
+      const s = await songFrom(r.path);
+      next = withSong(next, s);
+      ids.push(s.id);
+      res.songs++;
+    }
+    if (ids.length) {
+      change(next);
+      res.undo = undoer(ids);
+      show(ids);
+      if (!made.length) tab = "sound";
     }
     return res;
+  }
+  /** Those of `refs` the film doesn't have yet. A clip whose marked parts are
+   *  new comes back with only those. */
+  export function unused(refs: ClipRef[]): ClipRef[] {
+    const have = [...edit.clips, ...edit.covers, ...edit.songs];
+    return refs.flatMap((r) => {
+      const mine = have.filter((c) => samePath(c.path, r.path));
+      if (!mine.length) return [r];
+      const ranges = (r.ranges ?? []).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
+      return ranges.length ? [{ ...r, ranges }] : [];
+    });
+  }
+  /** A cut in words, before anything goes in there. */
+  const beside = (i: number) => (!edit.clips.length ? "" : i <= 0 ? "at the start" : i >= edit.clips.length ? "at the end" : `after ${edit.clips[i - 1].name}`);
+  /** What just came in is selected, on screen, and the next paste goes after it. */
+  function show(ids: string[]) {
+    sel = new Set(ids);
+    const now = [...placeClips(edit), ...placeCovers(edit), ...placeSongs(edit)].filter((x) => sel.has(x.item.id));
+    if (!now.length) return;
+    if (!playing) seek(now[0].start);
+    const clips = placeClips(edit).filter((x) => sel.has(x.item.id));
+    if (clips.length) spot = { lane: "film", t: clips[clips.length - 1].end - 1e-3, head: t };
+  }
+
+  // ── copy and paste ──────────────────────────────────────────────────────
+  /** Where the timeline was clicked last, for as long as the playhead stays. */
+  let spot: { lane: "film" | "cover"; t: number; head: number } | null = null;
+  /** Where a paste goes: the last click, else the playhead. */
+  export function pastePlace(): DropPlace {
+    const at = spot && Math.abs(spot.head - t) < 0.02 ? spot : { lane: "film" as const, t };
+    return at.lane === "cover" ? { lane: "cover", t: at.t } : { lane: "film", index: nearestCut(edit, at.t) };
+  }
+  /** "DJI_0012.MP4", or "3 pieces". */
+  const called = (ids: Set<string>) => (ids.size === 1 ? ([...edit.clips, ...edit.covers, ...edit.songs].find((c) => ids.has(c.id))?.name ?? "it") : `${ids.size} pieces`);
+  export function copySelected(cut = false) {
+    const p = copyOf(edit, sel);
+    if (!p) return note("Click a clip first, then copy it.");
+    oncopied(p);
+    const them = sel.size === 1 ? "it" : "them";
+    note(`${cut ? "Cut" : "Copied"} ${called(sel)}. Click where ${them === "it" ? "it goes" : "they go"} on the timeline and press ${MOD}V.`, { about: "clips" });
+    if (cut) change(remove(edit, sel));
+  }
+  export function pastePieces(p: Pieces) {
+    const at = pastePlace();
+    const i = at.lane === "film" ? at.index : nearestCut(edit, at.t);
+    const where = p.clips.length ? beside(i) : "at the playhead";
+    const got = pasteInto(edit, p, i, at.lane === "cover" ? at.t : t);
+    change(got.edit);
+    const back = undoer(got.ids);
+    show(got.ids);
+    note(`Pasted ${called(sel)}${where && ` ${where}`}.`, { about: "clips", action: { label: "Undo", run: back } });
+  }
+  export function duplicateSelected() {
+    if (!sel.size) return note("Click a clip first, then duplicate it.");
+    const r = duplicate(edit, sel);
+    change(r.edit);
+    show(r.ids);
   }
   export const isEmpty = () => !edit.clips.length && !edit.songs.length;
 
@@ -314,28 +544,30 @@
   }
 
   // ── keeping it ──────────────────────────────────────────────────────────
-  export async function restore(raw: unknown): Promise<{ clips: number; missing: string[] } | null> {
-    const e = load(raw);
-    if (!e || (!e.clips.length && !e.songs.length)) return null;
-    const missing: string[] = [];
-    const away = new Set<string>();
-    await Promise.all(
-      [...new Set([...e.clips, ...e.covers, ...e.songs].map((c) => c.path))].map(async (p) => {
-        if (await api.pathExists(p).catch(() => false)) return;
-        away.add(p);
-        missing.push(baseName(p));
-      }),
-    );
-    for (const p of away) waves[p] ??= null;
-    gone = away;
-    history.now = e;
-    edit = e;
-    settled();
-    return { clips: e.clips.length, missing };
+  /** The film as it stands, for its file. A drag in progress isn't in it. */
+  export function snapshot(): Pick<Film, "edit" | "view" | "files"> {
+    const e = history.now;
+    const used = new Set([...e.clips, ...e.covers, ...e.songs].map((c) => c.path));
+    const files = Object.fromEntries([...used].map((p) => [p, { size: facts[p]?.size ?? 0, mtime: facts[p]?.mtime ?? 0, probe: probes[p] ? $state.snapshot(probes[p]) : (facts[p]?.probe ?? null) }]));
+    return { edit: e, view: { t, sel: [...sel], ...(line?.sight() ?? { zoom: null, scroll: 0 }) }, files };
   }
+  /** When a file was filmed, for the film's name (seconds since 1970). */
+  export const filmedAt = (path: string) => probes[path]?.captured ?? facts[path]?.mtime ?? null;
+  let fresh = true;
   $effect(() => {
-    const e = edit;
-    untrack(() => onchange?.({ v: 2, edit: e }));
+    void edit;
+    if (fresh) fresh = false;
+    else untrack(onchange);
+  });
+  $effect(() => {
+    void sel;
+    void t;
+    if (!playing) untrack(onview);
+  });
+  onMount(() => {
+    // Back to where you were.
+    seek(first.view.t);
+    void line?.lookAt(first.view);
   });
 
   // ── playing ─────────────────────────────────────────────────────────────
@@ -391,18 +623,23 @@
   function setLook(l: Look, key: string) {
     change(patch(edit, whole ? "all" : reach, { look: l }), key && `${key}-${whole}`);
   }
+  async function songFrom(path: string): Promise<Song> {
+    const info = await probe(path);
+    const duration = Math.max(1, info?.duration || 180);
+    return { id: newId(), path, name: baseName(path), start: 0, inS: 0, outS: duration, duration, volume: 1, fadeOut: 1 };
+  }
+  /** The first song takes over from the clips' own sound; the slider in Sound
+   *  brings them back under it. */
+  function withSong(e: Edit, s: Song): Edit {
+    const quiet = !e.songs.length && e.clipSound === 1 && e.clips.some((c) => probes[c.path]?.audio !== false);
+    if (quiet) note("The clips are silent under the song. Raise “The clips” in Sound to hear both.");
+    return { ...addSong(e, s), clipSound: quiet ? 0 : e.clipSound };
+  }
   async function pickSong() {
     const path = await api.pickAudio();
     if (!path) return;
-    const info = await probe(path);
-    const duration = Math.max(1, info?.duration || 180);
-    const first = !edit.songs.length;
-    const next = addSong(edit, { id: newId(), path, name: baseName(path), start: 0, inS: 0, outS: duration, duration, volume: 1, fadeOut: 1 });
-    // As before, a song takes over from the clips' own sound; now it shows, and
-    // the slider brings them back under it.
-    change(first && edit.clipSound === 1 ? { ...next, clipSound: 0 } : next);
+    change(withSong(edit, await songFrom(path)));
     tab = "sound";
-    if (first && edit.clips.some((c) => probes[c.path]?.audio !== false)) note("The clips are silent under the song. Raise “The clips” in Sound to hear both.");
   }
   function reframe(id: string, p: { cropX?: number; cropY?: number; zoom?: number }, done: boolean) {
     if (p.zoom != null) return change(patch(edit, new Set([id]), p), `zoom-${id}`);
@@ -410,17 +647,35 @@
     if (done) commit();
   }
 
-  function openMenu(e: MouseEvent, id: string) {
+  function openMenu(e: MouseEvent, id: string | null) {
     e.preventDefault();
     e.stopPropagation();
+    if (!id) {
+      menu = {
+        x: e.clientX,
+        y: e.clientY,
+        entries: [
+          { label: "Paste here", icon: "⧉", keys: `${MOD}V`, action: onpaste },
+          { separator: true },
+          { label: "Add a song…", icon: "♫", disabled: empty, action: () => void pickSong() },
+          { label: "Select every clip", icon: "▦", keys: `${MOD}A`, disabled: empty, action: selectAll },
+        ],
+      };
+      return;
+    }
     if (!sel.has(id)) sel = new Set([id]);
     const clip = edit.clips.find((c) => c.id === id);
     const cover = edit.covers.find((c) => c.id === id);
     const item = clip ?? cover ?? edit.songs.find((s) => s.id === id)!;
     const many = sel.size > 1;
     const entries: MenuEntry[] = [
-      { label: "Split at the playhead", icon: "✂", action: cutHere },
-      { label: "Duplicate", icon: "+", action: () => change(duplicate(edit, id)) },
+      { label: "Split at the playhead", icon: "✂", keys: "C", action: cutHere },
+      { separator: true },
+      { label: "Copy", icon: "⧉", keys: `${MOD}C`, action: () => copySelected() },
+      { label: "Cut", icon: "✂", keys: `${MOD}X`, action: () => copySelected(true) },
+      { label: "Paste here", icon: "⇥", keys: `${MOD}V`, action: onpaste },
+      { label: "Duplicate", icon: "+", keys: `${MOD}D`, action: duplicateSelected },
+      { separator: true },
     ];
     if (clip && edit.clips.length > sel.size) {
       const at = placeClips(edit).find((p) => p.item.id === id)!.start;
@@ -437,95 +692,34 @@
       if (edit.shape !== "original") entries.push({ label: "Use its framing everywhere", icon: "⌗", action: () => change(patch(edit, "all", { cropX: c.cropX, cropY: c.cropY, zoom: c.zoom })) });
       entries.push({ label: c.volume < 0.001 ? "Sound on" : "Sound off", icon: "♪", action: () => change(patch(edit, sel, { volume: c.volume < 0.001 ? 1 : 0 })) });
     }
+    if (gone.has(item.path)) entries.unshift({ label: "Find this file…", icon: "🔎", action: () => void findFile(item.path) }, { separator: true });
     entries.push(
       { separator: true },
-      { label: REVEAL, icon: "↗", action: () => void api.reveal(item.path) },
+      { label: "Show in the library", icon: "▦", disabled: gone.has(item.path) || edit.songs.some((x) => x.id === id), action: () => onlibrary(item.path) },
+      { label: REVEAL, icon: "↗", disabled: gone.has(item.path), action: () => void api.reveal(item.path) },
       { separator: true },
-      { label: many ? `Remove ${sel.size}` : "Remove", icon: "×", danger: true, action: deleteSelected },
+      { label: many ? `Remove ${sel.size}` : "Remove", icon: "×", keys: "Del", danger: true, action: deleteSelected },
     );
     menu = { x: e.clientX, y: e.clientY, entries };
   }
 
   // ── drops ───────────────────────────────────────────────────────────────
-  /** Is this a drag of clips from the library? Only the types can be read
-   *  before the drop. */
-  export function isClipDrag(e: DragEvent): boolean {
-    const types = Array.from(e.dataTransfer?.types ?? []);
-    return types.includes("application/x-foxcull-clips") || types.includes("application/x-foxcull-paths") || types.includes("text/plain");
-  }
-  /** The clips a drop carries: the library's own list, else its paths, else the
-   *  drag it parked in the backend (another window's drag can arrive with only
-   *  plain text, depending on the webview). */
-  export async function clipsFromDrop(e: DragEvent): Promise<ClipRef[]> {
-    const dt = e.dataTransfer;
-    const raw = dt?.getData("application/x-foxcull-clips");
-    if (raw) {
-      try {
-        return JSON.parse(raw) as ClipRef[];
-      } catch {
-        /* fall through */
-      }
-    }
-    const text = dt?.getData("application/x-foxcull-paths") || dt?.getData("text/plain") || "";
-    const parked = await api.stashGet<ClipRef[]>("drag");
-    let paths: string[] = [];
-    try {
-      paths = text.trim().startsWith("[") ? (JSON.parse(text) as string[]) : text.split(/\r?\n/).filter(Boolean);
-    } catch {
-      paths = [];
-    }
-    if (parked?.length && (!paths.length || paths.every((p) => parked.some((c) => c.path === p)))) return parked;
-    return paths.map((p) => ({ path: p, name: baseName(p), kind: "video", ext: (p.match(/\.([^.]+)$/)?.[1] ?? "").toLowerCase(), mtime: 0, size: 0, ranges: [] }));
-  }
   async function dropped(e: DragEvent, at: DropPlace) {
-    onadded?.(await addClips(await clipsFromDrop(e), at));
+    onadded(await addClips(await clipsFromDrop(e), at));
   }
 
   // ── exporting ───────────────────────────────────────────────────────────
-  let exporting = $state(false);
-  let pct = $state(0);
-  let armed = $state(false);
   export const openExport = () => {
-    if (empty || exporting) return;
+    if (empty) return;
     frame?.pause();
+    const away = [...new Set([...edit.clips, ...edit.covers, ...edit.songs].filter((c) => gone.has(c.path)).map((c) => c.path))];
+    if (away.length)
+      return note(`${away.length === 1 ? `${baseName(away[0])} can't be found` : `${away.length} files can't be found`}, so this film can't be exported yet. Plug the drive in, find ${away.length === 1 ? "it" : "them"}, or remove ${away.length === 1 ? "it" : "them"} from the film.`, {
+        warn: true,
+        action: { label: "Find it…", run: () => void findFile(away[0]) },
+      });
     sheet = true;
   };
-  onMount(() => {
-    let off: (() => void) | null = null;
-    let alive = true;
-    void api.onExportProgress((v) => (pct = Math.max(0, Math.min(100, v)))).then((u) => (alive ? (off = u) : u()));
-    return () => {
-      alive = false;
-      off?.();
-    };
-  });
-  async function runExport(req: EditExportRequest, p: Plan, keepHdr: boolean) {
-    sheet = false;
-    const away = [...edit.clips, ...edit.covers, ...edit.songs].filter((c) => gone.has(c.path));
-    if (away.length) return note(`Can't export: ${[...new Set(away.map((c) => c.name))].join(", ")} ${away.length === 1 ? "isn't" : "aren't"} there. Plug the drive in, or remove ${away.length === 1 ? "it" : "them"}.`, { warn: true });
-    exporting = true;
-    pct = 0;
-    armed = false;
-    const from = performance.now();
-    try {
-      const out = await api.editExport(req);
-      learn(p, keepHdr, (performance.now() - from) / 1000);
-      note(`Exported ${baseName(out.path)}${out.reencoded ? "" : ", an exact copy"}.`, { action: { label: "Show in folder", run: () => void api.reveal(out.path) } });
-    } catch (e) {
-      const m = `${e}`;
-      if (m.includes("export cancelled")) note("Export stopped. The unfinished file was deleted.");
-      else note(`The export failed: ${m}`, { warn: true });
-    } finally {
-      exporting = false;
-      armed = false;
-    }
-  }
-  function stopExport() {
-    if (!armed) {
-      armed = true;
-      setTimeout(() => (armed = false), 4000);
-    } else void api.cancelEditExport();
-  }
   /** The frame on screen, as a picture beside the clip it's from. */
   async function saveFrame() {
     const p = pictures(edit).find((x) => t < x.end - 1e-4) ?? pictures(edit).at(-1);
@@ -577,9 +771,25 @@
   }
 
   let aspect = $derived(frameAspect(edit, probes));
+  // ── its name ────────────────────────────────────────────────────────────
+  let naming = $state<string | null>(null);
+  const take = (el: HTMLInputElement) => el.focus();
+  function nameDone(keep: boolean) {
+    const n = naming?.trim();
+    naming = null;
+    if (keep && n && n !== name) onrename(n);
+  }
+  /** The library, at the folder of the clip you picked. With none picked it
+   *  comes back as you left it. */
+  export function toLibrary(plain = false) {
+    frame?.pause();
+    const picked = plain ? null : [...edit.clips, ...edit.covers].find((c) => sel.has(c.id) && !gone.has(c.path));
+    onlibrary(picked?.path ?? null);
+  }
+
   let goneNow = $derived.by(() => {
     const p = pictures(edit).find((x) => t < x.end - 1e-4) ?? pictures(edit).at(-1);
-    return p && gone.has(p.clip.path) ? `${p.clip.name} isn't there. Is its drive plugged in?` : null;
+    return !p ? null : gone.has(p.clip.path) ? `${p.clip.name} can't be found` : (bad[p.clip.path] ?? null);
   });
   const clock = (s: number) => {
     const c = Math.floor(s * 100 + 1e-6);
@@ -595,7 +805,15 @@
 
 <div class="studio" class:full bind:clientWidth={w} bind:clientHeight={h} style="--pw:{panelShown && !full ? pw : 0}px; --lh:{full ? 0 : lh}px">
   <header data-tauri-drag-region>
-    <div class="ttl"><strong>Edit</strong><span>{empty ? "Nothing in it yet" : `${edit.clips.length} clip${edit.clips.length === 1 ? "" : "s"}`}</span></div>
+    <div class="ttl">
+      <button class="ib" onclick={onfilms} title="All films (this one is kept as it is)" aria-label="All films"><svg viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5" /></svg></button>
+      {#if naming != null}
+        <input class="name" type="text" bind:value={naming} use:take spellcheck="false" aria-label="Name of the film" onfocus={(e) => e.currentTarget.select()} onblur={() => nameDone(true)} onkeydown={(e) => { if (e.key === "Enter") nameDone(true); else if (e.key === "Escape") nameDone(false); }} />
+      {:else}
+        <button class="name" onclick={() => (naming = name)} title="Rename the film">{name}</button>
+        <span>{empty ? "Nothing in it yet" : `${edit.clips.length} clip${edit.clips.length === 1 ? "" : "s"} · ${runtime(film)}`}</span>
+      {/if}
+    </div>
     <div class="grp">
       <button class="ib" onclick={undo} disabled={!canUndo} title="Undo ({MOD}Z)" aria-label="Undo"><svg viewBox="0 0 24 24"><path d="M9 14 4.5 9.5 9 5" /><path d="M4.5 9.5H15a5 5 0 0 1 0 10h-3" /></svg></button>
       <button class="ib" onclick={redo} disabled={!canRedo} title="Redo ({MOD}Y)" aria-label="Redo"><svg viewBox="0 0 24 24"><path d="m15 14 4.5-4.5L15 5" /><path d="M19.5 9.5H9a5 5 0 0 0 0 10h3" /></svg></button>
@@ -607,14 +825,12 @@
     </div>
     <span class="gap" data-tauri-drag-region></span>
     <div class="grp">
+      <button class="tb" onclick={() => toLibrary()} title="To the library, at the folder of the selected clip ({isMac ? "⌃" : "Ctrl+"}Tab goes back and forth)"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg><span>Library</span></button>
       {#if onsidebyside}<button class="ib" onclick={onsidebyside} title="Library on the left, Edit on the right" aria-label="Put the library beside this window"><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="M12 4.5v15" /></svg></button>{/if}
       <button class="ib" class:on={panelShown} onclick={() => (panelOpen = !panelOpen)} title={panelShown ? "Hide the panel" : "Show the panel"} aria-pressed={panelShown} aria-label="Panel" disabled={w < 640}><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="M15 4.5v15M17.5 8.5h1M17.5 11.5h1" /></svg></button>
     </div>
-    {#if exporting}
-      <div class="prog" role="status"><div class="bar"><span style="width:{pct}%"></span></div><em>{Math.round(pct)}%</em><button class="soft" class:armed onclick={stopExport}>{armed ? "Really stop?" : "Stop"}</button></div>
-    {:else}
-      <button class="go" onclick={openExport} disabled={empty} title="Export ({MOD}E)">Export</button>
-    {/if}
+    <ExportBar list={exports} onstop={onstopexport} />
+    <button class="go" onclick={openExport} disabled={empty} title="Export ({MOD}E)">Export</button>
   </header>
 
   <main>
@@ -644,8 +860,11 @@
     {#if empty}
       <div class="start">
         <strong>Bring in some clips</strong>
-        <p>Drag them here from the library, or select them there and press <kbd>E</kbd>. Parts you marked with <kbd>I</kbd> and <kbd>O</kbd> come in as pieces of their own.</p>
-        {#if onsidebyside}<button class="soft" onclick={onsidebyside}>Put the library beside this window</button>{/if}
+        <p>In the library, select videos and press <kbd>E</kbd>. Or copy them there with <kbd>{MOD}C</kbd> and paste them here with <kbd>{MOD}V</kbd>, or drag them in. Parts you marked with <kbd>[</kbd> and <kbd>]</kbd> come in as pieces of their own.</p>
+        <span class="ways">
+          <button class="go" onclick={() => toLibrary()}>Go to the library</button>
+          {#if onsidebyside}<button class="soft" onclick={onsidebyside}>Put the two side by side</button>{/if}
+        </span>
       </div>
     {/if}
   </main>
@@ -738,6 +957,7 @@
         oncancel={revert}
         onpeek={(at) => frame?.peek(at)}
         onmenu={openMenu}
+        onspot={(at) => (spot = { ...at, head: t })}
         ondropclips={dropped}
         isclipdrag={isClipDrag}
         onaddsong={pickSong}
@@ -745,7 +965,7 @@
     </div>
   {/if}
 
-  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} onclose={() => (sheet = false)} onexport={runExport} />{/if}
+  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} title={named ? name : null} behind={exports.length} onclose={() => (sheet = false)} onexport={(req, p, hdr) => { sheet = false; onexport(req, p, hdr); }} />{/if}
   {#if menu}<ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onclose={() => (menu = null)} />{/if}
 </div>
 
@@ -768,10 +988,12 @@
   .studio.full { grid-template-rows: 0 minmax(0, 1fr) 48px 0; }
   .studio.full header { display: none; }
 
-  header { grid-area: top; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border-soft); background: var(--bg-panel); }
-  .ttl { display: flex; align-items: baseline; gap: 9px; white-space: nowrap; pointer-events: none; }
-  .ttl strong { font-family: var(--font-display); font-size: var(--fs-lg); font-weight: var(--fw-semibold); letter-spacing: -0.01em; }
-  .ttl span { color: var(--text-faint); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+  header { grid-area: top; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 0 12px 0 8px; border-bottom: 1px solid var(--border-soft); background: var(--bg-panel); }
+  .ttl { display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
+  .name { height: 30px; min-width: 40px; max-width: 280px; padding: 0 7px; overflow: hidden; text-overflow: ellipsis; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text); font-family: var(--font-display); font-size: var(--fs-lg); font-weight: var(--fw-semibold); letter-spacing: -0.01em; }
+  button.name:hover { background: var(--bg-hover); }
+  input.name { width: 240px; border-color: var(--border-strong); background: var(--bg); }
+  .ttl span { padding: 0 4px; color: var(--text-faint); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
   .gap { flex: 1; align-self: stretch; min-width: 0; }
   .grp, .zoom { display: inline-flex; align-items: center; gap: 1px; flex: none; }
 
@@ -799,17 +1021,13 @@
   .go:disabled { opacity: 0.45; }
   .soft { border: 1px solid var(--border); background: var(--bg-elev); }
   .soft:hover { background: var(--bg-hover); border-color: var(--border-strong); }
-  .soft.armed { color: var(--reject); border-color: var(--reject); }
-  .prog { display: flex; align-items: center; gap: 9px; flex: none; }
-  .prog .bar { width: 120px; height: 6px; border-radius: 999px; background: var(--bg-hover); overflow: hidden; }
-  .prog .bar span { display: block; height: 100%; background: var(--accent); transition: width 0.25s ease; }
-  .prog em { min-width: 34px; font-style: normal; color: var(--text-dim); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 
   main { grid-area: film; position: relative; min-width: 0; min-height: 0; }
   .side { grid-area: side; min-width: 0; min-height: 0; }
   .start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; background: var(--bg); text-align: center; }
   .start strong { font-family: var(--font-display); font-size: var(--fs-xl); font-weight: var(--fw-semibold); }
-  .start p { max-width: 440px; margin: 0 0 8px; color: var(--text-dim); font-size: var(--fs-md); line-height: 1.6; }
+  .ways { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+  .start p { max-width: 460px; margin: 0 0 8px; color: var(--text-dim); font-size: var(--fs-md); line-height: 1.6; }
   kbd { padding: 1px 6px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--bg-elev); font-family: var(--font-mono); font-size: var(--fs-xs); }
 
   .tools { grid-area: tools; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px; min-width: 0; padding: 0 10px; border-top: 1px solid var(--border-soft); background: var(--bg-panel); }

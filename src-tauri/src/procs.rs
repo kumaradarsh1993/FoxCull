@@ -130,6 +130,13 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
 
+/// Stop one child at once.
+pub fn kill(id: u64) {
+    if let Some(e) = RUNNING.lock().get(&id) {
+        e.proc.kill();
+    }
+}
+
 pub fn unregister(id: u64) {
     RUNNING.lock().remove(&id);
 }

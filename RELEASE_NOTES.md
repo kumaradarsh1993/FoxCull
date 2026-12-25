@@ -1,20 +1,16 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## See which camera took it, and which files are Google's copies
+## Open several folders as one list
 
-**Filter by camera.** Filters now lists every phone and camera in the open folder with a count. Pick
-one or several. The pencil gives one your own name, like "Papa's phone", and it's used everywhere.
-You can also sort and group by camera under Arrange.
+**Ctrl+click** a folder in the sidebar to show it together with the one that's open, and Ctrl+click it
+again to leave it out. **Shift+click** takes every folder in between. On a Mac, use ⌘ instead of Ctrl.
 
-**Google Photos copies are marked.** Files that came out of a Google Photos download get a small
-cloud. In Filters you can show only those, hide them, or show just the ones whose original is in
-the same view, which are the safest to delete.
+Everything treats them as one list: filters, picks, events, moving, exporting and the second screen.
+"Delete rejected" covers exactly the folders you see. A button in the toolbar shows how many are open,
+and the same folders come back when you start FoxCull again.
 
-**Compare with the original.** Press I on a Google copy to see its original, both sizes, and why
-FoxCull thinks they're the same photo. "Show the original" takes you there and back.
+Try it with a phone's folder and Google's copies of the same year: Filters → Google copies →
+"Only those with their original here" shows the duplicates that are safest to delete.
 
-Some older phone videos don't record which phone took them. They're listed as "Not recorded".
-
-**Coming from nightly .25 or earlier?** "Delete rejected" now removes only the rejects in the folder
-you're in. Before, it also deleted rejects in other folders on the drive.
+Folders from two different drives can't be open together, because each drive keeps its own ratings.
