@@ -1,5 +1,14 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (evening) — People
+
+Nightly .36. Design `docs/design/faces.md`, ledger `docs/changes/2026-12-25-people.md`, code `src-tauri/src/faces/`,
+`people.svelte.ts`, `components/people/`. The model's licence is non-commercial: **never bundle, commit or mirror it.**
+Checked with 46,689 files: the library opens in 3 s, a click on a person answers in 0.5 to 1 s. On a hidden Windows desktop
+the job always sees "full screen" and waits: test it with `examples/faces_index.rs` (needs `WebView2Loader.dll` and
+`scripts/faces-index-manifest.py`). Not tried: macOS, a real game.
+**Next:** Edit as a light multi-track editor (his brief of 25-Dec), then reels inside it, then one place for all running jobs.
+
 ## 2026-12-25 (afternoon, 6) — what is on screen is what is saved
 
 Nightly .35. Ledger `docs/changes/2026-12-25-marks-that-stay.md`, audit of every long job `docs/design/activity.md`.
