@@ -78,7 +78,7 @@ Explorer rejects the same way.
 
 | Command line | Explorer landed on |
 |---|---|
-| `explorer.exe "/select,P:\All media MASTER\…\100_5097-edited.JPG"` (old) | `C:/Users/kadar/OneDrive/Documents` ❌ |
+| `explorer.exe "/select,P:\All media MASTER\…\100_5097-edited.JPG"` (old) | the Documents folder ❌ |
 | `explorer.exe /select,"P:\All media MASTER\…\100_5097-edited.JPG"` (new) | `P:/All media MASTER/Pics/2010/Takeout` ✅ |
 
 ## 4. Files in the in-app Trash the app could not see (found, not reported)

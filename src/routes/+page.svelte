@@ -564,7 +564,7 @@
   };
 
   // ── events ────────────────────────────────────────────────────────────────
-  // An event ("Monar trip", "Rashi's birthday") is a virtual collection stored
+  // An event ("Monar trip", "Mum's birthday") is a virtual collection stored
   // as catalog metadata, deliberately NOT a folder: the same event spans any
   // number of directories, so the block it forms in the grid stays whole no
   // matter how the shots are filed on disk. An item may belong to several; the
