@@ -483,7 +483,7 @@ pub struct TrashOutcome {
 
 /// Path relative to the active library root, using `/` separators so the same
 /// catalog key is produced on Windows and macOS.
-fn rel_of(root: &Option<PathBuf>, abs: &str) -> String {
+pub(crate) fn rel_of(root: &Option<PathBuf>, abs: &str) -> String {
     if let Some(r) = root {
         if let Ok(rel) = Path::new(abs).strip_prefix(r) {
             return rel.to_string_lossy().replace('\\', "/");

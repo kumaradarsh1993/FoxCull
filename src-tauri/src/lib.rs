@@ -1,8 +1,11 @@
 mod beats;
+mod cameras;
 mod cast;
 mod catalog;
 mod commands;
 mod config;
+mod library;
+mod library_db;
 mod log;
 mod media;
 mod procs;
@@ -180,6 +183,8 @@ pub fn run() {
             commands::cancel_sprite,
             commands::cancel_all_sprites,
             commands::capture_dates,
+            library::media_cameras,
+            library::google_sidecars,
             commands::set_rating,
             commands::set_label,
             commands::set_flag,

@@ -130,6 +130,13 @@ function folderItems(dir: string): Item[] {
     byPath.set(path, it);
     out.push(it);
   }
+  // Google's smaller copies of a few of them, for "Show the original".
+  for (const o of out.filter((x) => x.kind === "image" && !x.missing).slice(0, 3)) {
+    const path = o.path.replace(o.name, `Takeout/${o.name}`);
+    const it: Item = { ...o, path, rel: o.rel.replace(o.name, `Takeout/${o.name}`), size: Math.round(o.size / 3), rating: 0, label: null, flag: null, tags: [], events: [] };
+    byPath.set(path, it);
+    out.push(it);
+  }
   return out;
 }
 
@@ -292,6 +299,15 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
       const it = byPath.get(path);
       return it ? [{ path, w: it.aspect[0] * 400, h: it.aspect[1] * 400 }] : [];
     }),
+  media_cameras: (a) =>
+    (a.files as { path: string }[]).map(({ path }) => {
+      const it = byPath.get(path);
+      const seed = it?.seed ?? 0;
+      const [make, model] =
+        it?.kind === "video" ? ["DJI", "PP-101"] : it?.kind === "raw" ? ["NIKON CORPORATION", "NIKON D5200"] : seed % 7 === 0 ? ["", ""] : ["samsung", seed % 3 ? "SM-S918B" : "SM-S911B"];
+      return { path, make, model, taken: it?.mtime ?? null, taken_ms: 0 };
+    }),
+  google_sidecars: (a) => (a.paths as string[]).filter((p) => (byPath.get(p)?.seed ?? 1) % 9 === 0),
   capture_dates: (a) => (a.paths as string[]).map((path) => ({ path, captured: byPath.get(path)?.mtime ?? 0 })),
   probe_media_info: (a) => ({
     // static/dev-sample.mp4 is 40.000 s. A container a few ms longer than what
