@@ -225,12 +225,13 @@ export const api = {
   /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel.
    *  `develop` is what it will be shown with: a cropped photo is read larger. The
    *  sizes in the answer are the whole photo's. */
-  developOpen: (path: string, edge: number, develop: Develop | null = null) => invoke<DevelopOpened>("develop_open", { path, edge, develop }),
+  developOpen: (path: string, edge: number, develop: Develop | null = null, lane = "main") => invoke<DevelopOpened>("develop_open", { path, edge, develop, lane }),
   /** The photo with these settings, or null when a newer request in the same
    *  `lane` overtook this one. `draft`: about half the size, for a slider on the
-   *  move. */
-  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main", draft = false): Promise<DevelopPreview | null> =>
-    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane, draft }).then(preview, (e) => {
+   *  move. `onanswer` is called when the engine is done with it, before the picture
+   *  is unpacked: time to ask for the next one. */
+  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main", draft = false, onanswer = () => {}): Promise<DevelopPreview | null> =>
+    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane, draft }).finally(onanswer).then(preview, (e) => {
       if (e === "stale") return null;
       throw e;
     }),

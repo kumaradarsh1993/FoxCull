@@ -27,7 +27,8 @@ pub struct Frame {
     /// much as there is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop: Option<[f32; 4]>,
-    /// The shape the box is held to while it is dragged ("4:5"). Only for the UI.
+    /// The shape the box is held to while it is dragged ("4:5", "original"). The UI
+    /// works with a preview's rounded sides; this is what makes a square a square.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ratio: Option<String>,
 }
@@ -81,6 +82,10 @@ impl Frame {
         let [x, y, cw, ch] = self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]).map(f64::from);
         let (sin, cos) = (self.angle as f64).to_radians().sin_cos();
         let (a, b) = (cw * w / 2.0, ch * h / 2.0);
+        let (a, b) = match self.shape(w / h) {
+            Some(r) if (a / b / r - 1.0).abs() < 0.01 => (a.min(b * r), b.min(a / r)),
+            _ => (a, b),
+        };
         // The middle, as a place on the photo; never off it.
         let (mx, my) = ((x + cw / 2.0 - 0.5) * w, (y + ch / 2.0 - 0.5) * h);
         let u = (mx * cos + my * sin).clamp(-0.49 * w, 0.49 * w);
@@ -89,6 +94,17 @@ impl Frame {
         let (across, down) = (a * cos + b * sin.abs(), a * sin.abs() + b * cos);
         let s = ((w / 2.0 - u.abs()) / across).min((h / 2.0 - v.abs()) / down).min(1.0);
         Window { w, h, sin, cos, x: u * cos - v * sin, y: u * sin + v * cos, a: a * s, b: b * s }
+    }
+
+    /// Width over height the box should have, on a turned photo of shape `photo`.
+    fn shape(&self, photo: f64) -> Option<f64> {
+        let id = self.ratio.as_deref()?;
+        if id == "original" {
+            return Some(photo);
+        }
+        let (w, h) = id.split_once(':')?;
+        let r = w.parse::<f64>().ok()? / h.parse::<f64>().ok()?;
+        (r.is_finite() && r > 0.0).then_some(r)
     }
 
     /// Size of what is kept of a `w` x `h` photo.
@@ -265,6 +281,15 @@ mod tests {
         let [_, right] = at(&f, f.w - 1, f.h / 2);
         let expect = f.w as f32 / 2.0 * 5f32.to_radians().sin() / 200.0;
         assert!((left - 0.5 - expect).abs() < 0.01 && (0.5 - right - expect).abs() < 0.01, "{left} {right} {expect}");
+    }
+
+    #[test]
+    fn a_square_is_square_to_the_pixel() {
+        // As it comes from a box drawn on a 1061 x 707 preview.
+        let f = Frame { crop: Some([0.16690241, 0.0, 0.6661952, 1.0]), ratio: Some("1:1".into()), ..Frame::default() }.clean();
+        assert_eq!(f.size(6000, 4000), (4000 - 3, 4000 - 3));
+        let f = Frame { crop: Some([0.0, 0.0, 0.5, 0.5]), ratio: Some("original".into()), ..Frame::default() };
+        assert_eq!(f.size(6000, 4000), (3000, 2000));
     }
 
     #[test]

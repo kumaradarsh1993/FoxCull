@@ -164,29 +164,28 @@
   // ── drawing ───────────────────────────────────────────────────────────────
 
   /** The one place a picture reaches the screen. It is used up by it. */
-  function draw(g: CanvasRenderingContext2D, pic: DevelopPreview, w = pic.width, h = pic.height) {
-    g.drawImage(pic.image, 0, 0, w, h);
+  function draw(c: HTMLCanvasElement, pic: DevelopPreview) {
+    if (c.width !== pic.width || c.height !== pic.height) {
+      c.width = pic.width;
+      c.height = pic.height;
+    }
+    c.getContext("2d", { alpha: false })!.drawImage(pic.image, 0, 0);
     pic.image.close();
   }
-  /** A picture of about half the size, over the sharp one it will be replaced by:
-   *  nothing moves or changes size. False when there is nothing it fits on. */
+  /** A picture of about half the size, where the sharp one was: `on`, and with it
+   *  the place on screen, stays as it is and the browser stretches it. False when
+   *  what is on screen has another shape. */
   function sketch(path: string, pic: DevelopPreview): boolean {
     const c = canvas;
     if (!c || on?.path !== path || Math.abs(on.w / on.h / (pic.width / pic.height) - 1) > 0.02) return false;
-    const g = c.getContext("2d", { alpha: false })!;
-    g.imageSmoothingQuality = "high";
-    draw(g, pic, c.width, c.height);
+    draw(c, pic);
     onpainted(path);
     return true;
   }
   function paint(path: string, edge: number, pic: DevelopPreview) {
     const c = canvas;
     if (!c) return pic.image.close();
-    if (c.width !== pic.width || c.height !== pic.height) {
-      c.width = pic.width;
-      c.height = pic.height;
-    }
-    draw(c.getContext("2d", { alpha: false })!, pic);
+    draw(c, pic);
     seen.set(path, pic.width / pic.height);
     if (on?.path !== path || on.w !== pic.width || on.h !== pic.height || on.edge !== edge) on = { path, w: pic.width, h: pic.height, edge };
     if (stand?.path === path) stand = null;
@@ -196,34 +195,42 @@
   // One picture at a time is asked for, and always the newest settings next: asking
   // on every step of a drag would cancel each before it was done, and nothing would
   // move until the hand stood still.
-  let want: { path: string; edge: number; develop: Develop | null; draft?: boolean } | null = null;
+  type Ask = { path: string; edge: number; develop: Develop | null; draft?: boolean };
+  let want: Ask | null = null;
   let busy = false;
   let lastSlide = 0; // when a slider last asked for a picture
   // While the settings keep changing, half the size will do: it comes twice as fast,
   // and the sharp one follows as soon as they stand still.
   const REST = 140;
   let rest: ReturnType<typeof setTimeout> | undefined;
+  /** Pictures on their way to the screen, in the order they were asked for. */
+  let arriving: Promise<void> = Promise.resolve();
   async function pump() {
-    if (busy) return;
+    if (busy) return arriving;
     busy = true;
+    while (want) {
+      const r = want;
+      want = null;
+      // The next one is asked for while this one is still being unpacked.
+      await new Promise<void>((answered) => {
+        const pic = api.developPreview(r.path, r.develop, r.edge, lane, !!r.draft, answered);
+        pic.catch(() => {}); // it is looked at below, when its turn comes
+        arriving = arriving.then(() => arrive(r, pic));
+      });
+    }
+    busy = false;
+    return arriving;
+  }
+  async function arrive(r: Ask, coming: Promise<DevelopPreview | null>) {
     try {
-      while (want) {
-        const r = want;
-        want = null;
-        try {
-          const pic = await api.developPreview(r.path, r.develop, r.edge, lane, !!r.draft);
-          if (!alive) return pic?.image.close();
-          if (pic && r.path === item.path && (r.edge === 0) === zoomed) {
-            // A new crop has another shape: nothing on screen it could lie on.
-            if (!r.draft || !sketch(r.path, pic)) paint(r.path, r.edge, pic);
-          }
-          else pic?.image.close();
-        } catch (e) {
-          if (alive && r.path === item.path) onfail(r.path, String(e));
-        }
-      }
-    } finally {
-      busy = false;
+      const pic = await coming;
+      if (!alive) return pic?.image.close();
+      if (pic && r.path === item.path && (r.edge === 0) === zoomed) {
+        // A new crop has another shape: nothing on screen it could lie on.
+        if (!r.draft || !sketch(r.path, pic)) paint(r.path, r.edge, pic);
+      } else pic?.image.close();
+    } catch (e) {
+      if (alive && r.path === item.path) onfail(r.path, String(e));
     }
   }
 
@@ -301,7 +308,7 @@
       if (mine !== visit) return;
     }
     try {
-      const info = await api.developOpen(path, edgeFor(path, asked), asked);
+      const info = await api.developOpen(path, edgeFor(path, asked), asked, lane);
       if (mine !== visit) return;
       whole.set(path, info.width / info.height);
       opened = { path, info };

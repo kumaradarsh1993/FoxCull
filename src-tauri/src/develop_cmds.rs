@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
 use serde::Serialize;
 use tauri::ipc::Response;
@@ -162,6 +162,58 @@ pub fn side_by_side<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
 
 // ─────────────────────────────────── preview ────────────────────────────────
 
+/// Cores of its own for what somebody is looking at. An export of five hundred, or a
+/// folder of thumbnails, keeps every thread of the common pool busy, and a preview
+/// would wait its turn there. Only sums go in: never something that waits for a
+/// lock, which could wait for itself.
+fn live<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    static POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("live-{i}")).build().ok());
+    match &*POOL {
+        Some(p) => p.install(work),
+        None => work(),
+    }
+}
+
+/// Photos read at the same time for looking at. Leafing through a folder asks for a
+/// new one several times a second; reading them all at once made every one wait for
+/// the last (two minutes, on a busy day).
+const READING: usize = 2;
+static READERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+struct Reader;
+impl Reader {
+    /// Wait for a turn; `current` gives up when nobody wants the photo any more.
+    fn new(current: &dyn Fn() -> Result<(), String>) -> Result<Self, String> {
+        let mut n = READERS.0.lock();
+        loop {
+            current()?;
+            if *n < READING {
+                *n += 1;
+                return Ok(Self);
+            }
+            READERS.1.wait_for(&mut n, std::time::Duration::from_millis(100));
+        }
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        *READERS.0.lock() -= 1;
+        READERS.1.notify_all();
+    }
+}
+
+/// The newest request of each lane; older ones give up at the next step.
+static NEWEST: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = LazyLock::new(Default::default);
+/// What a dropped request answers.
+const STALE: &str = "stale";
+
+/// Makes older requests of this lane stale. Ask the result whether this one still
+/// counts.
+fn newest(lane: String) -> impl Fn() -> Result<(), String> + Clone {
+    let n = NEWEST.lock().entry(lane).or_default().clone();
+    let mine = n.fetch_add(1, Ordering::SeqCst) + 1;
+    move || if n.load(Ordering::SeqCst) == mine { Ok(()) } else { Err(STALE.to_string()) }
+}
+
 /// An open photo, kept so that moving a slider doesn't read it again.
 struct Source {
     path: PathBuf,
@@ -216,13 +268,15 @@ fn ready(s: &Source, o: Arc<Opened>, want: Want, current: &impl Fn() -> Result<(
         made.insert(0, hit);
         return Ok(Ready::Made(made[0].1.clone()));
     }
-    let small = match &want.frame {
-        Some(f) => Some(f.of(&o.picture, want.edge)),
-        None => (o.picture.w.max(o.picture.h) > want.edge).then(|| o.picture.shrunk(want.edge)),
-    };
-    let p = small.as_ref().unwrap_or(&o.picture);
-    let quiet = (want.noise > 0.0).then(|| develop::denoise(p, want.noise / 100.0));
-    let p = Arc::new(quiet.or(small).unwrap_or_else(|| o.picture.shrunk(want.edge)));
+    let p = Arc::new(live(|| {
+        let small = match &want.frame {
+            Some(f) => Some(f.of(&o.picture, want.edge)),
+            None => (o.picture.w.max(o.picture.h) > want.edge).then(|| o.picture.shrunk(want.edge)),
+        };
+        let p = small.as_ref().unwrap_or(&o.picture);
+        let quiet = (want.noise > 0.0).then(|| develop::denoise(p, want.noise / 100.0));
+        quiet.or(small).unwrap_or_else(|| o.picture.shrunk(want.edge))
+    }));
     made.insert(0, (want, p.clone()));
     made.truncate(keep_made(s.size));
     Ok(Ready::Made(p))
@@ -272,7 +326,7 @@ fn at_hand(path: &Path) -> Option<(Arc<Source>, Arc<Opened>)> {
 
 /// The photo, read so that what `frame` keeps of it is `edge` long. `edge` 0 is
 /// every pixel.
-fn source(path: &Path, edge: u32, frame: Option<&Frame>) -> Result<(Arc<Source>, Arc<Opened>), String> {
+fn source(path: &Path, edge: u32, frame: Option<&Frame>, current: &dyn Fn() -> Result<(), String>) -> Result<(Arc<Source>, Arc<Opened>), String> {
     let stamp = stamp(path)?;
     let size = size_for(path, stamp, edge, frame);
     let s = {
@@ -294,8 +348,9 @@ fn source(path: &Path, edge: u32, frame: Option<&Frame>) -> Result<(Arc<Source>,
     let opened = match &*slot {
         Some(o) => o.clone(),
         None => {
+            let _turn = Reader::new(current)?;
             let t = std::time::Instant::now();
-            let o = Arc::new(photo::open(path, size).inspect_err(|e| crate::log::line(&format!("DEVELOP-FAIL {path:?}: {e}")))?);
+            let o = Arc::new(live(|| photo::open(path, size)).inspect_err(|e| crate::log::line(&format!("DEVELOP-FAIL {path:?}: {e}")))?);
             crate::log::line(&format!(
                 "DEVELOP-OPEN {} {}x{} in {}ms {}match={:.2} {}",
                 path.file_name().unwrap_or_default().to_string_lossy(),
@@ -330,23 +385,20 @@ pub struct OpenedInfo {
 /// Get a photo ready, so that its first preview comes at once: for the photo being
 /// opened, and for the next one while this one is looked at. `develop` is what it
 /// will be shown with: a cropped photo is read larger. The sizes in the answer are
-/// those of the whole photo as it came.
+/// those of the whole photo as it came. Asking for another photo in the same `lane`
+/// before this one's turn came makes it fail with "stale".
 #[tauri::command]
-pub async fn develop_open(path: String, edge: u32, develop: Option<Develop>) -> Result<OpenedInfo, String> {
+pub async fn develop_open(path: String, edge: u32, develop: Option<Develop>, lane: Option<String>) -> Result<OpenedInfo, String> {
+    let current = newest(format!("open {}", lane.unwrap_or_default()));
     tauri::async_runtime::spawn_blocking(move || {
         let d = develop.unwrap_or_default().clean();
-        let (_, o) = source(Path::new(&path), edge, d.frame())?;
+        let (_, o) = source(Path::new(&path), edge, d.frame(), &current)?;
         let p = &o.picture;
         Ok(OpenedInfo { width: p.w, height: p.h, full_edge: p.full_edge, raw: p.rendering.is_some(), note: o.note.clone() })
     })
     .await
     .map_err(|e| e.to_string())?
 }
-
-/// The newest request of each lane; older ones give up at the next step.
-static NEWEST: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = LazyLock::new(Default::default);
-/// What a dropped request answers.
-const STALE: &str = "stale";
 
 /// The photo with these settings: 8 bytes (width and height, 32 bits each, low
 /// byte first), then a JPEG. (Bare pixels took three times as long to arrive: the
@@ -357,24 +409,23 @@ const STALE: &str = "stale";
 /// for a slider on the move: the same picture at about half the size.
 #[tauri::command]
 pub async fn develop_preview(path: String, develop: Option<Develop>, edge: u32, lane: Option<String>, draft: Option<bool>) -> Result<Response, String> {
-    let newest = NEWEST.lock().entry(lane.unwrap_or_default()).or_default().clone();
-    let mine = newest.fetch_add(1, Ordering::SeqCst) + 1;
-    let current = move || if newest.load(Ordering::SeqCst) == mine { Ok(()) } else { Err(STALE.to_string()) };
+    let current = newest(lane.unwrap_or_default());
     tauri::async_runtime::spawn_blocking(move || {
         current()?;
         let d = develop.unwrap_or_default().clean();
         let draft = draft == Some(true);
         let at_hand = if draft && edge != 0 { at_hand(Path::new(&path)) } else { None };
-        let (s, o) = at_hand.map_or_else(|| source(Path::new(&path), edge, d.frame()), Ok)?;
+        let (s, o) = at_hand.map_or_else(|| source(Path::new(&path), edge, d.frame(), &current), Ok)?;
         current()?;
         let (w, h) = d.frame().map_or((o.picture.w, o.picture.h), |f| f.size(o.picture.w, o.picture.h));
         let long = if edge == 0 { w.max(h) } else { w.max(h).min(edge as usize) };
-        let want = Want { frame: d.frame.clone().map(|f| Frame { ratio: None, ..f }), edge: if draft { draft_edge(long) } else { long }, noise: d.noise };
+        let want = Want { frame: d.frame.clone(), edge: if draft { draft_edge(long) } else { long }, noise: d.noise };
         let p = ready(&s, o, want, &current)?;
         current()?;
-        let px = develop::render_quiet(&p, &d, Channels::Rgb, 0.0);
+        let px = live(|| develop::render_quiet(&p, &d, Channels::Rgb, 0.0));
         current()?;
-        let jpeg = crate::photo_export::encode(&px, p.w, p.h, (93, true), false)?;
+        // Nobody sees the colour of single pixels in something that moves.
+        let jpeg = live(|| crate::photo_export::encode(&px, p.w, p.h, if draft { (88, false) } else { (93, true) }, false))?;
         current()?;
         let mut out = Vec::with_capacity(8 + jpeg.len());
         out.extend((p.w as u32).to_le_bytes());
@@ -412,23 +463,21 @@ pub async fn look_strip(path: String, edge: u32, develop: Option<Develop>) -> Re
         let path = Path::new(&path);
         let ready = SOURCES.lock().iter().find(|s| s.path == path).and_then(|s| s.opened.try_lock().and_then(|o| o.clone()));
         let mut base = develop.unwrap_or_default().clean();
-        let p = match (ready, base.frame()) {
+        let p = live(|| Ok::<_, String>(match (ready, base.frame()) {
             (Some(o), Some(f)) => {
                 let more = edge as f64 * f.zoom(o.picture.w, o.picture.h);
                 f.of(&o.picture.shrunk(more.ceil() as usize), edge as usize)
             }
             (Some(o), None) => o.picture.shrunk(edge as usize),
             (None, f) => photo::open_tile_framed(path, crate::media::classify(path), edge as usize, f)?.picture,
-        };
+        }))?;
         // Too small to see, and slow or misleading at this size.
         (base.noise, base.sharpen, base.grain) = (0.0, 0.0, 0.0);
-        let tiles: Vec<Vec<u8>> = looks::LOOKS
-            .par_iter()
-            .map(|l| {
-                let d = Develop { look: Some(l.id.into()), amount: 1.0, ..base.clone() };
-                develop::render_quiet(&p, &d, Channels::Rgba, 0.0)
-            })
-            .collect();
+        let tile = |l: &looks::Look| {
+            let d = Develop { look: Some(l.id.into()), amount: 1.0, ..base.clone() };
+            develop::render_quiet(&p, &d, Channels::Rgba, 0.0)
+        };
+        let tiles: Vec<Vec<u8>> = live(|| looks::LOOKS.par_iter().map(tile).collect());
         let mut out = Vec::with_capacity(12 + tiles.len() * p.w * p.h * 4);
         for v in [tiles.len(), p.w, p.h] {
             out.extend((v as u32).to_le_bytes());
