@@ -35,8 +35,8 @@ What was wrong, worst first:
    work folder with parts, and ffmpeg running on for nobody (tested).
 4. **A job that stands still looks like one that runs** (tested: ffmpeg suspended for 20 s, the card kept
    saying "15%, ~50 s left"). It would say so for ever.
-5. **Ctrl+Z during a delete takes back the mark before it** (tested: "Undid: Reject", while the six files went
-   on into the Trash).
+5. **Ctrl+Z during a delete takes back the mark before it** (tested: "Undid: Reject", while the files went on
+   into the Trash).
 6. **A full or missing drive fails a batch file by file**: a thousand files, a thousand errors.
 7. Photo exports and subclips that failed were shown as done.
 8. A failure was in view for 6 seconds, then became "1 problem"; twenty newer jobs pushed it out unread.
