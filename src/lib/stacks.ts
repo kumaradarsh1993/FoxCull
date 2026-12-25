@@ -52,6 +52,8 @@ export interface Unit {
   dir: string;
   root: string;
   files: Named[];
+  /** Taken out of its stack for good: it joins nothing. */
+  apart?: boolean;
 }
 
 const SUBCLIP = /(?:[_\-. ]sub(?:clip)?[_\-. ]?0*\d+)$/i;
@@ -96,7 +98,7 @@ export function unitsOf(files: readonly StackFile[], apart: ReadonlySet<string>)
   files.forEach((file, order) => {
     const n = named(file, order);
     if (apart.has(file.path)) {
-      alone.push({ dir: n.dir, root: n.stem, files: [n] });
+      alone.push({ dir: n.dir, root: n.stem, files: [n], apart: true });
       return;
     }
     const key = `${n.dir}\0${n.root}`;
@@ -160,7 +162,7 @@ const original = (u: Unit) => u.files.find((n) => n.relation === "original" && s
  *  name and the same second. (The name alone isn't enough: cameras count to 9999
  *  and start again.) */
 function joinFolders(units: Unit[], shots: ReadonlyMap<string, ShotInfo>): Unit[] {
-  const only = (u: Unit, kind: string) => u.files.every((n) => n.file.kind === kind);
+  const only = (u: Unit, kind: string) => !u.apart && u.files.every((n) => n.file.kind === kind);
   const raws = units.filter((u) => only(u, "raw"));
   if (!raws.length) return units;
   const jpegs = new Map<string, Unit>();
@@ -198,6 +200,16 @@ function countedName(n: Named): { key: string; n: number } | null {
   return m ? { key: `${n.dir}\0${m[1]}`, n: Number(m[2]) } : null;
 }
 
+/** Frames in the order they were taken: by their numbers if those count up one by
+ *  one. A Nikon D5200 stamps a whole burst with one second and lets the
+ *  milliseconds run on, so by time its third frame came first. */
+function inOrder(run: Unit[]): Unit[] {
+  const at = run.map((u) => ({ u, m: original(u)!.stem.match(/^(.*?)(\d+)$/) }));
+  const n = at.map((x) => Number(x.m?.[2]));
+  if (at.some((x) => !x.m || x.m[1] !== at[0].m![1]) || new Set(n).size < n.length || Math.max(...n) - Math.min(...n) !== n.length - 1) return run;
+  return at.sort((a, b) => Number(a.m![2]) - Number(b.m![2])).map((x) => x.u);
+}
+
 /** Every stack among the files. `shots`: camera and time of those read so far. */
 export function findStacks(named: readonly Unit[], shots: ReadonlyMap<string, ShotInfo>): Stack[] {
   const units = joinFolders(named.map((u) => ({ ...u })), shots);
@@ -206,7 +218,7 @@ export function findStacks(named: readonly Unit[], shots: ReadonlyMap<string, Sh
 
   const burst = (run: Unit[]) => {
     for (const u of run) used.add(u);
-    const entries = run.flatMap((u, shot) => entriesOf(u, shot));
+    const entries = inOrder(run).flatMap((u, shot) => entriesOf(u, shot));
     const kinds: StackKind[] = ["Burst"];
     if (run.some((u) => pairOf(u))) kinds.push("RAW+JPEG");
     out.push({ id: `burst:${entries[0].path}`, kinds, entries, orphaned: false });
@@ -217,7 +229,7 @@ export function findStacks(named: readonly Unit[], shots: ReadonlyMap<string, Sh
   const exact = new Map<string, boolean>();
   const counted = new Map<string, { u: Unit; n: number }[]>();
   for (const u of units) {
-    const o = original(u);
+    const o = u.apart ? undefined : original(u);
     if (!o) continue;
     const s = shots.get(o.file.path);
     const t = timeOf(s);

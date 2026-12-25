@@ -43,7 +43,7 @@ class Covers {
 
 class StackView {
   /** What passes the filters, in its order; the page says. */
-  source: () => { items: MediaItem[]; off: boolean } = () => ({ items: [], off: true });
+  source = $state.raw<() => { items: MediaItem[]; off: boolean }>(() => ({ items: [], off: true }));
 
   /** The open files as they were listed. */
   private files = $state.raw<MediaItem[]>([]);
@@ -124,19 +124,32 @@ class StackView {
     return s.items[this.coverAt.get(s) ?? 0];
   }
 
-  /** The files on screen: a folded stack is its cover, an open one its files
-   *  side by side. It stands where its first file (the RAW, the original) sorts:
-   *  going by whichever came first put a RAW pair in the middle of the photos,
-   *  and an old shot under today because its export was new. */
-  view = $derived.by(() => {
+  /** What is on screen, stacks still whole. One stands where its first file (the
+   *  RAW, the original) sorts: going by whichever came first put a RAW pair in
+   *  the middle of the photos, and an old shot under today because its export
+   *  was new. Kept apart from `view`, so that folding one stack among 20,000
+   *  files doesn't look at every file again. */
+  private rows = $derived.by(() => {
     const { items } = this.source();
-    if (!this.list.length) return items;
-    const out: MediaItem[] = [];
+    if (!this.list.length) return null;
+    const out: { it: MediaItem; s?: Shown }[] = [];
     for (const it of items) {
-      const s = this.byPath.get(it.path);
+      const path = it.path;
+      const s = this.byPath.get(path);
+      if (!s) out.push({ it });
+      else if (s.items[0].path === path) out.push({ it, s });
+    }
+    return out;
+  });
+  /** The files on screen: a folded stack is its cover, an open one its files
+   *  side by side. */
+  view = $derived.by(() => {
+    if (!this.rows) return this.source().items;
+    const { allFolded, flipped } = this;
+    const out: MediaItem[] = [];
+    for (const { it, s } of this.rows) {
       if (!s) out.push(it);
-      else if (s.items[0].path !== it.path) continue;
-      else if (this.folded(s)) out.push(this.cover(s));
+      else if (allFolded !== flipped.has(s.stack.id)) out.push(this.cover(s));
       else out.push(...s.items);
     }
     return out;

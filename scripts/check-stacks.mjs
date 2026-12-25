@@ -74,6 +74,10 @@ assert.equal(others.length, 0);
 assert.deepEqual(mixed.kinds, ["Burst", "RAW+JPEG"]);
 assert.equal(say([mixed]), "a.NEF+a.JPG+b.NEF+b.JPG+c.NEF+c.JPG+c_crop.jpg", "a burst in RAW and JPEG is one stack");
 assert.equal(isBurst([0, 1], true), false);
+assert.equal(say(stacks({ "D/DSC_0033.JPG": 4710, "D/DSC_0034.JPG": 4990, "D/DSC_0035.JPG": 4260 })), "DSC_0033.JPG+DSC_0034.JPG+DSC_0035.JPG", "a camera whose milliseconds run round");
+assert.equal(say(stacks({ "D/x.jpg": 4000, "D/x(1).jpg": 4100, "D/x(2).jpg": 4200 })), "x.jpg+x(1).jpg+x(2).jpg", "in the order they were taken");
+assert.equal(say(stacks({ "D/DSC_1.JPG": 100, "D/DSC_2.JPG": 300, "D/DSC_3.JPG": 500, "D/DSC_4.JPG": 700 }, { apart: ["D/DSC_1.JPG", "D/DSC_2.JPG"] })), "", "a burst taken apart");
+assert.equal(say(stacks({ "D/RAW/a.NEF": 5000, "D/a.JPG": 5400 }, { apart: ["D/a.JPG", "D/RAW/a.NEF"] })), "", "a pair in two folders taken apart");
 
 // ── what a folded stack shows ──────────────────────────────────────────────
 const m = (path, flag = null, rating = 0) => ({ path, kind: file(path).kind, flag, rating });

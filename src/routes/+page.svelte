@@ -1347,12 +1347,13 @@
     // Switched over from squares: this folder's shapes were never asked for.
     if (settings.s.tileShape !== "square") untrack(() => currentDir && items.length && void fetchShapes());
   });
-  let aspects = $derived.by(() => {
+  // A long panorama or a tall screenshot keeps to these and shows whole, with
+  // a margin: one photo must not take a line of its own.
+  let aspectOf = $derived.by(() => {
     if (settings.s.tileShape === "square") return null;
-    // A long panorama or a tall screenshot keeps to these and shows whole, with
-    // a margin: one photo must not take a line of its own.
-    return view.map((it) => Math.min(3.2, Math.max(0.5, shapes[it.path] ?? (it.kind === "video" ? 16 / 9 : it.kind === "raw" ? 1.5 : 4 / 3))));
+    return new Map(baseView.map((it) => [it, Math.min(3.2, Math.max(0.5, shapes[it.path] ?? (it.kind === "video" ? 16 / 9 : it.kind === "raw" ? 1.5 : 4 / 3)))]));
   });
+  let aspects = $derived(aspectOf && view.map((it) => aspectOf!.get(it) ?? 1.5));
 
   // The tick beside a heading. One selected photo is just the one you're on.
   const selectedIn = (start: number, n: number) => {
