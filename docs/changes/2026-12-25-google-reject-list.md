@@ -51,3 +51,16 @@ writes the list out. It never talks to Google.
 - A clip whose bytes changed on Google's side can only be found by time and shape.
   Some phones write the moment a recording ended.
 - The list is per drive.
+
+## Verification
+
+In the real app, on copies of real files on a hard drive.
+
+| What | Result |
+|---|---|
+| 300 rejects deleted from a folder of 19,366 files | 4.3 s (51 s before `forget` was one write); all fingerprints read 25 s later, in the background |
+| Ctrl+Z after it | 3 s; 300 files back with their rejects, their rows gone |
+| Fingerprints, camera, time and shape of deleted files | Same as computed outside the app (12 files, and 3 through the Recycle Bin) |
+| System Trash (a RAW, a JPEG, a 49 MB clip) | 1.5 s; rows complete, the files in the Recycle Bin |
+| The list | Files whose bytes are elsewhere on the drive are left out. A RAW whose JPEG is still here too (unit test: the test RAWs had other capture times) |
+| A folder of hard links, where every deleted file has dozens of doubles | The list compares them all: 12.7 GB, 85 s, with progress and Stop |
