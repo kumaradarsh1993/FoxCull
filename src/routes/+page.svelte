@@ -39,6 +39,11 @@
   import SecondScreenBar from "$lib/components/SecondScreenBar.svelte";
   import CompareGrid from "$lib/components/CompareGrid.svelte";
   import { origins } from "$lib/origins.svelte";
+  import { people } from "$lib/people.svelte";
+  import { facesApi, type Person } from "$lib/faces";
+  import PeopleList from "$lib/components/people/PeopleList.svelte";
+  import PeopleFilters from "$lib/components/people/PeopleFilters.svelte";
+  import PeoplePage from "$lib/components/people/PeoplePage.svelte";
   import { follow } from "$lib/place";
   import { glide } from "$lib/glide";
   import { partlyRejected, stacks, type Shown, type StackTile } from "$lib/stack-view.svelte";
@@ -130,7 +135,8 @@
       (labelFilterActive ? 1 : 0) +
       (tagFilter ? 1 : 0) +
       (eventFilter ? 1 : 0) +
-      origins.active,
+      origins.active +
+      people.active,
   );
 
   /** Active filters as removable chips beside the Filters button, so what's
@@ -148,7 +154,7 @@
     }
     if (tagFilter) out.push({ key: "tag", label: `#${tagFilter}`, clear: () => (tagFilter = null) });
     if (eventFilter) out.push({ key: "event", label: eventFilter, clear: () => (eventFilter = null) });
-    out.push(...origins.chips());
+    out.push(...origins.chips(), ...people.chips());
     return out;
   });
 
@@ -173,6 +179,7 @@
     eventFilter = null;
     clearLabelFilter();
     origins.clear();
+    people.clear();
   }
 
   let dimLevel = $state(0); // 0 normal · 1 dim panels · 2 lights out
@@ -732,7 +739,7 @@
     if (flagFilter === "reject") arr = arr.filter((i) => i.flag === "reject");
     else if (flagFilter === "pick") arr = arr.filter((i) => i.flag === "pick");
     else if (flagFilter === "unflagged") arr = arr.filter((i) => !i.flag);
-    arr = origins.apply(arr);
+    arr = people.apply(origins.apply(arr));
 
     const g = settings.s.groupBy;
     const hasGrouping = settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none";
@@ -939,6 +946,7 @@
     if (activeIndex > view.length - 1) activeIndex = Math.max(0, view.length - 1);
   });
 
+  onMount(() => people.start());
   onMount(async () => {
     // Dev-only WebCodecs feasibility probe (inert without VITE_SCRUB_PROBE).
     if (import.meta.env.DEV) {
@@ -1203,6 +1211,7 @@
       items = found;
       stacks.open(found, keep);
       void origins.open(scopeDir, found, keep);
+      void people.open(dirs, found, keep);
       folderRefreshKey++;
       writable = await api.folderWritable(dir);
     } catch (e) {
@@ -1656,7 +1665,7 @@
     }
     let i = displayIndexForPath(path);
     if (i < 0 && items.some((x) => x.path === path)) {
-      const s = { type: settings.s.typeFilter, flag: flagFilter, stars: minRating, op: ratingOp, tag: tagFilter, event: eventFilter, labels: labelFilters, none: labelNone, cameras: origins.cameras, google: origins.google };
+      const s = { type: settings.s.typeFilter, flag: flagFilter, stars: minRating, op: ratingOp, tag: tagFilter, event: eventFilter, labels: labelFilters, none: labelNone, cameras: origins.cameras, google: origins.google, people: people.keep() };
       if (from) {
         besideFilters = {
           path: from,
@@ -1671,6 +1680,7 @@
             labelNone = s.none;
             origins.cameras = s.cameras;
             origins.google = s.google;
+            s.people();
           },
         };
       }
@@ -1839,6 +1849,7 @@
         setTimeout(() => developLeaving === left && (developLeaving = null), 6000);
       }
       develop.open = false;
+      develop.cropping = false;
       return;
     }
     if (inTrashFolder || !currentDir) return;
@@ -1857,7 +1868,9 @@
       e.preventDefault();
       return true;
     }
-    if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
+    if (developing && develop.cropping && (k === "enter" || k === "escape")) develop.startCrop(false);
+    else if (developing && !mod && !e.altKey && e.shiftKey && k === "c") { if (!e.repeat) develop.startCrop(); }
+    else if (mod && e.shiftKey && k === "c" && isPhoto(active)) develop.copy(active.path);
     else if (mod && e.shiftKey && k === "v" && developTargets.length) develop.paste(paths());
     else if (mod && e.altKey && k === "v" && developTargets.length) develop.asPrevious(paths());
     else if (mod || e.altKey) return false;
@@ -3408,6 +3421,37 @@
     };
   }
 
+  function openPersonMenu(e: MouseEvent, p: Person) {
+    e.preventDefault();
+    e.stopPropagation();
+    const page = () => {
+      people.focus = p.id;
+      people.page = "everyone";
+    };
+    const on = people.picked.has(p.id);
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      entries: [
+        { label: on ? "Show everybody again" : "Show only their photos", icon: "◎", action: () => (on ? people.clear() : people.pick(p.id)) },
+        { separator: true },
+        { label: "Rename…", icon: "✎", action: () => renamePersonPrompt(p) },
+        { label: "Their faces, wrong ones, merging…", icon: "▦", action: page },
+      ],
+    };
+  }
+  function renamePersonPrompt(p: Person) {
+    openAsk({
+      title: "Rename",
+      body: "The name of somebody else you know puts the two together.",
+      input: { value: p.name ?? "" },
+      confirmLabel: "Save",
+      onconfirm: async (to) => {
+        await facesApi.name(p.id, to).catch((e) => showUndoToast(String(e)));
+      },
+    });
+  }
+
   function openContextMenu(e: MouseEvent, ctx: MediaItem, i: number) {
     e.preventDefault();
     // Focus the right-clicked item unless it's already in a multi-selection.
@@ -4443,6 +4487,7 @@
             </button>
           {/if}
         {/if}
+        <PeopleList oncontext={openPersonMenu} />
         {#if allEvents.length}
           <div class="sbHead">Events</div>
           {#each allEvents as ev (ev.id)}
@@ -4694,6 +4739,7 @@
               </div>
             </div>
             <OriginFilters onrename={renameCameraPrompt} />
+            <PeopleFilters onturnon={() => { filtersOpen = false; openSettings("people"); }} />
             {#if allTags.length}
               <div class="fm-row col">
                 <span class="fm-lbl">Tag</span>
@@ -4837,6 +4883,14 @@
     </div>
     {/if}
 
+    {#if people.page && people.on}
+      <PeoplePage
+        onclose={() => (people.page = null)}
+        onsettings={() => { people.page = null; openSettings("people"); }}
+        onshow={(path) => { people.page = null; showOther(path); }}
+      />
+    {/if}
+
     {#if settingsOpen}
       <SettingsSheet
         bind:page={settingsPage}
@@ -4855,6 +4909,7 @@
         {scanning}
         oncheckcatalog={() => runCatalogScan({ announce: true })}
         onshortcuts={() => { closeSettings(); shortcutsOpen = true; }}
+        onpeople={() => { closeSettings(); people.page = "ask"; }}
       />
     {/if}
 
@@ -5165,6 +5220,12 @@
                 tile={stripThumbTier}
                 onopened={(path, info) => path === develop.path && (develop.info = info)}
                 onfail={(path, reason) => path === develop.path && (develop.failed = reason)}
+                cropping={developing && develop.cropping}
+                shape={develop.shape}
+                oncrop={(box) => develop.crop(box)}
+                onhold={() => develop.hold()}
+                onrelease={() => develop.release()}
+                ondone={() => develop.startCrop(false)}
                 bind:this={developStage}
               />
             {/if}

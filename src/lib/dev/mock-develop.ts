@@ -125,7 +125,7 @@ export function developHandlers(
       newest.set(a.lane, mine);
       await wait(30);
       if (newest.get(a.lane) !== mine) throw "stale";
-      const [w, h] = sizeOf(a.path, a.edge);
+      const [w, h] = sizeOf(a.path, a.draft ? Math.round(a.edge / 2) : a.edge);
       const px = new ImageData(w, h);
       paint(px.data, await base(a.path, w, h, art), a.develop ?? {});
       const c = new OffscreenCanvas(w, h);
@@ -139,7 +139,7 @@ export function developHandlers(
     },
     looks_list: () => LOOKS.map(([id, name, group, note]) => ({ id, name, group, note })),
     look_strip: async (a) => {
-      const [w, h] = sizeOf(a.path, a.edge);
+      const [w, h] = sizeOf(a.path, a.draft ? Math.round(a.edge / 2) : a.edge);
       const from = await base(a.path, w, h, art);
       const b = new ArrayBuffer(12 + LOOKS.length * w * h * 4);
       [LOOKS.length, w, h].forEach((v, i) => new DataView(b).setUint32(i * 4, v, true));

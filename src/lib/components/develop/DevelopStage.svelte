@@ -10,9 +10,11 @@
   import { untrack } from "svelte";
   import { api } from "$lib/api";
   import { display } from "$lib/display.svelte";
+  import { framedLong, framedRatio, sameFrame, tidyFrame, type Box } from "$lib/frame";
   import { loadThumb } from "$lib/thumbnail-loader";
   import { same } from "$lib/develop-session.svelte";
   import type { Develop, DevelopOpened, DevelopPreview, MediaItem } from "$lib/types";
+  import CropBox from "./CropBox.svelte";
 
   type Near = { item: MediaItem; develop: Develop | null };
   let {
@@ -23,6 +25,12 @@
     lane = "main",
     zoomable = true,
     tile = 320,
+    cropping = false,
+    shape = "free",
+    oncrop = () => {},
+    onhold = () => {},
+    onrelease = () => {},
+    ondone = () => {},
     onopened = () => {},
     onfail = () => {},
     onpainted = () => {},
@@ -38,6 +46,15 @@
     zoomable?: boolean;
     /** Size of the small pictures already on screen: they stand in at once. */
     tile?: number;
+    /** Show the whole photo with the crop box on it. */
+    cropping?: boolean;
+    /** What shape the box is held to (an id from `RATIOS`). */
+    shape?: string;
+    oncrop?: (box: Box) => void;
+    onhold?: () => void;
+    onrelease?: () => void;
+    /** Finished with the crop (a double click in the box). */
+    ondone?: () => void;
     onopened?: (path: string, info: DevelopOpened) => void;
     onfail?: (path: string, reason: string) => void;
     onpainted?: (path: string) => void;
@@ -60,8 +77,19 @@
   let zoomed = $state(false);
   let pan = $state({ x: 0, y: 0 });
 
-  /** Width over height, learnt from tiles and opened photos. */
-  const ratios = new Map<string, number>();
+  /** What to ask the engine for. While the box is on the photo that is all of it,
+   *  level: the tilt is done on screen, so it follows the hand at once. */
+  let asked = $derived<Develop | null>(cropping && develop?.frame ? { ...develop, frame: tidyFrame({ turn: develop.frame.turn }) } : develop);
+  let angle = $derived(cropping ? (develop?.frame?.angle ?? 0) : 0);
+
+  /** Width over height as shown, learnt from tiles; and of whole photos, from
+   *  opening them. */
+  const seen = new Map<string, number>();
+  const whole = new Map<string, number>();
+  function ratioOf(path: string, d: Develop | null): number {
+    const w = whole.get(path);
+    return w ? framedRatio(w, d?.frame) : (seen.get(path) ?? 1.5);
+  }
   const ready = new Map<string, { edge: number; develop: Develop | null; pic: DevelopPreview }>();
   function drop(path: string) {
     ready.get(path)?.pic.image.close();
@@ -99,8 +127,8 @@
   /** The size to ask for, kept once chosen: every other size means reading the photo
    *  again, and a tile's shape is only roughly the photo's. */
   const edges = new Map<string, { at: string; ratio: number; edge: number }>();
-  function edgeFor(path: string): number {
-    const ratio = ratios.get(path) ?? 1.5;
+  function edgeFor(path: string, d: Develop | null): number {
+    const ratio = ratioOf(path, d);
     const had = edges.get(path);
     if (had && had.at === settled && Math.abs(had.ratio / ratio - 1) < 0.02) return had.edge;
     const f = fit(ratio);
@@ -113,12 +141,15 @@
   let place = $derived.by(() => {
     if (!on || !bw || !bh) return null;
     const dpr = display.dpr;
+    // Room around the box for its handles, and for the corners of a tilted photo.
+    const room = cropping ? 1 - Math.min(0.2, 64 / Math.min(bw, bh)) : 1;
     let { w, h } = fit(on.w / on.h);
+    [w, h] = [w * room, h * room];
     // Made for this size: one picture pixel on one screen pixel.
     if (Math.abs(w * dpr - on.w) < 3 && Math.abs(h * dpr - on.h) < 3) [w, h] = [on.w / dpr, on.h / dpr];
     let [x, y] = [(bw - w) / 2, (bh - h) / 2];
     if (zoomed && opened?.path === on.path) {
-      const long = opened.info.fullEdge / dpr;
+      const long = fullLong() / dpr;
       const r = on.w / on.h;
       [w, h] = r >= 1 ? [long, long / r] : [long * r, long];
       [x, y] = [(bw - w) / 2 + pan.x, (bh - h) / 2 + pan.y];
@@ -127,22 +158,35 @@
     return { x: snap(x, left), y: snap(y, top), w, h };
   });
 
+  /** Long side of what is shown, at every pixel. */
+  const fullLong = () => (opened ? opened.info.fullEdge * framedLong(opened.info.width / opened.info.height, asked?.frame) : 0);
+
   // ── drawing ───────────────────────────────────────────────────────────────
 
   /** The one place a picture reaches the screen. It is used up by it. */
-  function draw(g: CanvasRenderingContext2D, pic: DevelopPreview) {
-    g.drawImage(pic.image, 0, 0);
-    pic.image.close();
-  }
-  function paint(path: string, edge: number, pic: DevelopPreview) {
-    const c = canvas;
-    if (!c) return pic.image.close();
+  function draw(c: HTMLCanvasElement, pic: DevelopPreview) {
     if (c.width !== pic.width || c.height !== pic.height) {
       c.width = pic.width;
       c.height = pic.height;
     }
-    draw(c.getContext("2d", { alpha: false })!, pic);
-    ratios.set(path, pic.width / pic.height);
+    c.getContext("2d", { alpha: false })!.drawImage(pic.image, 0, 0);
+    pic.image.close();
+  }
+  /** A picture of about half the size, where the sharp one was: `on`, and with it
+   *  the place on screen, stays as it is and the browser stretches it. False when
+   *  what is on screen has another shape. */
+  function sketch(path: string, pic: DevelopPreview): boolean {
+    const c = canvas;
+    if (!c || on?.path !== path || Math.abs(on.w / on.h / (pic.width / pic.height) - 1) > 0.02) return false;
+    draw(c, pic);
+    onpainted(path);
+    return true;
+  }
+  function paint(path: string, edge: number, pic: DevelopPreview) {
+    const c = canvas;
+    if (!c) return pic.image.close();
+    draw(c, pic);
+    seen.set(path, pic.width / pic.height);
     if (on?.path !== path || on.w !== pic.width || on.h !== pic.height || on.edge !== edge) on = { path, w: pic.width, h: pic.height, edge };
     if (stand?.path === path) stand = null;
     onpainted(path);
@@ -151,27 +195,42 @@
   // One picture at a time is asked for, and always the newest settings next: asking
   // on every step of a drag would cancel each before it was done, and nothing would
   // move until the hand stood still.
-  let want: { path: string; edge: number; develop: Develop | null } | null = null;
+  type Ask = { path: string; edge: number; develop: Develop | null; draft?: boolean };
+  let want: Ask | null = null;
   let busy = false;
   let lastSlide = 0; // when a slider last asked for a picture
+  // While the settings keep changing, half the size will do: it comes twice as fast,
+  // and the sharp one follows as soon as they stand still.
+  const REST = 140;
+  let rest: ReturnType<typeof setTimeout> | undefined;
+  /** Pictures on their way to the screen, in the order they were asked for. */
+  let arriving: Promise<void> = Promise.resolve();
   async function pump() {
-    if (busy) return;
+    if (busy) return arriving;
     busy = true;
+    while (want) {
+      const r = want;
+      want = null;
+      // The next one is asked for while this one is still being unpacked.
+      await new Promise<void>((answered) => {
+        const pic = api.developPreview(r.path, r.develop, r.edge, lane, !!r.draft, answered);
+        pic.catch(() => {}); // it is looked at below, when its turn comes
+        arriving = arriving.then(() => arrive(r, pic));
+      });
+    }
+    busy = false;
+    return arriving;
+  }
+  async function arrive(r: Ask, coming: Promise<DevelopPreview | null>) {
     try {
-      while (want) {
-        const r = want;
-        want = null;
-        try {
-          const pic = await api.developPreview(r.path, r.develop, r.edge, lane);
-          if (!alive) return pic?.image.close();
-          if (pic && r.path === item.path && (r.edge === 0) === zoomed) paint(r.path, r.edge, pic);
-          else pic?.image.close();
-        } catch (e) {
-          if (alive && r.path === item.path) onfail(r.path, String(e));
-        }
-      }
-    } finally {
-      busy = false;
+      const pic = await coming;
+      if (!alive) return pic?.image.close();
+      if (pic && r.path === item.path && (r.edge === 0) === zoomed) {
+        // A new crop has another shape: nothing on screen it could lie on.
+        if (!r.draft || !sketch(r.path, pic)) paint(r.path, r.edge, pic);
+      } else pic?.image.close();
+    } catch (e) {
+      if (alive && r.path === item.path) onfail(r.path, String(e));
     }
   }
 
@@ -183,6 +242,7 @@
     alive = false;
     visit++;
     want = null;
+    clearTimeout(rest);
     for (const p of [...ready.keys()]) drop(p);
   });
   let lastTurn = 0;
@@ -200,28 +260,42 @@
     await im.decode().catch(() => {});
     return im.naturalHeight ? im : null;
   }
+  /** Still another photo's picture after a blink (a slow drive): show nothing then.
+   *  He marks what he sees, so never the wrong photo under a name. */
+  let wrong = $derived((stand ? stand.path : on?.path) !== item.path);
+  let blank = $state(false);
+  $effect(() => {
+    if (!wrong) {
+      blank = false;
+      return;
+    }
+    const t = setTimeout(() => (blank = true), 250);
+    return () => clearTimeout(t);
+  });
+
   /** The tile's picture, which also tells the photo's shape. */
   async function small(path: string): Promise<string | null> {
     const src = await loadThumb(path, tile);
     const im = src ? await decoded(src) : null;
     if (!im) return null;
-    if (!ratios.has(path)) ratios.set(path, im.naturalWidth / im.naturalHeight);
+    if (!seen.has(path)) seen.set(path, im.naturalWidth / im.naturalHeight);
     return im.src;
   }
 
   async function turnTo(path: string) {
     const mine = ++visit;
+    clearTimeout(rest);
     const now = performance.now();
-    const quick = now - lastTurn < 160;
+    const quick = now - lastTurn < 350;
     lastTurn = now;
     const same_ = on?.path === path;
     if (!same_) {
       zoomed = false;
       pan = { x: 0, y: 0 };
     }
-    const edge = edgeFor(path);
+    const edge = edgeFor(path, asked);
     const have = ready.get(path);
-    const drawn = !!have && have.edge === edge && same(have.develop, develop);
+    const drawn = !!have && have.edge === edge && same(have.develop, asked);
     if (drawn) {
       ready.delete(path);
       paint(path, edge, have.pic);
@@ -233,7 +307,7 @@
       });
       // Nothing changed on it yet: the camera's own large picture is quicker to
       // show than the engine's, and looks the same.
-      if (!develop && !quick)
+      if (!asked && !quick)
         void api
           .loupeSrc(path, display.loupeEdge)
           .then((f) => decoded(api.fileSrc(f)))
@@ -241,35 +315,60 @@
             if (im && waiting()) stand = { path, src: im.src };
           })
           .catch(() => {});
-      // Holding an arrow key: don't start reading photos nobody stops at.
-      if (quick) await pause(140);
-      if (!ratios.has(path)) await Promise.race([tile_, pause(400)]);
+      // Leafing, or holding an arrow key: don't start reading photos nobody stops
+      // at. The one they do stop at would have to wait for them.
+      if (quick) await pause(220);
+      if (!seen.has(path) && !whole.has(path)) await Promise.race([tile_, pause(400)]);
       if (mine !== visit) return;
     }
     try {
-      const info = await api.developOpen(path, edgeFor(path));
+      const info = await api.developOpen(path, edgeFor(path, asked), asked, lane);
       if (mine !== visit) return;
-      ratios.set(path, info.width / info.height);
+      whole.set(path, info.width / info.height);
       opened = { path, info };
       onopened(path, info);
     } catch (e) {
       if (mine === visit) onfail(path, String(e));
       return;
     }
-    if (!drawn || !same(have.develop, develop)) {
-      want = { path, edge: zoomed ? 0 : edgeFor(path), develop };
+    if (!drawn || !same(have.develop, asked)) {
+      want = last = { path, edge: zoomed ? 0 : edgeFor(path, asked), develop: asked };
       await pump();
-    }
+    } else last = { path, edge, develop: asked };
     if (alive) void prepare(mine);
   }
 
-  // The settings changed, or the zoom.
   $effect(() => {
-    const [d, z] = [develop, zoomed];
+    if (!cropping) return;
+    zoomed = false;
+    pan = { x: 0, y: 0 };
+  });
+
+  // The settings changed, or the zoom.
+  let last: { path: string; edge: number; develop: Develop | null } | null = null; // the sharp picture asked for last
+  $effect(() => {
+    const [d, z] = [asked, zoomed];
     untrack(() => {
       if (opened?.path !== item.path) return; // the visit asks for the first one
-      want = { path: item.path, edge: z ? 0 : edgeFor(item.path), develop: d };
-      lastSlide = performance.now();
+      const now = performance.now();
+      const sharp = { path: item.path, edge: z ? 0 : edgeFor(item.path, d), develop: d };
+      // Dragging the crop box changes nothing about the picture under it.
+      if (last?.path === sharp.path && last.edge === sharp.edge && same(last.develop, d)) return;
+      const cut = !sameFrame(last?.develop?.frame, d?.frame);
+      last = sharp;
+      // One click gets the sharp picture straight away. (At 100 % a smaller one
+      // would hide what is being looked at.)
+      // After a crop the photo may have to be read again, larger: what is open
+      // already shows it meanwhile.
+      const moving = !z && !!on && (cut || (Math.max(on.w, on.h) > 1200 && now - lastSlide < 300));
+      lastSlide = now;
+      want = { ...sharp, draft: moving };
+      clearTimeout(rest);
+      if (moving)
+        rest = setTimeout(() => {
+          want = sharp;
+          void pump();
+        }, cut ? 0 : REST);
       void pump();
     });
   });
@@ -285,9 +384,9 @@
       } while (busy || performance.now() - lastSlide < 400);
       const path = n.item.path;
       try {
-        if (!ratios.has(path)) await small(path);
+        if (!seen.has(path) && !whole.has(path)) await small(path);
         if (mine !== visit) return;
-        const edge = edgeFor(path);
+        const edge = edgeFor(path, n.develop);
         const have = ready.get(path);
         if (have && have.edge === edge && same(have.develop, n.develop)) continue;
         const pic = await api.developPreview(path, n.develop, edge, `${lane}-near`);
@@ -310,13 +409,13 @@
 
   /** To every pixel and back; at a point of the window, or the middle. */
   export function zoom(at?: { x: number; y: number }) {
-    if (!zoomable || !place || opened?.path !== item.path) return;
+    if (!zoomable || cropping || !place || opened?.path !== item.path) return;
     if (zoomed) {
       zoomed = false;
       pan = { x: 0, y: 0 };
       return;
     }
-    const scale = opened.info.fullEdge / display.dpr / Math.max(place.w, place.h);
+    const scale = fullLong() / display.dpr / Math.max(place.w, place.h);
     if (scale <= 1.02) return; // it is at 100 % already
     const dx = at ? at.x - left - bw / 2 : 0;
     const dy = at ? at.y - top - bh / 2 : 0;
@@ -329,7 +428,7 @@
     return { x: Math.min(mx, Math.max(-mx, x)), y: Math.min(my, Math.max(-my, y)) };
   }
   function down(e: PointerEvent) {
-    if (e.button !== 0 || !zoomable) return;
+    if (e.button !== 0 || !zoomable || cropping) return;
     drag = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y, moved: false };
     box!.setPointerCapture(e.pointerId);
   }
@@ -352,14 +451,17 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="dstage" class:zoomable class:zoomed class:panning bind:this={box} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={() => ((drag = null), (panning = false))}>
+<div class="dstage" class:zoomable={zoomable && !cropping} class:zoomed class:panning bind:this={box} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={() => ((drag = null), (panning = false))}>
   <canvas
     bind:this={canvas}
     data-path={on?.path}
-    class:away={!on || (stand !== null && stand.path !== on.path)}
-    style={place ? `width:${place.w}px;height:${place.h}px;transform:translate(${place.x}px,${place.y}px)` : ""}
+    class:away={!on || blank || (stand !== null && stand.path !== on.path)}
+    style={place ? `width:${place.w}px;height:${place.h}px;transform:translate(${place.x}px,${place.y}px)${angle ? ` rotate(${angle}deg)` : ""}` : ""}
   ></canvas>
-  {#if stand}<img src={stand.src} alt="" draggable="false" />{/if}
+  {#if stand && !blank}<img src={stand.src} alt="" draggable="false" />{/if}
+  {#if cropping && place && on?.path === item.path && !stand}
+    <CropBox {place} frame={develop?.frame ?? null} {shape} {oncrop} {onhold} {onrelease} {ondone} />
+  {/if}
   {#if before}<span class="pill">Before</span>{:else if zoomed}<span class="pill">{sharpening ? "Reading every pixel…" : "100 %"}</span>{/if}
 </div>
 

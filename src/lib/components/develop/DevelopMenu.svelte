@@ -33,7 +33,7 @@
     const p = example.path;
     const { look: _l, amount: _a, auto: _o, ...rest } = tidy(develop.saved.get(p)) ?? {};
     let gone = false;
-    void api.lookStrip(p, Math.round(150 * display.dpr), rest).then((r) => gone || (pics = r)).catch(() => {});
+    void api.lookStrip(p, Math.round(150 * display.dpr), rest, "menu").then((r) => gone || (pics = r)).catch(() => {});
     return () => (gone = true);
   });
   const AMOUNT: SliderDef = { key: "exposure", label: "Strength", min: 0, max: 1, step: 0.01, hint: "How much of the look" };
