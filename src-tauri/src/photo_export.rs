@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::catalog::Catalog;
 use crate::commands::{
-    canonical_active_root, canonical_lib_dir, emit_job, job_finished, job_token, rel_of, stamp_capture_time, uniquify,
+    canonical_active_root, canonical_lib_dir, emit_job, job_finished, job_token, rel_of, uniquify,
     validate_active_media_file, Activity, AppState,
 };
 use crate::develop::{self, Channels, Develop};
@@ -240,7 +240,7 @@ fn one(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn() ->
         Place::Folder => PathBuf::from(o.folder.as_deref().unwrap_or_default()),
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("the folder can't be made: {e}"))?;
-    let (bytes, expect, note, copied) = match picture(src, d, o, stopped)? {
+    let (bytes, expect, note, copied, facts) = match picture(src, d, o, stopped)? {
         None => return Ok(None),
         Some(p) => p,
     };
@@ -249,11 +249,11 @@ fn one(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn() ->
     }
     check(&bytes, expect, !copied)?;
     let file = save(&dir, src, &bytes, copied)?;
-    stamp_capture_time(src, &file);
+    set_time(src, &file, facts.as_deref());
     Ok(Some(Done { bytes: bytes.len() as u64, file, copied, note }))
 }
 
-type Bytes = (Vec<u8>, (u32, u32), Option<String>, bool);
+type Bytes = (Vec<u8>, (u32, u32), Option<String>, bool, Option<Vec<u8>>);
 
 /// Files that need no work when nothing is asked of them: a JPEG, and the kinds
 /// any program opens (a PNG would only lose by becoming a JPEG).
@@ -266,14 +266,16 @@ fn stays(src: &Path, o: &ExportOptions) -> bool {
     }
 }
 
-/// The new file's bytes, its size in pixels, a note, and whether it is a copy.
+/// The new file's bytes, its size in pixels, a note, whether it is a copy, and
+/// the original's facts as an EXIF block.
 fn picture(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn() -> bool) -> Result<Option<Bytes>, String> {
     if d.is_none() && stays(src, o) {
         let size = image::image_dimensions(src).map_err(|e| e.to_string())?;
         if o.max_edge.is_none_or(|m| size.0.max(size.1) <= m) {
             let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
             let bytes = if o.keep_location { bytes } else { exif_write::without_location(&bytes) };
-            return Ok(Some((bytes, size, None, true)));
+            let facts = exif_write::for_copy_of(src, &Facts { w: size.0, h: size.1, location: false });
+            return Ok(Some((bytes, size, None, true, facts)));
         }
     }
     let size = o.max_edge.map_or(Size::Full, |e| Size::Edge(e as usize));
@@ -294,12 +296,26 @@ fn picture(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn(
         return Ok(None);
     }
     let jpeg = encode(&px, w, h, o.quality)?;
-    let facts = Facts { w: w as u32, h: h as u32, location: o.keep_location };
-    let jpeg = match exif_write::for_copy_of(src, &facts) {
-        Some(e) => exif_write::put(&jpeg, &e).unwrap_or(jpeg),
-        None => jpeg,
-    };
-    Ok(Some((jpeg, (w as u32, h as u32), opened.note, false)))
+    let facts = exif_write::for_copy_of(src, &Facts { w: w as u32, h: h as u32, location: o.keep_location });
+    let jpeg = facts.as_deref().and_then(|e| exif_write::put(&jpeg, e)).unwrap_or(jpeg);
+    Ok(Some((jpeg, (w as u32, h as u32), opened.note, false, facts)))
+}
+
+/// The new file's time is the moment the photo was taken, so that a folder sorted
+/// by date is in order.
+fn set_time(src: &Path, file: &Path, facts: Option<&[u8]>) {
+    let unix = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
+    let written = std::fs::metadata(src).ok().and_then(|m| m.modified().ok()).and_then(unix);
+    let taken = facts.and_then(exif_write::moment).map(|(clock, zone)| match (zone, written) {
+        (Some(minutes), _) => clock - minutes * 60,
+        // No time zone in the photo, but a file saved when it was taken has the
+        // true time: the two differ by a time zone and nothing more.
+        (None, Some(w)) if (-12 * 3600..=14 * 3600).contains(&(clock - w)) => w,
+        _ => clock,
+    });
+    if let Some(t) = taken.or(written) {
+        let _ = filetime::set_file_mtime(file, filetime::FileTime::from_unix_time(t, 0));
+    }
 }
 
 /// Encode a JPEG on every core. The picture is cut into strips, each a whole
@@ -318,11 +334,15 @@ pub fn encode(px: &[u8], w: usize, h: usize, quality: Quality) -> Result<Vec<u8>
     let rows = h.div_ceil(block).div_ceil(strips).clamp(1, (65535 / across).max(1));
     let parts: Vec<Vec<u8>> = px
         .par_chunks(rows * block * w * 3)
-        .map(|part| {
+        .enumerate()
+        .map(|(i, part)| {
             let mut out = Vec::with_capacity(part.len() / 6);
             let mut e = Encoder::new(&mut out, q);
             e.set_sampling_factor(if full_colour { SamplingFactor::F_1_1 } else { SamplingFactor::F_2_2 });
             e.set_restart_interval((rows * across) as u16);
+            if i == 0 {
+                e.add_icc_profile(&crate::icc::srgb()).map_err(|e| e.to_string())?;
+            }
             e.encode(part, side(w)?, side(part.len() / (w * 3))?, ColorType::Rgb).map_err(|e| e.to_string())?;
             Ok(out)
         })
@@ -470,6 +490,7 @@ mod tests {
                 let px = scene(w, h);
                 let j = encode(&px, w, h, q).unwrap();
                 check(&j, (w as u32, h as u32), true).unwrap();
+                assert_eq!(media::icc_from_jpeg(&j), Some(crate::icc::srgb()));
                 let back = image::load_from_memory(&j).unwrap().into_rgb8();
                 let off = back.as_raw().iter().zip(&px).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / px.len() as f64;
                 // Colour at half resolution can't follow the small squares of the scene.

@@ -152,8 +152,8 @@ interface PhotoExportOptions {          // all optional
 - EXIF: date with time zone, camera, lens, exposure, GPS, description, author, copyright.
   Orientation is 1 and the pixels are upright. Older Nikons keep lens and time zone in their
   private notes; both are written out as ordinary tags. The private notes, and the preview of
-  the unedited photo, are left out. The file's modified time is the capture time.
-- Colours are sRGB, and the EXIF says so.
+  the unedited photo, are left out. The file's modified time is the moment the photo was taken.
+- Colours are sRGB, said both in the EXIF and by a small profile in the file.
 
 ---
 
@@ -169,8 +169,15 @@ the file through moves, renames, copies, relinking and deletion like its trims d
 ## 4. RAW files
 
 Read by `rawler` (the library behind dnglab): NEF, DNG, CR2, CR3, ARW, RAF, RW2, ORF, PEF,
-SRW. What it can't read, such as Nikon's "high efficiency" NEFs (Z8, Z6 III), falls back to
-the camera's JPEG with a note.
+SRW by its own account; tried here on Nikon D3200, D5200, D5300, DNGs from a Galaxy S23 Ultra
+and an Osmo Pocket 3, and HDR and panorama DNGs made by Lightroom. What it can't read, such as
+Nikon's "high efficiency" NEFs (Z8, Z6 III), falls back to the camera's JPEG with a note.
+
+It can also read a file wrongly without noticing: one kind of S23 DNG (12-bit, compressed
+without loss) comes out as noise. So every picture is compared with the camera's own, and one
+that is far off (`STRANGE` in `raw_decode.rs`) is thrown away in favour of the camera's JPEG,
+with a note. Google Photos hands some phone DNGs back as plain JPEGs under their old name;
+those are opened as the JPEGs they are.
 
 Demosaicing is our own (Menon's method with the two directions blended), as is the estimate
 for blown highlights. Then the camera match: a matrix, one tone curve and a small table of

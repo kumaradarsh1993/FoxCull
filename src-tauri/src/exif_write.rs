@@ -60,7 +60,14 @@ impl<'a> Tiff<'a> {
                 if len > 4096 && id != 0x927C {
                     return None;
                 }
-                Some(Tag { id, kind, count, data: self.d.get(from..from.checked_add(len)?)?.to_vec() })
+                let data = self.d.get(from..from.checked_add(len)?)?;
+                if kind != ASCII {
+                    return Some(Tag { id, kind, count, data: data.to_vec() });
+                }
+                // Some cameras fill names up to a fixed length with zeros.
+                let text = data.trim_ascii_end();
+                let text = &text[..text.iter().rposition(|c| *c != 0 && *c != b' ').map_or(0, |i| i + 1)];
+                Some(Tag { id, kind, count: text.len() as u32 + 1, data: [text, &[0]].concat() })
             })
             .collect()
     }
@@ -76,7 +83,7 @@ pub struct Facts {
 /// An EXIF block for a JPEG made from `src`, or `None` when it has no facts to
 /// carry (screenshots, pictures from chat apps).
 pub fn for_copy_of(src: &Path, f: &Facts) -> Option<Vec<u8>> {
-    if media::classify(src) == Kind::Raw {
+    if media::classify(src) == Kind::Raw && !crate::raw::is_jpeg(src) {
         return rebuilt(&std::fs::read(src).ok()?, f);
     }
     let file = std::fs::File::open(src).ok()?;
@@ -188,6 +195,26 @@ impl Tiff<'_> {
         }
         out
     }
+}
+
+/// When the photo was taken, from a block made here: the camera's clock as if it
+/// were UTC, and how many minutes that clock was ahead of UTC, if known.
+pub fn moment(tiff: &[u8]) -> Option<(i64, Option<i64>)> {
+    let e = exif::Reader::new().read_raw(tiff.to_vec()).ok()?;
+    let text = |t| match &e.get_field(t, exif::In::PRIMARY)?.value {
+        exif::Value::Ascii(v) => String::from_utf8(v.first()?.clone()).ok(),
+        _ => None,
+    };
+    let wall = [exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized, exif::Tag::DateTime]
+        .into_iter()
+        .find_map(|t| media::parse_exif_datetime(text(t)?.as_bytes()))?;
+    let zone = [exif::Tag::OffsetTimeOriginal, exif::Tag::OffsetTimeDigitized, exif::Tag::OffsetTime].into_iter().find_map(|t| {
+        let z = text(t)?;
+        let (h, m) = z.get(1..)?.split_once(':')?;
+        let minutes = h.trim().parse::<i64>().ok()? * 60 + m.trim().parse::<i64>().ok()?;
+        Some(if z.starts_with('-') { -minutes } else { minutes })
+    });
+    Some((wall, zone))
 }
 
 /// What older Nikons say only in their private notes.
@@ -312,7 +339,7 @@ mod tests {
         let lens: Vec<u8> = [180u32, 10, 550, 10, 35, 10, 56, 10].iter().flat_map(|v| nt.b32(*v)).collect();
         note.extend(nt.write(vec![zone, Tag { id: 0x83, kind: 1, count: 1, data: vec![14] }, Tag { id: 0x84, kind: RATIONAL, count: 4, data: lens }], Vec::new(), Vec::new()));
         t.write(
-            vec![text(0x010F, "NIKON CORPORATION"), text(0x0110, "NIKON D5200"), Tag { id: 0x0112, kind: SHORT, count: 1, data: t.b16(6) }],
+            vec![text(0x010F, "NIKON CORPORATION"), text(0x0110, "NIKON D5200\0\0\0 \0"), Tag { id: 0x0112, kind: SHORT, count: 1, data: t.b16(6) }],
             vec![
                 text(0x9003, "2016:10:17 11:20:05"),
                 Tag { id: 0x927C, kind: 7, count: note.len() as u32, data: note },
@@ -340,6 +367,9 @@ mod tests {
             assert_eq!(show(exif::Tag::PixelXDimension), "6000");
             assert!(show(exif::Tag::GPSLatitude).starts_with("12 deg 58 min"), "{}", show(exif::Tag::GPSLatitude));
             assert!(e.get_field(exif::Tag::MakerNote, exif::In::PRIMARY).is_none());
+            // 11:20:05 in India.
+            let block = rebuilt(&original(le), &Facts { w: 1, h: 1, location: true }).unwrap();
+            assert_eq!(moment(&block), Some((1_476_703_205, Some(330))));
         }
     }
 
