@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { developVersion } from "$lib/develop.svelte";
   import { untrack } from "svelte";
   import { api } from "$lib/api";
   import { activity } from "$lib/activity.svelte";
@@ -426,8 +427,10 @@
     return { w: stageH * aspect, h: stageH };
   });
 
+  let look = $derived(item ? developVersion(item.path) : 0);
   $effect(() => {
     const it = item;
+    void look; // developed: show the new picture
     const my = ++epoch;
     failed = false;
     videoErr = false;

@@ -87,7 +87,7 @@ pub fn forget_developed(cache_dir: &Path, path: &Path, d: &Develop) {
 /// Focus sizes from the sensor's own data, as an export would.
 fn render_developed(path: &Path, kind: Kind, max: u32, d: &Develop, tmp: &Path) -> Result<(), String> {
     let photo = if max >= LOUPE_HD {
-        crate::photo::open(path, Size::Quick(max as usize))?
+        crate::photo::open(path, if max > LOUPE_HD { Size::Edge(max as usize) } else { Size::Quick(max as usize) })?
     } else {
         crate::photo::open_tile(path, kind, max as usize)?
     };

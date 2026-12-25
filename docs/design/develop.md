@@ -1,0 +1,229 @@
+# Develop: how photos are developed, looked at and exported
+
+**Status:** the engine, its commands and the export are built (2026-12-25). The panel
+comes next and is written against section 2.
+
+**Why it exists.** Thousands of old RAWs take up space that a good JPEG would not. Most
+should become a JPEG and go; a few stay. So: select a folder, let Auto do a careful
+person's first pass, step through and adjust, export the lot, reject the RAWs. The same
+sliders and looks work on JPEGs, and the looks on videos.
+
+**Why RAWs looked washed out.** They don't have to. A RAW holds plain sensor values; the
+contrast and colour people know are added by the camera when it makes its JPEG, and every
+camera stores such a JPEG inside the RAW. FoxCull has always shown that one. Software that
+shows the bare sensor values instead looks flat. When FoxCull now reads the sensor data
+itself, it fits its colours to the camera's own JPEG first, so an untouched RAW looks as it
+did on the camera, with more detail and with the highlights the JPEG had cut off.
+
+---
+
+## 1. The parts
+
+| File (`src-tauri/src/`) | What it does | Knows about |
+|---|---|---|
+| `color.rs` | colour maths (OkLab, curves, gamut) | nothing |
+| `develop.rs` | `Develop` (the settings), `Picture`, `render`, noise, video tables | pixels only |
+| `looks.rs` | the 24 looks, as numbers | nothing |
+| `auto.rs` | picks the sliders for a photo | the engine |
+| `raw_decode.rs` | sensor data to a `Picture`, colours matched to the camera's JPEG | files |
+| `icc.rs` | reads phone and camera colour profiles (Display P3, Adobe RGB) | nothing |
+| `photo.rs` | opens any photo as a `Picture` | all of the above |
+| `developed.rs` | which photos have settings, in memory, for the thumbnails | the catalog fills it |
+| `develop_cmds.rs` | the commands in section 2 | the app |
+| `photo_export.rs`, `exif_write.rs` | JPEG export and its EXIF | the app |
+
+The order inside `render`: local light (highlights, shadows, clarity, dehaze) → one curve
+per channel in linear light (exposure, white balance, the highlight shoulder) → one
+33 x 33 x 33 table (contrast, whites, blacks, saturation, vibrance, the look) →
+sharpening, vignette, grain, dithering. Every radius is a fraction of the picture, so a
+1600 px preview and the 6000 px export show the same thing.
+
+**A photo with no settings costs nothing extra**: `developed::of` looks in an empty map.
+
+---
+
+## 2. The commands (the contract for the UI)
+
+Typed wrappers are in `src/lib/api.ts` (section "Develop and photo export"), types in
+`src/lib/types.ts`, and the browser-only mock answers all of them
+(`src/lib/dev/mock-develop.ts`). Paths are absolute, as everywhere. Every command that does
+work runs off the main thread. Errors are strings that can be shown.
+
+### Settings
+
+```ts
+interface Develop {            // every field optional; a missing one does nothing
+  v?: number;                  // engine version, filled in by the backend
+  look?: string | null;        // id from looksList
+  amount?: number;             // of the look, 0..1, default 1
+  exposure?: number;           // stops, -5..5
+  contrast?, highlights?, shadows?, whites?, blacks?,
+  temp?, tint?, vibrance?, saturation?, clarity?, dehaze?, vignette?: number;  // -100..100
+  sharpen?, noise?, grain?: number;                                            // 0..100
+}
+```
+
+Plus is brighter, warmer (`temp`), more magenta (`tint`), lighter corners (`vignette`).
+Out-of-range values are brought back in. All zero and no look counts as no settings.
+
+| Wrapper | Command | Arguments | Returns |
+|---|---|---|---|
+| `developGet(paths)` | `develop_get` | `{ paths: string[] }` | `Record<path, Develop>`, only those that have settings. From memory: call it for a whole folder |
+| `developSet(paths, develop)` | `develop_set` | `{ paths, develop: Develop \| null }` | nothing. Same settings for all of `paths` (that is "paste to selected"); `null` resets. Emits `develop-changed` |
+| `developAuto(paths, job)` | `develop_auto` | `{ paths, job: string }` | `{ done, failed: {path, reason}[], cancelled }`. Three photos at a time, each saved when ready. Replaces the light and colour sliders; keeps `look`, `amount`, `vignette`, `grain`, `sharpen`, `noise`. Videos are ignored |
+
+Event **`develop-changed`** `{ paths: string[], develop: Develop | null }` goes to every
+window after each save (once per photo during Auto). `developVersion(path)` in
+`src/lib/develop.svelte.ts` counts them; tiles, Focus and Compare already use it and
+refresh by themselves.
+
+A job id (`job`) is any string the UI picks, one per running job. Progress arrives as the
+usual `activity` events (`done`/`total` photos, `detail` = file name), and
+`api.cancelJob(job)` stops it after the photos in hand; what is finished stays.
+
+### Live preview
+
+| Wrapper | Command | Arguments | Returns |
+|---|---|---|---|
+| `developOpen(path, edge)` | `develop_open` | `{ path, edge: number }` | `{ width, height, fullEdge, raw, note }`. Reads the photo so that the first preview is instant. Call it for the photo being opened, then for the next one |
+| `developPreview(path, develop, edge, lane?)` | `develop_preview` | `{ path, develop: Develop \| null, edge, lane?: string }` | bytes: width and height (u32, low byte first), then RGBA rows. The wrapper gives `{ width, height, data }`, ready for `new ImageData(data, width, height)`, or `null` when a newer request overtook this one |
+
+- `edge` is the long side in pixels, `0` for every pixel (the 100 % view). The picture can
+  come back smaller: never larger than the photo, and from a RAW at most half the sensor's
+  width unless `edge` is 0. Use one `edge` per photo while it is open: each is read separately.
+- **Newest wins.** Send a request on every slider move without waiting; the older ones answer
+  `"stale"` (`null` from the wrapper) at their next step. Each `lane` is separate: use
+  `"main"` for the picture and another name for a before/after beside it.
+- `develop: null` is the photo as it came: the "before".
+- `note` says in words why a RAW is shown from the camera's JPEG (its format can't be read).
+  Highlights can't come back then. `raw: false` for a JPEG.
+
+**Kept in memory:** the last 4 photos opened, of which at most one at `edge` 0 (24 MP: 145 MB;
+a 1600 px one: 10 MB), and for each the version with its noise removed. A changed file is
+read again.
+
+### Looks
+
+| Wrapper | Command | Arguments | Returns |
+|---|---|---|---|
+| `looksList()` | `looks_list` | none | `{ id, name, group, note }[]` in the order to show them; groups are contiguous |
+| `lookStrip(path, edge, develop?)` | `look_strip` | `{ path, edge, develop?: Develop \| null }` | bytes: count, width, height (u32), then that many RGBA pictures in `looksList` order, each at full strength on top of `develop`. The wrapper gives an array of `{ width, height, data }` |
+| `lookLut(develop)` | `look_lut` | `{ develop }` | 143,748 bytes: a 33 x 33 x 33 RGBA table, red fastest, then green, then blue |
+| `lookCube(develop)` | `look_cube` | `{ develop }` | the same as the text of a `.cube` file, for ffmpeg's `lut3d` |
+
+The tables carry what depends on colour alone: exposure, white balance, contrast, whites,
+blacks, saturation, vibrance and the look. Highlights, shadows, clarity, dehaze, vignette,
+sharpening, noise and grain need the picture around a pixel and are not in them.
+
+### Export
+
+| Wrapper | Command | Arguments | Returns |
+|---|---|---|---|
+| `exportPhotos(paths, options, job)` | `export_photos` | `{ paths, options, job }` | `{ made: {from, to}[], copied, fromPreview: {path, reason}[], failed: {path, reason}[], skipped, cancelled, bytes, originalBytes }` |
+| `exportPhotosEstimate(paths, options)` | `export_photos_estimate` | `{ paths, options }` | `{ photos, bytes, originalBytes }`. Really makes up to three of the photos in memory, so it takes 1-6 s: ask when the options have stood still for a moment |
+
+```ts
+interface PhotoExportOptions {          // all optional
+  place?: "beside" | "subfolder" | "folder";   // default "beside"
+  folder?: string | null;      // the subfolder's name, or the folder's full path
+  maxEdge?: number | null;     // long side at most; null (default) = full size
+  quality?: "high" | "standard" | "small";     // default "high"
+  sharpen?: boolean;           // default true; only acts when the photo gets smaller
+  keepLocation?: boolean;      // default true
+  copyMarks?: boolean;         // default true: rating, colour, flag, tags, events
+  rejectOriginals?: boolean;   // default false
+}
+```
+
+- High = JPEG 95 with full colour (4:4:4), Standard = 88, Small = 80 (both 4:2:0).
+- The settings saved for each photo are applied. There is no way to pass others: save first.
+- A JPEG (or PNG, WebP, GIF) without settings, at full size, is **copied untouched**. HEIC,
+  TIFF and BMP become JPEGs.
+- **Nothing is ever overwritten**: `name.jpg`, then `name (2).jpg`.
+- Each file is written as `.part`, renamed when complete, and only counts (and only then is a
+  RAW marked rejected) after the finished JPEG was decoded and its size checked.
+- `rejectOriginals` clears the flag on the new file, so a RAW that was already rejected
+  doesn't take its JPEG with it.
+- `fromPreview` lists RAWs exported from the camera's JPEG because their own data couldn't be
+  read. **Tell the user before those RAWs are deleted.**
+- EXIF: date with time zone, camera, lens, exposure, GPS, description, author, copyright.
+  Orientation is 1 and the pixels are upright. Older Nikons keep lens and time zone in their
+  private notes; both are written out as ordinary tags. The private notes, and the preview of
+  the unedited photo, are left out. The file's modified time is the capture time.
+- Colours are sRGB, and the EXIF says so.
+
+---
+
+## 3. What is cached on disk
+
+Developed tiles and Focus previews: `<hash>-<settings>.jpg` beside the plain `<hash>.jpg`, so
+an old edit can never be shown and undoing one is instant. `docs/design/precache-policy.md`
+has the rules. Settings are in the catalog, table `develops(rel, json, updated)`, and follow
+the file through moves, renames, copies, relinking and deletion like its trims do.
+
+---
+
+## 4. RAW files
+
+Read by `rawler` (the library behind dnglab): NEF, DNG, CR2, CR3, ARW, RAF, RW2, ORF, PEF,
+SRW. What it can't read, such as Nikon's "high efficiency" NEFs (Z8, Z6 III), falls back to
+the camera's JPEG with a note.
+
+Demosaicing is our own (Menon's method with the two directions blended), as is the estimate
+for blown highlights. Then the camera match: a matrix, one tone curve and a small table of
+corrections, fitted to the full-size JPEG in the same file. Measured over 21 NEFs (D5200,
+D5300, D3200): mean colour difference (ΔE2000) 1.5 at 400 px and 2.0 at 800 px; the worst
+single photo 2.8 and 3.5. What remains is the camera's local lightening of shadows (Active
+D-Lighting), which one curve can't copy.
+
+---
+
+## 5. Auto
+
+It renders a small copy, measures it, moves the sliders and looks again, five times. The
+targets come from a hundred photos with a hand-edited version beside them:
+
+| Middle of 100 photos | From the camera | Auto | Edited by hand |
+|---|---|---|---|
+| Darkest 1 % (0..1) | 0.074 | 0.045 | 0.038 |
+| Middle tone | 0.419 | 0.444 | 0.440 |
+| Lightest 1 % | 0.869 | 0.887 | 0.887 |
+| Strength of colour | 0.037 | 0.046 | 0.045 |
+
+Night stays night, candle light and sunsets stay warm, mist stays light, silhouettes stay
+silhouettes. Lit faces are never pushed towards white.
+
+---
+
+## 6. The looks
+
+| Group | Looks (id) |
+|---|---|
+| Natural | Clean (`clean`), Vivid (`vivid`), Airy (`airy`), Golden hour (`golden`), Earthy (`earth`) |
+| Film | Portrait film (`portrait-film`), Slide film (`slide-film`), Soft chrome (`soft-chrome`), Lush film (`lush-film`), Faded film (`faded-film`), Old print (`old-print`) |
+| Cinema | Teal and orange (`teal-orange`), Cold steel (`steel`), Moody forest (`moody-green`), Neon night (`neon`), Blue dusk (`blue-dusk`), Desert (`desert`) |
+| Social | Peach glow (`peach`), Coffee shop (`cafe`), Pop (`pop`), Pastel (`pastel`) |
+| Black & white | Classic (`mono`), Dramatic (`mono-bold`), Warm matte (`mono-soft`) |
+
+**To add one:** copy an entry of `LOOKS` in `looks.rs`, give it a new `id` (it is stored in
+catalogs: never rename or reuse one) and keep its group together. The tests check that tones
+stay smooth, that skin keeps its hue (18° at most, 26° for Neon night) and its strength of
+colour (half to one and a half times), and that ids are unique. Then look at it on people, sky, greens and night before keeping it: call
+`look_strip` on four such photos and compare with its neighbours in the group. Two looks that
+can't be told apart at tile size are one look too many.
+
+**The Edit window's older looks** (`src/lib/edit/looks.ts`, mirrored in `commands.rs`) are
+unchanged. When it moves over to these tables: Warm Portrait → `portrait-film`, Soft Skin →
+`peach`, Golden Hour → `golden`, Vivid → `vivid`, Orange & Teal and Teal & Orange →
+`teal-orange`, Mono → `mono`, Noir → `mono-bold`, The Batman → `steel`, Moody Film →
+`moody-green`, Osmo Clean → `clean`. De-Log Boost is a correction, not a look: it has no
+counterpart.
+
+---
+
+## 7. Licences
+
+`rawler` is LGPL-2.1. It is used unchanged from crates.io, and this repository is public, so
+anyone can rebuild the app against another version of it, which is what the licence asks for.
+It panics on some damaged files, so the release profile unwinds instead of aborting: a bad
+photo is reported and the rest of the export goes on.

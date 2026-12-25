@@ -11,6 +11,7 @@
     LABEL_BY_DIGIT,
     LABEL_VAR,
     type MediaItem,
+    type PhotoExportOptions,
     type TreeDir,
     type LibraryInfo,
     type TrashItem,
@@ -1255,14 +1256,6 @@
         });
       })
       .catch(() => {});
-    // Live progress for the bulk RAW→JPEG export (drives the ActivityBar chip).
-    try {
-      await api.onRawExportProgress((p) =>
-        activity.local("raw-export", "Export JPEG from RAW", p.done, p.total),
-      );
-    } catch {
-      // not inside Tauri (tests) — the awaited result still finalises the job
-    }
     // Reopen the last folder AND land on the last photo we were looking at —
     // unless it was a whole system drive (C:\ or the Mac's startup disk). That
     // is the one folder whose scan costs minutes, so it is never re-run
@@ -3596,7 +3589,7 @@
     await applyFs(fsMode > 0 ? 0 : 1);
   }
 
-  // ── export (RAW → camera-rendered JPEG; images copied through) ───────────
+  // ── export (RAW → JPEG from its own data; edits applied) ───────────
   async function exportTargets() {
     const ts = targets().filter((i) => i.kind === "image" || i.kind === "raw");
     if (!ts.length) {
@@ -3611,29 +3604,32 @@
       title: `Export ${ts.length} file${ts.length === 1 ? "" : "s"}?`,
       body:
         `To ${dest}. ` +
-        (rawCount ? `${rawCount} RAW file${rawCount === 1 ? "" : "s"} become JPEGs as the camera rendered them. ` : "") +
-        (imageCount ? `${imageCount} photo${imageCount === 1 ? " is" : "s are"} copied as ${imageCount === 1 ? "it is" : "they are"}. ` : "") +
+        (rawCount ? `${rawCount} RAW file${rawCount === 1 ? " becomes a full-size JPEG" : "s become full-size JPEGs"}. ` : "") +
+        (imageCount ? `${imageCount} photo${imageCount === 1 ? " is copied as it is, or saved with its" : "s are copied as they are, or saved with their"} edits. ` : "") +
         `The originals don't change.`,
       confirmLabel: "Export",
       onconfirm: () => runExport(ts, dest),
     });
   }
   async function runExport(ts: MediaItem[], dest: string) {
+    if (!(await exportPhotos(ts, { place: "folder", folder: dest }, "export"))) return;
+    if (currentDir && (samePath(dest, currentDir) || (settings.s.includeSub && isUnder(dest, currentDir)))) {
+      await refreshAfterMediaOutput(active?.path ?? null);
+    }
+    // Show the result where the files are: open the destination folder.
+    api.openExternal(dest);
+  }
+  /** Run an export and say what went wrong. True when there are new files. */
+  async function exportPhotos(ts: MediaItem[], options: PhotoExportOptions, job: string): Promise<boolean> {
     try {
-      const r = await api.exportJpegs(ts.map((i) => i.path), dest);
+      const r = await api.exportPhotos(ts.map((i) => i.path), options, job);
       if (r.failed.length) {
-        activity.error(
-          "export-result",
-          `Export: ${r.failed.length} of ${ts.length} failed — ${r.errors[0] ?? ""}`,
-        );
+        activity.error(`${job}-result`, `${r.failed.length} of ${ts.length} could not be exported: ${r.failed[0].reason}`);
       }
-      if (currentDir && (samePath(r.dest, currentDir) || (settings.s.includeSub && isUnder(r.dest, currentDir)))) {
-        await refreshAfterMediaOutput(active?.path ?? null);
-      }
-      // Show the result where the files are: open the destination folder.
-      api.openExternal(r.dest);
+      return r.made.length > 0;
     } catch (e) {
-      activity.error("export-result", `Export failed (${e})`);
+      activity.error(`${job}-result`, `Export failed (${e})`);
+      return false;
     }
   }
 
@@ -3647,17 +3643,8 @@
       activity.error("raw-export", "No RAW files to convert");
       return;
     }
-    activity.local("raw-export", "Export JPEG from RAW", 0, raws.length);
-    try {
-      const r = await api.exportRawJpegs(raws.map((i) => i.path));
-      activity.end("raw-export");
-      if (r.failed.length)
-        activity.error("raw-export", `RAW→JPEG: ${r.failed.length} of ${raws.length} failed`);
-      // The new JPEGs land beside their NEFs and auto-stack via same-stem grouping.
-      await refreshAfterMediaOutput(active?.path ?? null);
-    } catch (e) {
-      activity.error("raw-export", `RAW→JPEG failed (${e})`);
-    }
+    // The new JPEGs land beside their RAWs and stack with them by name.
+    if (await exportPhotos(raws, { place: "beside" }, "raw-export")) await refreshAfterMediaOutput(active?.path ?? null);
   }
 
   // ── in-app Trash (per-drive recycle folder) ──────────────────────────────

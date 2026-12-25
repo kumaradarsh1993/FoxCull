@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { developVersion } from "$lib/develop.svelte";
   import {
     loadThumb,
     loadVideoPoster,
@@ -135,6 +136,8 @@
   // sprite sheet is shared with Focus view and only requested once the tile is
   // armed and hovered.
   let retry = $state(0);
+  let look = $derived(developVersion(item.path));
+  let lookShown = 0;
   $effect(() => {
     void mediaLoadKey;
     void retry;
@@ -143,10 +146,15 @@
     // image state.
     const it = untrack(() => item);
     const visible = onScreen;
-    src = null;
+    // Developed: the old picture stays until the new one is there.
+    const restyled = visible && look !== lookShown && untrack(() => src) !== null;
+    lookShown = look;
+    if (!restyled) {
+      src = null;
+      loaded = false;
+      mediaAspect = 16 / 9;
+    }
     failed = false;
-    loaded = false;
-    mediaAspect = 16 / 9;
     strip = null;
     scrub = null;
     building = false;

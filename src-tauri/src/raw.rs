@@ -66,15 +66,11 @@
 //! verbatim write would come out sideways for portrait shots.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-use parking_lot::Mutex;
-use rayon::prelude::*;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
 
-use crate::media::{self, Kind};
+use crate::media;
 
 // ─────────────────────────── TIFF byte primitives ───────────────────────────
 
@@ -552,34 +548,6 @@ pub fn best_embedded_preview(data: &[u8]) -> Result<Vec<u8>, String> {
 
 // ───────────────────────────────── commands ──────────────────────────────────
 
-/// If `path` is taken, append " (2)", " (3)", … before the extension — mirrors
-/// `commands::uniquify` (private to that module, so duplicated here rather
-/// than exposed cross-module) — used so a re-run, or a real RAW+JPEG pair from
-/// the camera, never gets clobbered by the export.
-fn uniquify(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
-    let mut n = 2;
-    loop {
-        let name = match &ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        let cand = parent.join(name);
-        if !cand.exists() {
-            return cand;
-        }
-        n += 1;
-    }
-}
-
 /// Dimensions + size of a RAW's best embedded preview, without writing
 /// anything. `width`/`height` are the *final displayed* dimensions — swapped
 /// from the raw JPEG's own dimensions when `needs_rotate` implies a 90°/270°
@@ -612,140 +580,6 @@ pub fn raw_embedded_probe(path: String) -> Result<RawPreviewInfo, String> {
         bytes: jpg.len() as u64,
         needs_rotate: o != 1,
     })
-}
-
-/// Extract `src`'s embedded preview and write it as `<stem>.JPG` next to the
-/// source file (uniquified — never overwrites), stamping the output's mtime
-/// to match the source so the export sorts sensibly in any file manager.
-/// Verbatim write when upright (orientation 1/absent); decode+rotate+encode
-/// at quality 95 otherwise, carrying the preview's ICC profile along either
-/// way (`embed_icc` is a no-op for the verbatim path — nothing to add, the
-/// bytes already have whatever profile the camera embedded).
-fn export_one_raw(src: &Path) -> Result<PathBuf, String> {
-    let jpg = read_preview(src, u32::MAX)?;
-    let o = media::orientation(src);
-
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "image".to_string());
-    let dir = src
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let target = uniquify(dir.join(format!("{stem}.JPG")));
-
-    if o == 1 {
-        // The camera's own bytes, byte-for-byte — no re-encode, zero quality
-        // loss vs. what shipped in the NEF.
-        std::fs::write(&target, &jpg).map_err(|e| format!("write: {e}"))?;
-    } else {
-        let img = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg)
-            .map_err(|e| format!("decode embedded preview: {e}"))?;
-        let img = crate::thumbs::apply_orientation(img, o);
-        let icc = media::icc_from_jpeg(&jpg);
-        let f = std::fs::File::create(&target).map_err(|e| format!("write: {e}"))?;
-        let mut enc =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 95);
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img.to_rgb8()))
-            .map_err(|e| format!("encode: {e}"))?;
-        if let Some(icc) = icc {
-            let _ = crate::thumbs::embed_icc(&target, &icc);
-        }
-    }
-
-    if let Ok(meta) = std::fs::metadata(src) {
-        if let Ok(mtime) = meta.modified() {
-            let _ = filetime::set_file_mtime(&target, filetime::FileTime::from_system_time(mtime));
-        }
-    }
-    Ok(target)
-}
-
-/// Progress payload emitted after each file during `export_raw_jpegs` — the
-/// frontend folds this into a progress bar for the bulk conversion.
-#[derive(Clone, Serialize)]
-pub struct RawExportProgress {
-    pub done: u64,
-    pub total: u64,
-    pub current: String,
-}
-
-#[derive(Serialize)]
-pub struct RawExportResult {
-    pub written: Vec<String>,
-    /// (path, reason) — inputs that weren't RAW files at all, left untouched.
-    pub skipped: Vec<(String, String)>,
-    /// (path, reason) — RAW files we attempted and failed to convert.
-    pub failed: Vec<(String, String)>,
-}
-
-/// Dedicated, size-2 rayon pool for the export — deliberately NOT the global
-/// pool. Same house rule as `commands::warm_pool`: this is disk-seek bound,
-/// and the user's "20GB backlog of NEFs from friends" lives on drives that
-/// include spinning disks, where more than a couple of concurrent multi-MB
-/// reads thrashes the head and makes every read slower, not faster.
-fn export_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .expect("raw export pool")
-    })
-}
-
-/// Bulk RAW → JPEG export: for each of `paths`, extract the embedded preview
-/// and write it next to the source (see [`export_one_raw`]). Runs on a small
-/// capped pool (not serial — two readers keeps an SSD busy without thrashing
-/// an HDD) and emits `raw-export-progress` after every file so the frontend
-/// can show a live counter.
-#[tauri::command]
-pub async fn export_raw_jpegs(app: AppHandle, paths: Vec<String>) -> Result<RawExportResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let total = paths.len() as u64;
-        let done = AtomicU64::new(0);
-        let written: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let skipped: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-        let failed: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-
-        export_pool().install(|| {
-            paths.par_iter().for_each(|p| {
-                let src = PathBuf::from(p);
-                let name = src
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p.clone());
-
-                if !matches!(media::classify(&src), Kind::Raw) {
-                    skipped.lock().push((p.clone(), "not a RAW file".to_string()));
-                } else {
-                    match export_one_raw(&src) {
-                        Ok(out) => written.lock().push(out.to_string_lossy().to_string()),
-                        Err(e) => failed.lock().push((p.clone(), e)),
-                    }
-                }
-
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                let _ = app.emit(
-                    "raw-export-progress",
-                    RawExportProgress {
-                        done: n,
-                        total,
-                        current: name,
-                    },
-                );
-            });
-        });
-
-        Ok(RawExportResult {
-            written: written.into_inner(),
-            skipped: skipped.into_inner(),
-            failed: failed.into_inner(),
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

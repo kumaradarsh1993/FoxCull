@@ -3,6 +3,7 @@
   // library and on the second screen. One of them is the active one: marks go
   // to it, the arrow keys move between them, and if it is a video it is the
   // one that plays (a single decoder and a single sound, however many clips).
+  import { developVersion } from "$lib/develop.svelte";
   import { api } from "$lib/api";
   import { display, LOUPE_HD, LOUPE_4K } from "$lib/display.svelte";
   import { bestGrid, type PlayerState } from "$lib/second-screen";
@@ -43,12 +44,13 @@
   let grid = $derived(bestGrid(items.map((i) => aspect[i.path] ?? 1.5), w, h));
   let edge = $derived(Math.max(w / grid.cols, h / grid.rows) * display.dpr > LOUPE_HD * 1.15 ? LOUPE_4K : LOUPE_HD);
 
-  const asked = new Map<string, number>(); // path -> edge already requested
+  const asked = new Map<string, number>(); // path (and look) -> edge already requested
   $effect(() => {
     const want = edge;
     for (const it of items) {
-      if (it.missing || it.kind === "other" || (asked.get(it.path) ?? 0) >= want) continue;
-      asked.set(it.path, want);
+      const id = `${it.path}#${developVersion(it.path)}`;
+      if (it.missing || it.kind === "other" || (asked.get(id) ?? 0) >= want) continue;
+      asked.set(id, want);
       const p = it.kind === "video" ? loadVideoPosterHires(it.path) : api.loupeSrc(it.path, want).then((f) => api.fileSrc(f));
       p.then((url) => {
         if (url) src[it.path] = url;

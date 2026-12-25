@@ -1,6 +1,6 @@
 # Cache & pre-cache policy
 
-**Status:** authoritative · **Last verified against code:** 2026-10-04
+**Status:** authoritative · **Last verified against code:** 2026-12-25
 (Prepare: Settings → Speed & storage, and the folder menu) · **Owner ask:** keep this in sync with the code, and keep it
 readable by both a human and a model, so either can audit the two apart.
 
@@ -59,6 +59,7 @@ by hand.
 |---|---|---|---|---|
 | Image/RAW thumbnail | `<hash>.jpg` (one per requested tier) | `thumbs::ensure` | 192 / 320 / 480 / 640 / 960 / 1280 px long edge, by tile size × the window's scale (`thumbTier`) | grid + filmstrip tiles |
 | Image/RAW Focus preview | `<hash>.jpg` at tier 1920 or 3840; the hash also takes `FOCUS_RENDER`, a number that says how it was made | `thumbs::ensure` | 1920 px; 3840 when the window's long edge exceeds 2208 device px (`display.loupeEdge`). Never larger than the photo | Focus/full-screen picture |
+| Developed tile or Focus preview (since 2026-12-25) | `<hash>-<settings>.jpg` at the same tiers | `thumbs::ensure`, when `developed::of` finds settings for the photo | as the plain ones; never larger than the photo | what a photo with Develop settings looks like. `<settings>` is a hash of every setting (`Develop::key`) |
 | Video poster (grid) | `v<hash>.jpg` | `video::ensure_poster` | 480 px box | grid + filmstrip video tiles |
 | Video poster (Focus) | `w<hash>.jpg` | `video::ensure_poster_hires` | 1280 px box | Focus first frame before playback |
 | **Scrub sprite** | `f<hash>.jpg` + `f<hash>.json` | `video::ensure_filmstrip` | 10 cols × 240 px tiles, 16–48 frames | grid/Focus **fallback only** when live decode cannot take the clip |
@@ -77,6 +78,18 @@ time went from 1,224 to 388 ms each, and against a careful shrink of the origina
 they went from 33 to 43 dB. `FOCUS_RENDER` = 2 gives every photo a fresh preview
 the next time it is opened; `ensure` deletes the one it replaces, and
 `cache_files_for` lists the old names too (`retired_paths`).
+
+**Developed photos (2026-12-25).** A photo with Develop settings has a second set of
+pictures beside the plain ones. Tiles are made from the camera's JPEG with the
+settings applied; Focus previews from a RAW's own sensor data (at 1920 px from half
+of its pixels, at 3840 from all of them). The plain files stay, so taking the
+settings away shows the old pictures at once. Changing the settings removes the
+files made with the previous ones (`thumbs::forget_developed`), and
+`cache_files_for` lists both sets. A photo without settings costs one look at a map
+in memory. In the window the loader's keys carry a counter per photo
+(`develop.svelte.ts`), so a changed photo is asked for again and nothing else is.
+The Develop view's live preview is not on disk: `develop_cmds::SOURCES` keeps the
+last 4 opened photos in memory, at most one of them at full size.
 
 **What is read from the original.** RAW: the first 512 KB (index and EXIF), then
 one embedded picture: the smallest that covers the size asked for, so a tile from
@@ -121,6 +134,7 @@ the "trigger" column as the *complete* list — nothing else builds these.
 |---|---|---|
 | Image thumbnail | a grid/strip cell becomes visible | on-demand, viewport-bounded |
 | Image thumbnail | folder open → `warm_thumbnails(heavy=false)` | images only, first `WARM_CAP` = 600 |
+| Developed tile, developed Focus preview | exactly when the plain one would be, for a photo that has settings; again after `develop-changed` for the tiles on screen | on-demand; Auto on a folder builds only what is visible |
 | Focus preview | entering Focus on that item | on-demand |
 | Focus preview | Focus prefetch: 3 ahead / 2 behind (1 behind at 3840), biased by travel direction, nearest first | images + RAW only. Each step drops the waiting ones that are no longer near (`prefetchLoupe`) |
 | Focus preview, RAW thumbnail, video poster | **Prepare this folder** (Settings → Speed & storage, or folder right-click; was the toolbar's Prepare until 2026-10-04) (`heavy=true`) | explicit user-requested bulk pass; no sprites |
@@ -361,6 +375,12 @@ artifacts:
     tiers: [192, 320, 480, 640, 1920, 3840]  # thumbs::TIERS; the last two are Focus previews
     builder: "thumbs::ensure"
     triggers: [viewport_visible, folder_warm, focus_open, focus_prefetch, prepare]
+  - id: thumb_developed                # photos with Develop settings
+    file: "<hash>-<settings hash>.jpg"
+    tiers: "the same as thumb"
+    builder: "thumbs::ensure -> render_developed"
+    triggers: [same_as_thumb, develop_changed]
+    removed_when: "the settings change (forget_developed) or the file goes (cache_files_for)"
   - id: poster_grid
     file: "v<hash>.jpg"
     box_px: 480

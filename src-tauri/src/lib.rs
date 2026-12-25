@@ -217,7 +217,6 @@ pub fn run() {
             commands::add_to_event,
             commands::remove_from_event,
             commands::set_event_cover,
-            commands::export_jpegs,
             commands::get_trim,
             commands::set_trim,
             commands::clear_trim,
@@ -284,7 +283,6 @@ pub fn run() {
             cast::cast_toggle,
             cast::cast_seek_by,
             raw::raw_embedded_probe,
-            raw::export_raw_jpegs,
         ])
         .build(tauri::generate_context!());
 

@@ -14,7 +14,13 @@ import type {
   TrashItem,
   LibraryInfo,
   FilmstripInfo,
-  ExportOutcome,
+  Develop,
+  DevelopOpened,
+  DevelopPicture,
+  FailedPhoto,
+  LookInfo,
+  PhotoExportOptions,
+  PhotosExported,
   MoveOutcome,
   EditExportRequest,
   EditExportOutcome,
@@ -28,6 +34,12 @@ import type {
   MergeStatus,
   BeatInfo,
 } from "./types";
+
+/** Width, height and RGBA pixels, as `develop_preview` answers. */
+function picture(b: ArrayBuffer): DevelopPicture {
+  const v = new DataView(b);
+  return { width: v.getUint32(0, true), height: v.getUint32(4, true), data: new Uint8ClampedArray(b, 8) };
+}
 
 export const api = {
   // ── separate windows (Edit, Merge) ────────────────────────────────────────
@@ -182,32 +194,51 @@ export const api = {
   /** Path of an already-built H.264 proxy for the clip, or null. */
   videoProxyCached: (path: string) =>
     invoke<string | null>("video_proxy_cached", { path }).catch(() => null),
-  /** Export files into `dest`: RAW → camera-rendered JPEG, images copied. */
-  exportJpegs: (paths: string[], dest: string) =>
-    invoke<ExportOutcome>("export_jpegs", { paths, dest }),
+  // ── Develop and photo export (docs/design/develop.md) ────────────────────
+  /** Settings of those of `paths` that have any. */
+  developGet: (paths: string[]) => invoke<Record<string, Develop>>("develop_get", { paths }),
+  /** Give all of `paths` these settings; null takes them away. */
+  developSet: (paths: string[], develop: Develop | null) => invoke<void>("develop_set", { paths, develop }),
+  /** Auto, saved photo by photo. Progress under `job`; stop with `cancelJob`. */
+  developAuto: (paths: string[], job: string) =>
+    invoke<{ done: number; failed: FailedPhoto[]; cancelled: boolean }>("develop_auto", { paths, job }),
+  /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel. */
+  developOpen: (path: string, edge: number) => invoke<DevelopOpened>("develop_open", { path, edge }),
+  /** The photo with these settings, or null when a newer request in the same
+   *  `lane` overtook this one. */
+  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main") =>
+    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane }).then(picture, (e) => {
+      if (e === "stale") return null;
+      throw e;
+    }),
+  looksList: () => invoke<LookInfo[]>("looks_list"),
+  /** This photo once with each look, in the order of `looksList`. */
+  lookStrip: async (path: string, edge: number, develop: Develop | null = null): Promise<DevelopPicture[]> => {
+    const b = await invoke<ArrayBuffer>("look_strip", { path, edge, develop });
+    const v = new DataView(b);
+    const [n, width, height] = [0, 4, 8].map((i) => v.getUint32(i, true));
+    const size = width * height * 4;
+    return Array.from({ length: n }, (_, i) => ({ width, height, data: new Uint8ClampedArray(b, 12 + i * size, size) }));
+  },
+  /** The colour part as a 33x33x33 RGBA table for a video preview (red fastest,
+   *  then green, then blue). */
+  lookLut: (develop: Develop) => invoke<ArrayBuffer>("look_lut", { develop }).then((b) => new Uint8Array(b)),
+  /** The same as the text of a `.cube` file, for ffmpeg's `lut3d`. */
+  lookCube: (develop: Develop) => invoke<string>("look_cube", { develop }),
+  /** Settings changed (null: taken away), from any window or from Auto. */
+  onDevelopChanged: (cb: (c: { paths: string[]; develop: Develop | null }) => void): Promise<UnlistenFn> =>
+    listen<{ paths: string[]; develop: Develop | null }>("develop-changed", (e) => cb(e.payload)),
+  /** Photos out as JPEGs, edits applied. Progress under `job`; stop with `cancelJob`. */
+  exportPhotos: (paths: string[], options: PhotoExportOptions, job: string) =>
+    invoke<PhotosExported>("export_photos", { paths, options, job }),
+  /** About how much space that would take (makes up to three of them: 1-6 s). */
+  exportPhotosEstimate: (paths: string[], options: PhotoExportOptions) =>
+    invoke<{ photos: number; bytes: number; originalBytes: number }>("export_photos_estimate", { paths, options }),
   /** Dimensions/size of a RAW's embedded camera JPEG, without writing anything. */
   rawEmbeddedProbe: (path: string) =>
     invoke<{ width: number; height: number; bytes: number; needs_rotate: boolean }>(
       "raw_embedded_probe",
       { path },
-    ),
-  /** Bulk RAW → JPEG: extract each RAW's embedded camera JPEG (the out-of-camera
-   *  look) and write it as `<stem>.JPG` next to the source, never overwriting —
-   *  so the export stacks with its RAW in the grid. Progress via
-   *  `onRawExportProgress`. */
-  exportRawJpegs: (paths: string[]) =>
-    invoke<{
-      written: string[];
-      skipped: [string, string][];
-      failed: [string, string][];
-    }>("export_raw_jpegs", { paths }),
-  /** Per-file progress stream for the in-flight bulk RAW → JPEG export. */
-  onRawExportProgress: (
-    cb: (p: { done: number; total: number; current: string }) => void,
-  ): Promise<UnlistenFn> =>
-    listen<{ done: number; total: number; current: string }>(
-      "raw-export-progress",
-      (e) => cb(e.payload),
     ),
   /** Move (or with `copy`, copy) files into `dest`, on this drive or another.
    *  Progress arrives as `activity` events under `job`; stop with `cancelJob`. */

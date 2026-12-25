@@ -255,10 +255,20 @@ fn one(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn() ->
 
 type Bytes = (Vec<u8>, (u32, u32), Option<String>, bool);
 
+/// Files that need no work when nothing is asked of them: a JPEG, and the kinds
+/// any program opens (a PNG would only lose by becoming a JPEG).
+fn stays(src: &Path, o: &ExportOptions) -> bool {
+    match media::ext_lower(src).as_str() {
+        "jpg" | "jpeg" => true,
+        // Only from a JPEG can the location be taken out without a new picture.
+        "png" | "webp" | "gif" => o.keep_location,
+        _ => false,
+    }
+}
+
 /// The new file's bytes, its size in pixels, a note, and whether it is a copy.
 fn picture(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn() -> bool) -> Result<Option<Bytes>, String> {
-    let is_jpeg = matches!(media::ext_lower(src).as_str(), "jpg" | "jpeg");
-    if is_jpeg && d.is_none() {
+    if d.is_none() && stays(src, o) {
         let size = image::image_dimensions(src).map_err(|e| e.to_string())?;
         if o.max_edge.is_none_or(|m| size.0.max(size.1) <= m) {
             let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
@@ -438,7 +448,7 @@ fn outlook(src: &Path, o: &ExportOptions) -> Option<(f64, Option<u64>)> {
     };
     let long = w.max(h) as f64;
     let k = o.max_edge.map_or(1.0, |m| (m as f64 / long).min(1.0));
-    let copy = matches!(media::ext_lower(src).as_str(), "jpg" | "jpeg") && crate::developed::of(src).is_none() && k >= 1.0;
+    let copy = stays(src, o) && crate::developed::of(src).is_none() && k >= 1.0;
     let bytes = if copy { Some(std::fs::metadata(src).ok()?.len()) } else { None };
     Some((w as f64 * h as f64 * k * k, bytes))
 }
@@ -462,7 +472,8 @@ mod tests {
                 check(&j, (w as u32, h as u32), true).unwrap();
                 let back = image::load_from_memory(&j).unwrap().into_rgb8();
                 let off = back.as_raw().iter().zip(&px).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / px.len() as f64;
-                assert!(off < 6.0, "{w}x{h} {q:?}: {off}");
+                // Colour at half resolution can't follow the small squares of the scene.
+                assert!(off < if q == Quality::High { 3.0 } else { 20.0 }, "{w}x{h} {q:?}: {off}");
                 let mut one = Vec::new();
                 let mut e = jpeg_encoder::Encoder::new(&mut one, q.numbers().0);
                 e.set_sampling_factor(if q.numbers().1 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 });
@@ -485,7 +496,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foxcull-photo-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("a.png");
+        let src = dir.join("a.bmp");
         image::RgbImage::from_raw(400, 300, scene(400, 300)).unwrap().save(&src).unwrap();
         let go = |o: &ExportOptions| one(&src, None, o, &|| false).unwrap().unwrap();
         let o = ExportOptions::default();

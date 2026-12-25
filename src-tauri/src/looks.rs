@@ -373,8 +373,8 @@ pub static LOOKS: &[Look] = &[
             band(8.0, 1.06, 0.0), band(2.0, 1.14, 0.01), band(-10.0, 0.92, 0.0), band(30.0, 0.55, -0.02), band(12.0, 1.0, -0.01),
             band(4.0, 1.12, -0.02), band(-12.0, 1.0, 0.0), band(0.0, 0.95, 0.0),
         ],
-        shadows: Tint(262.0, 0.042),
-        mids: Tint(255.0, 0.022),
+        shadows: Tint(262.0, 0.037),
+        mids: Tint(255.0, 0.019),
         highlights: Tint(62.0, 0.012),
         skin: 0.86,
         ..BASE
