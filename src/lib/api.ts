@@ -17,6 +17,7 @@ import type {
   Develop,
   DevelopOpened,
   DevelopPicture,
+  DevelopPreview,
   FailedPhoto,
   LookInfo,
   PhotoExportOptions,
@@ -36,10 +37,11 @@ import type {
   BeatInfo,
 } from "./types";
 
-/** Width, height and RGBA pixels, as `develop_preview` answers. */
-function picture(b: ArrayBuffer): DevelopPicture {
+/** `develop_preview` answers with width, height and a JPEG. */
+async function preview(b: ArrayBuffer): Promise<DevelopPreview> {
   const v = new DataView(b);
-  return { width: v.getUint32(0, true), height: v.getUint32(4, true), data: new Uint8ClampedArray(b, 8) };
+  const image = await createImageBitmap(new Blob([new Uint8Array(b, 8)], { type: "image/jpeg" }));
+  return { width: v.getUint32(0, true), height: v.getUint32(4, true), image };
 }
 
 export const api = {
@@ -215,8 +217,8 @@ export const api = {
   developOpen: (path: string, edge: number) => invoke<DevelopOpened>("develop_open", { path, edge }),
   /** The photo with these settings, or null when a newer request in the same
    *  `lane` overtook this one. */
-  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main") =>
-    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane }).then(picture, (e) => {
+  developPreview: (path: string, develop: Develop | null, edge: number, lane = "main"): Promise<DevelopPreview | null> =>
+    invoke<ArrayBuffer>("develop_preview", { path, develop, edge, lane }).then(preview, (e) => {
       if (e === "stale") return null;
       throw e;
     }),

@@ -126,12 +126,16 @@ export function developHandlers(
       await wait(30);
       if (newest.get(a.lane) !== mine) throw "stale";
       const [w, h] = sizeOf(a.path, a.edge);
-      const from = await base(a.path, w, h, art);
-      const b = new ArrayBuffer(8 + w * h * 4);
-      new DataView(b).setUint32(0, w, true);
-      new DataView(b).setUint32(4, h, true);
-      paint(new Uint8ClampedArray(b, 8), from, a.develop ?? {});
-      return b;
+      const px = new ImageData(w, h);
+      paint(px.data, await base(a.path, w, h, art), a.develop ?? {});
+      const c = new OffscreenCanvas(w, h);
+      c.getContext("2d")!.putImageData(px, 0, 0);
+      const jpeg = new Uint8Array(await (await c.convertToBlob({ type: "image/jpeg", quality: 0.92 })).arrayBuffer());
+      const b = new Uint8Array(8 + jpeg.length);
+      new DataView(b.buffer).setUint32(0, w, true);
+      new DataView(b.buffer).setUint32(4, h, true);
+      b.set(jpeg, 8);
+      return b.buffer;
     },
     looks_list: () => LOOKS.map(([id, name, group, note]) => ({ id, name, group, note })),
     look_strip: async (a) => {

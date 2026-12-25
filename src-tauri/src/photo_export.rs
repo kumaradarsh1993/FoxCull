@@ -295,7 +295,7 @@ fn picture(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn(
     if stopped() {
         return Ok(None);
     }
-    let jpeg = encode(&px, w, h, o.quality)?;
+    let jpeg = encode(&px, w, h, o.quality.numbers(), true)?;
     let facts = exif_write::for_copy_of(src, &Facts { w: w as u32, h: h as u32, location: o.keep_location });
     let jpeg = facts.as_deref().and_then(|e| exif_write::put(&jpeg, e)).unwrap_or(jpeg);
     Ok(Some((jpeg, (w as u32, h as u32), opened.note, false, facts)))
@@ -322,12 +322,14 @@ fn set_time(src: &Path, file: &Path, facts: Option<&[u8]>) {
 /// number of blocks high and encoded by itself; the format has markers for exactly
 /// this ("restart"), after which decoding starts afresh, so the strips are put one
 /// after the other into one ordinary file.
-pub fn encode(px: &[u8], w: usize, h: usize, quality: Quality) -> Result<Vec<u8>, String> {
+///
+/// `q` is the JPEG quality, `full_colour` keeps colour at every pixel instead of
+/// every other one, `tagged` says in the file that its colours are sRGB.
+pub fn encode(px: &[u8], w: usize, h: usize, (q, full_colour): (u8, bool), tagged: bool) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
     let side = |v: usize| u16::try_from(v).map_err(|_| "the picture is too large for a JPEG".to_string());
     side(w)?;
     side(h)?;
-    let (q, full_colour) = quality.numbers();
     let block = if full_colour { 8 } else { 16 };
     let across = w.div_ceil(block);
     let strips = rayon::current_num_threads().max(1) * 2;
@@ -340,7 +342,7 @@ pub fn encode(px: &[u8], w: usize, h: usize, quality: Quality) -> Result<Vec<u8>
             let mut e = Encoder::new(&mut out, q);
             e.set_sampling_factor(if full_colour { SamplingFactor::F_1_1 } else { SamplingFactor::F_2_2 });
             e.set_restart_interval((rows * across) as u16);
-            if i == 0 {
+            if i == 0 && tagged {
                 e.add_icc_profile(&crate::icc::srgb()).map_err(|e| e.to_string())?;
             }
             e.encode(part, side(w)?, side(part.len() / (w * 3))?, ColorType::Rgb).map_err(|e| e.to_string())?;
@@ -488,7 +490,7 @@ mod tests {
         for (w, h) in [(701, 523), (64, 16), (1200, 9), (33, 1000)] {
             for q in [Quality::High, Quality::Standard] {
                 let px = scene(w, h);
-                let j = encode(&px, w, h, q).unwrap();
+                let j = encode(&px, w, h, q.numbers(), true).unwrap();
                 check(&j, (w as u32, h as u32), true).unwrap();
                 assert_eq!(media::icc_from_jpeg(&j), Some(crate::icc::srgb()));
                 let back = image::load_from_memory(&j).unwrap().into_rgb8();
@@ -506,7 +508,7 @@ mod tests {
 
     #[test]
     fn a_broken_jpeg_never_counts() {
-        let j = encode(&scene(400, 300), 400, 300, Quality::High).unwrap();
+        let j = encode(&scene(400, 300), 400, 300, Quality::High.numbers(), true).unwrap();
         assert!(check(&j, (400, 300), true).is_ok());
         assert!(check(&j, (300, 400), true).is_err());
         assert!(check(&j[..200], (400, 300), true).is_err());

@@ -12,11 +12,8 @@
   import { display } from "$lib/display.svelte";
   import { loadThumb } from "$lib/thumbnail-loader";
   import { same } from "$lib/develop-session.svelte";
-  import type { Develop, DevelopOpened, MediaItem } from "$lib/types";
+  import type { Develop, DevelopOpened, DevelopPreview, MediaItem } from "$lib/types";
 
-  /** What `developPreview` gives: an ImageBitmap, to be closed once drawn (or pixels,
-   *  from an engine without it). */
-  type Live = { width: number; height: number; image?: ImageBitmap; data?: Uint8ClampedArray };
   type Near = { item: MediaItem; develop: Develop | null };
   let {
     item,
@@ -65,9 +62,9 @@
 
   /** Width over height, learnt from tiles and opened photos. */
   const ratios = new Map<string, number>();
-  const ready = new Map<string, { edge: number; develop: Develop | null; pic: Live }>();
+  const ready = new Map<string, { edge: number; develop: Develop | null; pic: DevelopPreview }>();
   function drop(path: string) {
-    ready.get(path)?.pic.image?.close();
+    ready.get(path)?.pic.image.close();
     ready.delete(path);
   }
 
@@ -133,15 +130,13 @@
   // ── drawing ───────────────────────────────────────────────────────────────
 
   /** The one place a picture reaches the screen. It is used up by it. */
-  function draw(g: CanvasRenderingContext2D, pic: Live) {
-    if (pic.image) {
-      g.drawImage(pic.image, 0, 0);
-      pic.image.close();
-    } else if (pic.data) g.putImageData(new ImageData(pic.data, pic.width, pic.height), 0, 0);
+  function draw(g: CanvasRenderingContext2D, pic: DevelopPreview) {
+    g.drawImage(pic.image, 0, 0);
+    pic.image.close();
   }
-  function paint(path: string, edge: number, pic: Live) {
+  function paint(path: string, edge: number, pic: DevelopPreview) {
     const c = canvas;
-    if (!c) return pic.image?.close();
+    if (!c) return pic.image.close();
     if (c.width !== pic.width || c.height !== pic.height) {
       c.width = pic.width;
       c.height = pic.height;
@@ -168,10 +163,10 @@
         want = null;
         lastAsk = performance.now();
         try {
-          const pic: Live | null = await api.developPreview(r.path, r.develop, r.edge, lane);
-          if (!alive) return pic?.image?.close();
+          const pic = await api.developPreview(r.path, r.develop, r.edge, lane);
+          if (!alive) return pic?.image.close();
           if (pic && r.path === item.path && (r.edge === 0) === zoomed) paint(r.path, r.edge, pic);
-          else pic?.image?.close();
+          else pic?.image.close();
         } catch (e) {
           if (alive && r.path === item.path) onfail(r.path, String(e));
         }
@@ -295,12 +290,12 @@
         const edge = edgeFor(path);
         const have = ready.get(path);
         if (have && have.edge === edge && same(have.develop, n.develop)) continue;
-        const pic: Live | null = await api.developPreview(path, n.develop, edge, `${lane}-near`);
-        if (!alive) return pic?.image?.close();
+        const pic = await api.developPreview(path, n.develop, edge, `${lane}-near`);
+        if (!alive) return pic?.image.close();
         if (pic && near.some((x) => x.item.path === path)) {
           drop(path);
           ready.set(path, { edge, develop: n.develop, pic });
-        } else pic?.image?.close();
+        } else pic?.image.close();
       } catch {
         /* it says so itself when it's its turn */
       }
