@@ -3301,7 +3301,8 @@ fn friendly_merge_error(raw: &str, files: &[PathBuf], dest: &Path) -> String {
         return format!("One of the clips is damaged or incomplete ({raw}). Nothing was saved. Remove it from the list and try again.");
     }
     if lower.contains("permission denied") || lower.contains("operation not permitted") {
-        return "FoxCull isn't allowed to write to that folder. Pick another one, or allow FoxCull in System Settings → Privacy & Security.".into();
+        let mac = if cfg!(target_os = "macos") { ", or allow FoxCull in System Settings → Privacy & Security" } else { "" };
+        return format!("FoxCull isn't allowed to write to that folder. Pick another one{mac}.");
     }
     format!("The merge failed: {raw}. Nothing was saved.")
 }
@@ -3568,11 +3569,11 @@ pub async fn merge_videos(
                     &app,
                     Activity {
                         id: "merge".into(),
-                        label: "Merge failed".into(),
+                        label: "The clips couldn't be merged".into(),
                         done: 0,
                         total: 100,
                         state: "error".into(),
-                        detail: Some(e.clone()),
+                        detail: Some(e.trim_start_matches("The merge failed: ").to_string()),
                         ..Default::default()
                     },
                 );

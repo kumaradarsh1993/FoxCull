@@ -166,10 +166,10 @@ pub async fn set_apart(app: AppHandle, paths: Vec<String>, apart: bool) -> Resul
     tauri::async_runtime::spawn_blocking(move || {
         let root = app.state::<AppState>().root.lock().clone();
         let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
-        app.state::<Catalog>().set_apart(&rels, apart);
+        app.state::<Catalog>().set_apart(&rels, apart).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 // ── the list of deleted files, for Google Photos (`removed.rs`) ─────────────

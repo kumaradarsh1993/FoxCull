@@ -282,6 +282,7 @@ class ActivityStore {
     return () => (this.providers = this.providers.filter((p) => p !== fn));
   }
   actionsOf(j: Job): JobAction[] {
+    void this.tick; // standing still comes with time, not with a report
     const out = [...j.actions, ...this.providers.flatMap((p) => p(j))];
     if (this.againOf(j.id) && !j.stopping && (j.state === "error" || this.stalledFor(j) > 0)) {
       out.unshift({ label: "Try again", run: () => this.tryAgain(j.id) });
@@ -366,7 +367,7 @@ class ActivityStore {
       cancellable: e.state === "running" && (!!e.cancellable || this.cancels.has(e.id)),
       actions: prev?.actions ?? [],
       queued: false,
-      paused: !!e.paused,
+      paused: !!e.paused || (e.state === "running" && this.heldHere(e.id)),
       exact: e.exact,
       path: e.path ?? prev?.path,
       moved: Date.now(),
@@ -404,6 +405,7 @@ class ActivityStore {
     if (old) clearTimeout(old);
     this.reapers.delete(j.id);
     if (j.state !== "running") {
+      this.held.delete(j.id);
       this.cancels.delete(j.id);
       if (this.restart.delete(j.id)) setTimeout(() => this.runAgain(j.id));
       if (j.quiet) {
@@ -588,8 +590,18 @@ class ActivityStore {
   pause(id: string, paused: boolean) {
     const j = this.jobs[id];
     if (!j || j.state !== "running") return;
+    if (paused) this.held.set(id, Date.now());
+    else this.held.delete(id);
     void import("$lib/api").then(({ api }) => api.pauseJob(id, paused));
     this.put({ ...j, paused, moved: Date.now() });
+  }
+
+  /** Paused here. Reports sent just before that still come in after it. (The
+   *  merge window has a Resume of its own, and its reports say how it is.) */
+  private held = new Map<string, number>();
+  private heldHere(id: string): boolean {
+    const since = this.held.get(id);
+    return since !== undefined && (id !== "merge" || Date.now() - since < 1500);
   }
 
   dismiss(id: string) {

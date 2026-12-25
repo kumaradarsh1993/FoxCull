@@ -339,8 +339,9 @@ export const api = {
   videoRanges: (paths: string[]) => invoke<Record<string, VideoSegment[]>>("video_ranges", { paths }),
   getVideoSegments: (path: string) =>
     invoke<VideoSegment[]>("get_video_segments", { path }),
+  /** Never with a `.catch` here: it hid every failed save. See `saves`. */
   setVideoSegments: (path: string, segments: VideoSegment[]) =>
-    invoke<void>("set_video_segments", { path, segments }).catch(() => {}),
+    invoke<void>("set_video_segments", { path, segments }),
   exportVideoSegments: (path: string, segments: VideoSegment[]) =>
     invoke<SegmentExportOutcome>("export_video_segments", { path, segments }),
   /** Queue an export; its id. Exports run one after another. */
