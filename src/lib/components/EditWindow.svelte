@@ -211,6 +211,7 @@
       const path = firstPath(f.edit);
       f.name = filmName(path, (await films.files([path]))[0]?.mtime ?? null, taken);
       await films.save(f.id, pack(f));
+      if (path) void films.picture(f.id, path).catch(() => {});
       // The old entry stays where it is: an older build still finds it.
       localStorage.setItem(MOVED, f.id);
       return f.id;

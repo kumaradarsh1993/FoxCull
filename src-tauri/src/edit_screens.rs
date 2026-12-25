@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn where_he_put_them_wins() {
+    fn where_the_owner_put_them_wins() {
         let s = [laptop(), dell()];
         let mine = Places { edit: Placement { maximized: true, ..at(100, 50, 1500, 900) }, library: Some(at(2000, -600, 3000, 1800)) };
         let p = arrange(&s, Some(&at(100, 100, 1280, 820)), Some(&mine)).unwrap();

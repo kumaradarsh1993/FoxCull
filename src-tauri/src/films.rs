@@ -377,6 +377,19 @@ fn follow(v: &mut Value, pairs: &[(String, String)]) -> bool {
     hit
 }
 
+/// A path as the library and the films write it. What moves files works with
+/// Windows' long form (`\\?\P:\Trip\a.mp4`), and a drive letter can stand for a
+/// folder somewhere else. `root`: the open library, as written and as it is.
+fn spelled(p: &str, root: Option<&(PathBuf, PathBuf)>) -> String {
+    if let Some(rest) = root.and_then(|(_, real)| Path::new(p).strip_prefix(real).ok()) {
+        return root.unwrap().0.join(rest).to_string_lossy().to_string();
+    }
+    match p.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => p.strip_prefix(r"\\?\").unwrap_or(p).to_string(),
+    }
+}
+
 /// Files moved or were found again (absolute paths, from → to): every film that
 /// uses them follows, and both windows are told: Edit has one open.
 pub fn moved(app: &AppHandle, pairs: Vec<(String, String)>) {
@@ -384,6 +397,8 @@ pub fn moved(app: &AppHandle, pairs: Vec<(String, String)>) {
         return;
     }
     let Some(state) = app.try_state::<AppState>() else { return };
+    let root = state.root.lock().clone().and_then(|r| Some((std::fs::canonicalize(&r).ok()?, r))).map(|(real, r)| (r, real));
+    let pairs: Vec<(String, String)> = pairs.iter().map(|(a, b)| (spelled(a, root.as_ref()), spelled(b, root.as_ref()))).collect();
     let d = dir(&state.data_root);
     for id in ids(&d) {
         let Some(mut v) = read(&d, &id) else { continue };
@@ -458,6 +473,17 @@ mod tests {
         assert_eq!(v["files"][0]["n"], "a (1).mp4");
         assert_eq!(v["files"][1]["p"], "Y:/Trip/b.mp4");
         assert!(!follow(&mut v, &[("Y:/Other/b.mp4".into(), "Z:/b.mp4".into())]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_paths_are_written_short() {
+        assert_eq!(spelled(r"\\?\P:\Trip\a.mp4", None), r"P:\Trip\a.mp4");
+        assert_eq!(spelled(r"\\?\UNC\nas\film\a.mp4", None), r"\\nas\film\a.mp4");
+        assert_eq!(spelled(r"P:\Trip\a.mp4", None), r"P:\Trip\a.mp4");
+        let root = (PathBuf::from(r"Y:\"), PathBuf::from(r"\\?\D:\lib"));
+        assert_eq!(spelled(r"\\?\D:\lib\Trip\a.mp4", Some(&root)), r"Y:\Trip\a.mp4");
+        assert_eq!(spelled(r"\\?\E:\Trip\a.mp4", Some(&root)), r"E:\Trip\a.mp4");
     }
 
     #[test]
