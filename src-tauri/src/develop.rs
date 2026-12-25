@@ -52,6 +52,10 @@ pub struct Develop {
     pub sharpen: f32,
     pub noise: f32,
     pub grain: f32,
+    /// Auto chose the light and colour, and nobody has moved them since. Only for
+    /// saying so on screen: it changes nothing about the picture.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 pub const VERSION: u32 = 1;
@@ -78,6 +82,7 @@ impl Default for Develop {
             sharpen: 0.0,
             noise: 0.0,
             grain: 0.0,
+            auto: false,
         }
     }
 }
@@ -126,7 +131,7 @@ impl Develop {
     /// it must not depend on the platform or the compiler (FNV-1a over the
     /// settings as text).
     pub fn key(&self) -> u64 {
-        let text = serde_json::to_string(self).unwrap_or_default();
+        let text = serde_json::to_string(&Self { auto: false, ..self.clone() }).unwrap_or_default();
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
     }
 }
@@ -1173,6 +1178,17 @@ mod tests {
             vignette: -15.0,
             ..Develop::default()
         }
+    }
+
+    #[test]
+    fn the_auto_mark_is_only_a_mark() {
+        let d = Develop { exposure: 0.3, ..Develop::default() };
+        let marked = Develop { auto: true, ..d.clone() };
+        assert_eq!(d.key(), marked.key());
+        assert!(Develop { auto: true, ..Develop::default() }.is_neutral());
+        // Settings saved before the mark existed read as unmarked, and stay as short.
+        assert!(!serde_json::from_str::<Develop>(r#"{"exposure":0.3}"#).unwrap().auto);
+        assert!(!serde_json::to_string(&d).unwrap().contains("auto") && serde_json::to_string(&marked).unwrap().contains("auto"));
     }
 
     #[test]

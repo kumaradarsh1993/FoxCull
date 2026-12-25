@@ -43,6 +43,60 @@ pub fn read(d: &[u8]) -> Option<Profile> {
     (!(same_colours && same_curve)).then_some(Profile { curve, to_srgb })
 }
 
+/// The profile that says "these colours are sRGB", for the photos made here. Most
+/// programs assume it anyway; the ones that don't show an untagged photo too bright
+/// on a wide-colour screen.
+pub fn srgb() -> Vec<u8> {
+    let s15 = |v: f32| ((v * 65536.0).round() as i32).to_be_bytes();
+    let xyz = |c: [f32; 3]| [b"XYZ \0\0\0\0".to_vec(), c.iter().flat_map(|v| s15(*v)).collect()].concat();
+    let text = |t: &str| {
+        let wide: Vec<u8> = t.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut v = b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS".to_vec();
+        v.extend((wide.len() as u32).to_be_bytes());
+        v.extend(28u32.to_be_bytes());
+        v.extend(wide);
+        v
+    };
+    // sRGB's curve: a power above 0.04045, a straight line below.
+    let mut curve = b"para\0\0\0\0\0\x03\0\0".to_vec();
+    curve.extend([2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045].iter().flat_map(|v| s15(*v)));
+    let white = [0.9642, 1.0, 0.8249];
+    let column = |k: usize| SRGB_D50.map(|row| row[k]);
+    let tags: [(&[u8; 4], Vec<u8>); 7] = [
+        (b"desc", text("sRGB")),
+        (b"cprt", text("Public domain")),
+        (b"wtpt", xyz(white)),
+        (b"rXYZ", xyz(column(0))),
+        (b"gXYZ", xyz(column(1))),
+        (b"bXYZ", xyz(column(2))),
+        (b"rTRC", curve),
+    ];
+    let count = tags.len() + 2;
+    let mut table = (count as u32).to_be_bytes().to_vec();
+    let mut body: Vec<u8> = Vec::new();
+    for (name, data) in &tags {
+        let at = ((128 + 4 + count * 12 + body.len()) as u32).to_be_bytes();
+        let len = (data.len() as u32).to_be_bytes();
+        // All three channels share the one curve.
+        let names: &[&[u8; 4]] = if *name == b"rTRC" { &[b"rTRC", b"gTRC", b"bTRC"] } else { &[*name] };
+        for n in names {
+            table.extend([&n[..], &at, &len].concat());
+        }
+        body.extend(data);
+        body.resize(body.len().next_multiple_of(4), 0);
+    }
+    let mut head = vec![0u8; 128];
+    head[..4].copy_from_slice(&((128 + table.len() + body.len()) as u32).to_be_bytes());
+    head[8..12].copy_from_slice(&[4, 0x20, 0, 0]);
+    head[12..24].copy_from_slice(b"mntrRGB XYZ ");
+    head[24..36].copy_from_slice(&[0x07, 0xEA, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    head[36..40].copy_from_slice(b"acsp");
+    for (k, v) in white.iter().enumerate() {
+        head[68 + k * 4..72 + k * 4].copy_from_slice(&s15(*v));
+    }
+    [head, table, body].concat()
+}
+
 /// Either a table (or a single power), or one of the formulas of version 4.
 fn curve(t: &[u8]) -> Option<Vec<f32>> {
     let u16_at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as f32);
@@ -117,6 +171,13 @@ mod tests {
         d.extend(table);
         d.extend(body);
         d
+    }
+
+    #[test]
+    fn our_own_profile_is_srgb() {
+        let p = srgb();
+        assert_eq!(p.len() as u32, u32::from_be_bytes(p[..4].try_into().unwrap()));
+        assert!(p.len() < 600 && read(&p).is_none(), "nothing to convert");
     }
 
     #[test]

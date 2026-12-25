@@ -7072,22 +7072,6 @@ pub fn set_event_cover(
         .map_err(|e| e.to_string())
 }
 
-/// Stamp `out`'s modified time with the shot's capture date (EXIF), falling
-/// back to the source file's own mtime — so exports sort chronologically in
-/// any file manager instead of clumping at "just now".
-pub(crate) fn stamp_capture_time(src: &Path, out: &Path) {
-    let ts = media::capture_date(src).or_else(|| {
-        std::fs::metadata(src)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-    });
-    if let Some(ts) = ts {
-        let _ = filetime::set_file_mtime(out, filetime::FileTime::from_unix_time(ts, 0));
-    }
-}
-
 /// Absolute paths of every file currently flagged `reject`, across the whole
 /// catalog — the input to the delete sweep.
 #[tauri::command]

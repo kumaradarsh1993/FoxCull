@@ -816,6 +816,12 @@ fn median3(v: &mut [f32], t: &mut [f32], w: usize, h: usize) {
 
 type Jpeg = (usize, usize, Vec<u8>);
 
+/// Our picture may differ from the camera's by this much (ΔE2000, on average) and
+/// no more. Files that are read right stay under 5; one read wrong, such as a kind
+/// of DNG the library misunderstands, is far beyond. That one must never be shown,
+/// let alone exported in place of the RAW: the camera's JPEG is used.
+const STRANGE: f32 = 9.0;
+
 fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, size: Size, camera: impl FnOnce() -> Option<Jpeg> + Send, turn: u16) -> Result<Opened, String> {
     let clock = Clock::new();
     let (s, camera) = rayon::join(|| read_sensor(path, bytes), camera);
@@ -838,6 +844,9 @@ fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, size: Size, camera: impl FnOnce
         Some(m) => (color::mul3(&m.matrix, &s.matrix), m.rendering, Some(m.error).filter(|e| e.is_finite())),
         None => (s.matrix, plain_rendering(), None),
     };
+    if error.is_some_and(|e| e > STRANGE) {
+        return Err("the RAW data doesn't match the camera's own picture".into());
+    }
     // The curve is steepest in the shadows; in JPEG values the noise is about this.
     rendering.noise = noise * 0.9;
     clock.tell("match");
@@ -989,6 +998,10 @@ fn patches(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpeg) ->
                         }
                         n += 1.0;
                     }
+                }
+                // Nothing at all was recorded here: the empty rim of a panorama.
+                if r.iter().all(|c| *c == 0.0) {
+                    return None;
                 }
                 // Mean of the roots, like the JPEG's mean of its values.
                 let r = color::mul(to_srgb, r.map(|c| light((c / n) as u16)));

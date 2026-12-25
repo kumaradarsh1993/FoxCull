@@ -10,6 +10,7 @@ use crate::{icc, raw, thumbs};
 /// Open `path` for developing.
 pub fn open(path: &Path, size: Size) -> Result<Opened, String> {
     match media::classify(path) {
+        Kind::Raw if raw::is_jpeg(path) => from_image(path, Kind::Raw, size),
         Kind::Raw => raw_decode::open(path, size, raw::preview_in),
         Kind::Image => from_image(path, Kind::Image, size),
         _ => Err("this is not a photo".into()),
@@ -33,7 +34,10 @@ fn from_image(path: &Path, kind: Kind, size: Size) -> Result<Opened, String> {
         let max = edge.map_or(u32::MAX, |e| (e as u32).max(thumbs::LOUPE_HD));
         let max = if edge.is_some_and(|e| e < 700) { edge.unwrap_or(0) as u32 } else { max };
         let (img, profile) = thumbs::load_source(path, kind, max)?;
-        let full = matches!(kind, Kind::Image).then(|| image::image_dimensions(path).ok()).flatten();
+        let full = match kind {
+            Kind::Raw => raw::preview_size(path),
+            _ => image::image_dimensions(path).ok(),
+        };
         // Shrunk before it is turned: turning a full photo takes as long as reading it.
         let img = match edge {
             Some(e) if img.width().max(img.height()) as usize > 2 * e => image::DynamicImage::ImageRgb8(thumbs::shrink(img, 2 * e as u32)?),

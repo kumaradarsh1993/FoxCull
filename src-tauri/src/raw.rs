@@ -443,6 +443,15 @@ pub fn read_preview(path: &Path, want: u32) -> Result<Vec<u8>, String> {
     })
 }
 
+const JPEG: &[u8] = &[0xFF, 0xD8];
+
+/// Google Photos hands some phone DNGs back as JPEGs under their old name.
+pub fn is_jpeg(path: &Path) -> bool {
+    use std::io::Read;
+    let mut two = [0; 2];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut two)).is_ok() && two == JPEG
+}
+
 /// [`read_preview`] for a RAW that is in memory already.
 pub fn preview_in(data: &[u8], want: u32) -> Result<Vec<u8>, String> {
     if let Some(jpg) = tagged_preview(&mut std::io::Cursor::new(data), want) {
@@ -458,6 +467,9 @@ pub fn preview_size(path: &Path) -> Option<(u32, u32)> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = Vec::new();
     f.by_ref().take(media::RAW_HEAD).read_to_end(&mut head).ok()?;
+    if head.starts_with(JPEG) {
+        return media::jpeg_size(&head);
+    }
     let (le, ifd0) = tiff_header(&head).ok()?;
     let mut size_at = |at: usize| {
         if let Some(size) = head.get(at..).and_then(media::jpeg_size) {
@@ -484,6 +496,10 @@ fn tagged_preview<R: std::io::Read + std::io::Seek>(f: &mut R, want: u32) -> Opt
     const MAX_PREVIEW: usize = 128 * 1024 * 1024;
     let mut head = Vec::new();
     f.by_ref().take(media::RAW_HEAD).read_to_end(&mut head).ok()?;
+    if head.starts_with(JPEG) {
+        f.read_to_end(&mut head).ok()?;
+        return Some(head);
+    }
     let (le, ifd0) = tiff_header(&head).ok()?;
     let (mut found, complete) = collect_candidates(&head, le, ifd0);
     let largest = want == u32::MAX;

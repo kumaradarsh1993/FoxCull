@@ -9,11 +9,13 @@
 /// How much each primary adds to brightness.
 pub const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
+#[inline]
 pub fn luma(c: [f32; 3]) -> f32 {
     c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2]
 }
 
 /// Linear light to the value a JPEG stores. Continues past 1.
+#[inline]
 pub fn encode(v: f32) -> f32 {
     if v <= 0.003_130_8 {
         12.92 * v.max(0.0)
@@ -23,6 +25,7 @@ pub fn encode(v: f32) -> f32 {
 }
 
 /// The value a JPEG stores to linear light. Continues past 1.
+#[inline]
 pub fn decode(v: f32) -> f32 {
     if v <= 0.040_45 {
         v.max(0.0) / 12.92
@@ -31,27 +34,33 @@ pub fn decode(v: f32) -> f32 {
     }
 }
 
+#[inline]
 pub fn encode3(c: [f32; 3]) -> [f32; 3] {
     c.map(encode)
 }
+#[inline]
 pub fn decode3(c: [f32; 3]) -> [f32; 3] {
     c.map(decode)
 }
 
+#[inline]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
+#[inline]
 pub fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
 }
 
 /// 0 below `a`, 1 above `b`, smooth between. Also works with `a > b`.
+#[inline]
 pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
 /// Linear sRGB to OKLab (Björn Ottosson, 2020).
+#[inline]
 pub fn oklab(c: [f32; 3]) -> [f32; 3] {
     let l = 0.412_221_46 * c[0] + 0.536_332_55 * c[1] + 0.051_445_995 * c[2];
     let m = 0.211_903_5 * c[0] + 0.680_699_5 * c[1] + 0.107_396_96 * c[2];
@@ -65,6 +74,7 @@ pub fn oklab(c: [f32; 3]) -> [f32; 3] {
 }
 
 /// OKLab to linear sRGB. May fall outside 0..1: see [`fit_gamut`].
+#[inline]
 pub fn from_oklab(c: [f32; 3]) -> [f32; 3] {
     let l = c[0] + 0.396_337_78 * c[1] + 0.215_803_76 * c[2];
     let m = c[0] - 0.105_561_346 * c[1] - 0.063_854_17 * c[2];
@@ -77,12 +87,14 @@ pub fn from_oklab(c: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+#[inline]
 pub fn chroma(lab: [f32; 3]) -> f32 {
     (lab[1] * lab[1] + lab[2] * lab[2]).sqrt()
 }
 
 /// Hue in degrees, 0..360. Red is near 29, skin 40 to 70, yellow 110, green 142,
 /// cyan 195, blue 264, magenta 328.
+#[inline]
 pub fn hue(lab: [f32; 3]) -> f32 {
     let h = lab[2].atan2(lab[1]).to_degrees();
     if h < 0.0 {
@@ -93,10 +105,12 @@ pub fn hue(lab: [f32; 3]) -> f32 {
 }
 
 /// Shortest way from hue `a` to hue `b`, in degrees (-180..180).
+#[inline]
 pub fn hue_gap(a: f32, b: f32) -> f32 {
     (b - a + 540.0).rem_euclid(360.0) - 180.0
 }
 
+#[inline]
 pub fn lch(l: f32, c: f32, h: f32) -> [f32; 3] {
     let (s, k) = h.to_radians().sin_cos();
     [l, c * k, c * s]
@@ -199,6 +213,7 @@ impl Curve {
     }
 
     /// Straight lines continue past both ends.
+    #[inline]
     pub fn at(&self, v: f32) -> f32 {
         let n = self.x.len();
         match n {
@@ -295,6 +310,7 @@ pub fn invert(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
     Some(adj.map(|r| r.map(|v| (v / det) as f32)))
 }
 
+#[inline]
 pub fn mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],

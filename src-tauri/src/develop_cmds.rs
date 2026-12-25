@@ -42,7 +42,7 @@ fn save(app: &AppHandle, rows: Vec<(String, Option<Develop>)>) -> Result<(), Str
     let entries: Vec<_> = rows.iter().map(|(p, d)| (rel_of(&root, p), d.clone())).collect();
     app.state::<Catalog>().set_develops(&entries).map_err(|e| e.to_string())?;
     for ((path, new), old) in rows.iter().zip(old) {
-        if let Some(old) = old.filter(|o| new.as_ref() != Some(&**o)) {
+        if let Some(old) = old.filter(|o| new.as_ref().map(Develop::key) != Some(o.key())) {
             thumbs::forget_developed(&cache, Path::new(path), &old);
         }
     }
@@ -109,6 +109,7 @@ pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Re
             }
             let result = photo::open(Path::new(path), Size::Quick(960)).and_then(|o| {
                 let mut d = auto::auto(&o.picture);
+                d.auto = true;
                 if let Some(old) = crate::developed::of(Path::new(path)) {
                     (d.look, d.amount) = (old.look.clone(), old.amount);
                     (d.vignette, d.grain, d.sharpen, d.noise) = (old.vignette, old.grain, old.sharpen, old.noise);
