@@ -122,6 +122,8 @@ const ETA_MIN_SAMPLES = 3;
  *  see "How long is too long" in docs/design/activity.md. */
 const STALL_MS: Partial<Record<JobKind, number>> = { thumbs: 60_000, dates: 60_000 };
 const STALL_DEFAULT_MS = 120_000;
+/** Finding faces reports file by file, and works slowly on purpose. */
+const STALL_FACES_MS = 10 * 60_000;
 /** Longer between two ticks of the clock: the computer slept. (A minimised
  *  window's clock ticks once a minute.) */
 const SLEPT_MS = 90_000;
@@ -298,6 +300,7 @@ class ActivityStore {
   etaSeconds(id: string): number {
     const j = this.jobs[id];
     if (!j || j.state !== "running" || j.paused || j.total <= 0 || j.done <= 0) return NaN;
+    if (id === "faces" && j.detail) return NaN; // it says so itself, and knows better
     const r = this.rate(id);
     if (!(r > 0) || j.stopping || this.stalledFor(j) > 0) return NaN;
     // Counted from the last report, so it goes down between two of them.
@@ -315,7 +318,7 @@ class ActivityStore {
   stalledFor(j: Job): number {
     if (j.state !== "running" || j.paused || j.queued) return 0;
     const still = Date.now() - j.moved;
-    return still >= (STALL_MS[j.kind] ?? STALL_DEFAULT_MS) ? still : 0;
+    return still >= (j.id === "faces" ? STALL_FACES_MS : (STALL_MS[j.kind] ?? STALL_DEFAULT_MS)) ? still : 0;
   }
 
   /** Units per second over the sample window (bytes/s for a copy). 0 = unknown. */
