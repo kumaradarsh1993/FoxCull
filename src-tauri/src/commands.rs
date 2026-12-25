@@ -5405,7 +5405,13 @@ fn build_video_filter(
             }
         }
         if clip.gap {
-            // It comes in at the right size already.
+            // It comes in at the right size already, but without a word about its
+            // colours, and `concat` then converts every clip of the film to that:
+            // all of it came out 2% darker because of one gap.
+            filters.push(format!(
+                "setparams=range=tv:{}",
+                if pix10 { "colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67" } else { "colorspace=bt709:color_primaries=bt709:color_trc=bt709" }
+            ));
         } else if crop {
             let x = clip.crop_x.clamp(0.0, 1.0);
             let y = clip.crop_y.clamp(0.0, 1.0);
