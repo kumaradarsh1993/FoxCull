@@ -764,24 +764,12 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn get_video_segments(&self, rel: &str) -> Vec<VideoSegment> {
+    /// An error is not "none": what is shown here is written back as a whole.
+    pub fn get_video_segments(&self, rel: &str) -> rusqlite::Result<Vec<VideoSegment>> {
         let conn = self.conn.lock();
-        let mut stmt = match conn
-            .prepare("SELECT in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")
-        {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params![rel], |r| {
-            Ok(VideoSegment {
-                in_s: r.get(0)?,
-                out_s: r.get(1)?,
-            })
-        });
-        match rows {
-            Ok(it) => it.flatten().collect(),
-            Err(_) => Vec::new(),
-        }
+        let mut stmt = conn.prepare("SELECT in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")?;
+        let rows = stmt.query_map(params![rel], |r| Ok(VideoSegment { in_s: r.get(0)?, out_s: r.get(1)? }))?;
+        rows.collect()
     }
 
     pub fn set_video_segments(&self, rel: &str, segments: &[VideoSegment]) -> rusqlite::Result<()> {

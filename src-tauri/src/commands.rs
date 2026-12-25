@@ -4568,9 +4568,9 @@ pub fn get_video_segments(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
-) -> Vec<VideoSegment> {
+) -> Result<Vec<VideoSegment>, String> {
     let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.get_video_segments(&rel)
+    catalog.get_video_segments(&rel).map_err(|e| e.to_string())
 }
 
 /// Each clip's marked in/out ranges (its segments, else its trim), read from
