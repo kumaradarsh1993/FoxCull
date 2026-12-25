@@ -299,6 +299,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     recycle: `${a.root}/FoxCull Trash`,
     on_drive: true,
     writable: true,
+    marks: "drive",
   }),
   set_apart: (a) => {
     for (const p of a.paths as string[]) a.apart ? apart.add(p) : apart.delete(p);
@@ -527,7 +528,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
   // Just deleted: gone from the folder, and back with Ctrl+Z (not in the Trash's list).
   dispose_rejected: (a) => {
     for (const p of a.paths as string[]) deleted.add(p);
-    return { deleted: a.paths.length, failed: [], errors: [], trashed: a.paths };
+    return { deleted: a.paths.length, failed: [], errors: [], trashed: a.paths, cancelled: false };
   },
   restore_trash: (a) => {
     const n = trashFor(SD).length;

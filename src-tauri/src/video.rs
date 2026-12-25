@@ -119,13 +119,7 @@ pub fn make_poster(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // Don't flash a console window on Windows for each clip.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let status = cmd.status().map_err(|e| e.to_string())?;
+    let status = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?.status;
     if status.success() && out.exists() {
         Ok(())
     } else {
@@ -138,13 +132,7 @@ pub fn make_poster(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd2.creation_flags(CREATE_NO_WINDOW);
-        }
-        let s2 = cmd2.status().map_err(|e| e.to_string())?;
+        let s2 = crate::procs::output(&mut cmd2).map_err(|e| e.to_string())?.status;
         if s2.success() && out.exists() {
             Ok(())
         } else {
@@ -194,13 +182,7 @@ pub fn trim(
         // constant "ffmpeg trim failed" — trims are a sore point; opaque failures
         // are especially costly here.
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?;
     if out.status.success() && dest.exists() {
         Ok(())
     } else {
@@ -253,16 +235,10 @@ fn still_with(ffmpeg: &Path, src: &Path, out: &Path, pick: &[&str]) -> Result<()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     // Capture stderr rather than discarding it: a silent `Stdio::null()` here is
     // what hid the tiled-HEIC filtergraph failure for so long. On failure the
     // ffmpeg diagnostic goes into the error string (and thus the log).
-    let output = cmd.output().map_err(|e| e.to_string())?;
+    let output = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?;
     if output.status.success() && out.exists() {
         Ok(())
     } else {
@@ -352,7 +328,7 @@ pub fn ensure_proxy(
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Quitting FoxCull ends it and removes the half-made file.
-    let running = crate::procs::register(&child, Some(&part), false);
+    let running = crate::procs::register(&child, Some(&part), "proxy:");
     if let Some(stdout) = child.stdout.take() {
         use std::io::BufRead;
         // ffmpeg's -progress stream is `key=value` lines; out_time_us tracks the
@@ -518,13 +494,7 @@ fn probe_duration(ffmpeg: &Path, src: &Path) -> Option<f64> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
+    let out = crate::procs::output(&mut cmd).ok()?;
     let err = String::from_utf8_lossy(&out.stderr);
     let idx = err.find("Duration:")?;
     let token = err[idx + "Duration:".len()..]
@@ -553,13 +523,7 @@ pub fn creation_time(ffmpeg: &Path, src: &Path) -> Option<i64> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
+    let out = crate::procs::output(&mut cmd).ok()?;
     let err = String::from_utf8_lossy(&out.stderr);
     let idx = err.find("creation_time")?;
     // After the key: "creation_time   : 2024-05-01T12:34:56.000000Z"
@@ -784,13 +748,7 @@ fn make_filmstrip_fullscan(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let status = cmd.status().map_err(|e| e.to_string())?;
+    let status = crate::procs::output(&mut cmd).map_err(|e| e.to_string())?.status;
     if status.success() && out.exists() {
         Ok(())
     } else {
@@ -836,13 +794,7 @@ fn extract_frame_at(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    matches!(cmd.status(), Ok(s) if s.success())
+    matches!(crate::procs::output(&mut cmd), Ok(o) if o.status.success())
         && std::fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false)
 }
 

@@ -187,8 +187,23 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
     let mut out = out.into_inner();
     out.cancelled = stop.load(Ordering::SeqCst);
     job_finished(job, &stop);
-    let detail = (!out.failed.is_empty()).then(|| format!("{} could not be exported", out.failed.len()));
-    tell(done.into_inner() as u64, if out.cancelled { "cancelled" } else { "done" }, detail);
+    let done = done.into_inner() as u64;
+    match out.failed.first() {
+        _ if out.cancelled => tell(done, "cancelled", Some(format!("{} of {total} were exported before that", out.made.len()))),
+        None => tell(done, "done", None),
+        Some(f) => emit_job(
+            app,
+            Activity {
+                id: job.to_string(),
+                label: if total == 1 { "The photo couldn't be exported".into() } else { format!("{} of {total} photos couldn't be exported", out.failed.len()) },
+                done,
+                total,
+                state: "error".into(),
+                detail: Some(f.reason.clone()),
+                ..Default::default()
+            },
+        ),
+    }
     crate::log::line(&format!(
         "EXPORT photos={} made={} copied={} from-preview={} failed={} bytes={} of {}",
         total,
@@ -401,6 +416,7 @@ fn save(dir: &Path, src: &Path, bytes: &[u8], copied: bool) -> Result<PathBuf, S
     let stem = src.file_stem().map_or("photo".into(), |s| s.to_string_lossy().into_owned());
     let ext = src.extension().filter(|_| copied).map_or("jpg".into(), |e| e.to_string_lossy().into_owned());
     let tmp = dir.join(format!("{stem}.{}-{}.part", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    crate::procs::scratch_add(&tmp);
     let write = || {
         std::fs::write(&tmp, bytes)?;
         if std::fs::metadata(&tmp)?.len() != bytes.len() as u64 {
@@ -412,10 +428,12 @@ fn save(dir: &Path, src: &Path, bytes: &[u8], copied: bool) -> Result<PathBuf, S
         std::fs::rename(&tmp, &file)?;
         Ok(file)
     };
-    write().map_err(|e| {
+    let made = write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("the new file can't be written: {e}")
-    })
+    });
+    crate::procs::scratch_remove(&tmp);
+    made
 }
 
 #[derive(Serialize, Default)]
