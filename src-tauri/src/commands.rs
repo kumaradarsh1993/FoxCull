@@ -354,13 +354,13 @@ static JOB_CANCELS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>>
 
 /// Register a cancellable job and return its flag. Re-registering an id that
 /// is still running hands back a fresh flag (the old run is finished by then).
-fn job_token(id: &str) -> Arc<AtomicBool> {
+pub(crate) fn job_token(id: &str) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     JOB_CANCELS.lock().insert(id.to_string(), flag.clone());
     flag
 }
 
-fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
+pub(crate) fn job_finished(id: &str, flag: &Arc<AtomicBool>) {
     let mut map = JOB_CANCELS.lock();
     if map.get(id).is_some_and(|f| Arc::ptr_eq(f, flag)) {
         map.remove(id);
@@ -399,7 +399,7 @@ pub(crate) fn now() -> i64 {
 
 /// If `path` is taken, append " (2)", " (3)", … before the extension — used so a
 /// recycle move or a restore never clobbers an existing file.
-fn uniquify(path: PathBuf) -> PathBuf {
+pub(crate) fn uniquify(path: PathBuf) -> PathBuf {
     if !path.exists() {
         return path;
     }
@@ -531,16 +531,16 @@ fn within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
-fn canonical_active_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn canonical_active_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
     let root = root.as_ref().ok_or("open a folder first")?;
     canonical_dir(root)
 }
 
-fn canonical_lib_dir(lib_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_lib_dir(lib_dir: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(lib_dir).ok()
 }
 
-fn validate_active_media_file(
+pub(crate) fn validate_active_media_file(
     active_root: &Path,
     lib_dir: Option<&PathBuf>,
     path: &str,
@@ -751,6 +751,7 @@ pub fn set_library_root(
     }
 
     *state.root.lock() = Some(drive.clone());
+    crate::developed::set_root(&drive);
     let _ = app.asset_protocol_scope().allow_directory(&drive, true);
     // Files deleted earlier whose bytes weren't read before the app closed. Not
     // now: the folder being opened comes first.
@@ -6229,21 +6230,6 @@ pub async fn video_proxy(
     .map_err(|e| e.to_string())?
 }
 
-// ── JPEG export (the RAW backlog path: keep a small JPEG, cull the 25 MB NEF) ─
-
-#[derive(Serialize)]
-pub struct ExportOutcome {
-    /// RAW files exported via their embedded camera-rendered JPEG.
-    pub exported: usize,
-    /// Ordinary images copied through unchanged.
-    pub copied: usize,
-    /// Videos / unsupported files left out.
-    pub skipped: usize,
-    pub failed: Vec<String>,
-    pub errors: Vec<String>,
-    pub dest: String,
-}
-
 #[derive(Serialize)]
 pub struct MoveRecord {
     pub from: String,
@@ -7095,150 +7081,6 @@ pub fn set_event_cover(
         .map_err(|e| e.to_string())
 }
 
-/// Export `paths` into `dest` as viewable files. RAW (NEF etc.) becomes a JPEG
-/// built from the **camera's own embedded full-resolution rendering** — the
-/// same white balance / Picture Control the camera baked, NOT a washed-out
-/// linear raw decode — extracted byte-for-byte (no re-encode) when the shot is
-/// upright, or rotated once at quality 92 when it isn't. Ordinary images are
-/// copied verbatim (keeping their EXIF/ICC). Each output's file time is set to
-/// the capture date so exports sort correctly anywhere. Sequential on purpose:
-/// one reader is the fastest way through a spinning disk.
-#[tauri::command]
-pub async fn export_jpegs(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    dest: String,
-) -> Result<ExportOutcome, String> {
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let mut safe_paths = Vec::with_capacity(paths.len());
-    for p in paths {
-        let src = validate_active_media_file(&root, lib.as_ref(), &p)?;
-        safe_paths.push(src.to_string_lossy().to_string());
-    }
-    let dest_dir = PathBuf::from(&dest);
-    std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let total = safe_paths.len() as u64;
-        let label = format!("Exporting {total} file{}", if total == 1 { "" } else { "s" });
-        emit_activity(&app, "export", &label, 0, total, "running");
-        let mut out = ExportOutcome {
-            exported: 0,
-            copied: 0,
-            skipped: 0,
-            failed: Vec::new(),
-            errors: Vec::new(),
-            dest: dest_dir.to_string_lossy().to_string(),
-        };
-        for (i, p) in safe_paths.iter().enumerate() {
-            let src = Path::new(p);
-            let r = match media::classify(src) {
-                Kind::Raw => export_raw_as_jpeg(src, &dest_dir).map(|_| out.exported += 1),
-                Kind::Image => copy_preserving(src, &dest_dir).map(|_| out.copied += 1),
-                _ => {
-                    out.skipped += 1;
-                    Ok(())
-                }
-            };
-            if let Err(e) = r {
-                out.failed.push(p.clone());
-                out.errors.push(e);
-            }
-            emit_activity(&app, "export", &label, i as u64 + 1, total, "running");
-        }
-        emit_activity(&app, "export", &label, total, total, "done");
-        crate::log::line(&format!(
-            "EXPORT dest={:?} exported={} copied={} skipped={} failed={}",
-            dest_dir.file_name().unwrap_or_default(),
-            out.exported,
-            out.copied,
-            out.skipped,
-            out.failed.len()
-        ));
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Non-colliding `<dest>/<stem>.<ext>` for an export.
-fn export_target(dest: &Path, src: &Path, force_ext: Option<&str>) -> PathBuf {
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "image".into());
-    let ext = force_ext
-        .map(|e| e.to_string())
-        .or_else(|| src.extension().map(|e| e.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "jpg".into());
-    uniquify(dest.join(format!("{stem}.{ext}")))
-}
-
-/// Stamp `out`'s modified time with the shot's capture date (EXIF), falling
-/// back to the source file's own mtime — so exports sort chronologically in
-/// any file manager instead of clumping at "just now".
-fn stamp_capture_time(src: &Path, out: &Path) {
-    let ts = media::capture_date(src).or_else(|| {
-        std::fs::metadata(src)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-    });
-    if let Some(ts) = ts {
-        let _ = filetime::set_file_mtime(out, filetime::FileTime::from_unix_time(ts, 0));
-    }
-}
-
-/// RAW → JPEG: extract the largest embedded JPEG (the camera's processed
-/// full-res preview). Upright shots are written byte-for-byte (zero quality
-/// loss vs. what the camera rendered); rotated shots are decoded, oriented and
-/// re-encoded once at quality 92 so they don't come out sideways (the embedded
-/// preview carries no orientation tag of its own).
-fn export_raw_as_jpeg(src: &Path, dest: &Path) -> Result<(), String> {
-    let jpg = crate::raw::read_preview(src, u32::MAX)?;
-    // Sanity: a real preview, not a postage-stamp thumbnail.
-    let (w, h) =
-        image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
-            .into_dimensions()
-            .map_err(|e| format!("embedded preview unreadable: {e}"))?;
-    if w.max(h) < 1024 {
-        return Err(format!(
-            "embedded preview too small ({w}x{h}) — this RAW needs a real converter"
-        ));
-    }
-    let o = media::orientation(src);
-    let out = export_target(dest, src, Some("jpg"));
-    if o == 1 {
-        std::fs::write(&out, &jpg).map_err(|e| e.to_string())?;
-    } else {
-        let img = image::load_from_memory(&jpg).map_err(|e| e.to_string())?;
-        let img = thumbs::apply_orientation(img, o);
-        let icc = media::icc_from_jpeg(&jpg);
-        let f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-            std::io::BufWriter::new(f),
-            92,
-        );
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img.to_rgb8()))
-            .map_err(|e| e.to_string())?;
-        if let Some(icc) = icc {
-            let _ = thumbs::embed_icc(&out, &icc);
-        }
-    }
-    stamp_capture_time(src, &out);
-    Ok(())
-}
-
-/// Plain image export: byte-for-byte copy (keeps EXIF/ICC), capture-dated.
-fn copy_preserving(src: &Path, dest: &Path) -> Result<(), String> {
-    let out = export_target(dest, src, None);
-    std::fs::copy(src, &out).map_err(|e| e.to_string())?;
-    stamp_capture_time(src, &out);
-    Ok(())
-}
-
 /// Absolute paths of every file currently flagged `reject`, across the whole
 /// catalog — the input to the delete sweep.
 #[tauri::command]
@@ -7265,6 +7107,9 @@ fn cache_files_for(cache_dir: &Path, src: &str) -> Vec<PathBuf> {
         if let Some(cp) = thumbs::cache_path(cache_dir, p, max) {
             out.push(cp);
         }
+    }
+    if let Some(d) = crate::developed::of(p) {
+        out.extend(thumbs::TIERS.iter().filter_map(|max| thumbs::developed_path(cache_dir, p, *max, &d)));
     }
     out.extend(thumbs::retired_paths(cache_dir, p));
     out.push(video::poster_path(cache_dir, p));
@@ -7522,6 +7367,7 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
     if !out.trashed.is_empty() {
         write_trash_index(&drive.recycle, &drive.db);
     }
+    crate::library::reread_catalog(app);
     progress.end();
     out
 }
@@ -7719,6 +7565,7 @@ fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
     catalog.remove_trash(&done);
     catalog.removed_restored(&done);
     let _ = catalog.return_trash_marks(&back, undo);
+    crate::library::reread_catalog(app);
     write_trash_index(&recycle, &catalog);
     progress.end();
     RestoreOutcome { restored, failed }

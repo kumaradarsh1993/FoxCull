@@ -161,13 +161,12 @@ stamps the tag's version into **both** `tauri.conf.json` and `Cargo.toml`
 
 ### Second dev machine: the MacBook (macOS, Apple Silicon)
 
-The owner also works on a MacBook that belongs to their sister, so its
-defaults are someone else's:
+The owner also works on a borrowed MacBook, so its defaults are someone
+else's:
 
-- **Git identity:** the Mac's git user is `shivangikumar029`. Commit with
-  `git -c user.name="Kumar Adarsh" -c user.email=kumar.adarsh.cse12@itbhu.ac.in commit …`.
-  Earlier pushed commits carry the other identity; the owner said leave them
-  (don't rewrite history).
+- **Git identity:** set it for this repo before the first commit:
+  `git config user.name "Kumar Adarsh"` and
+  `git config user.email 13621784+kumaradarsh1993@users.noreply.github.com`.
 - **Push through gh** (the stored credential is the other account and 403s):
   `git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin main`
   (same for tags). `gh auth status` must show `kumaradarsh1993`.
@@ -261,9 +260,12 @@ loads, ffmpeg fan-out is throttled (probe queue = 4). The audit
   separately. Windows and
   macOS artifacts must come from the same tagged commit. Release notes are
   user-friendly prose, not commit logs.
-- Commit author must be `kumar.adarsh.cse12@itbhu.ac.in` (the GitHub-linked
-  email). The Windows machine's global git config has it; on the MacBook pass
-  it per commit (see "Second dev machine").
+- Commit author email: `13621784+kumaradarsh1993@users.noreply.github.com` (GitHub's private
+  address, set in this repo's git config). Never a real address: commits here are
+  public.
+- **Nothing personal in this repo**: no real names of family or friends, email
+  addresses, home paths or folder names, in code, docs, commits or release notes.
+  `scripts/check-private.mjs` looks for the usual slips; run it before a push.
 - Tauri security baseline (workspace rule): strict CSP (never `"csp": null`),
   no unscoped `fs:` capabilities, secrets keyring-first (n/a here so far).
 - Icons: the canonical app-icon source is **`assets/icon-fox-1024.png`** (the

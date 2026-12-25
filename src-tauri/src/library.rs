@@ -388,6 +388,12 @@ pub(crate) fn note_trashed(db: &Catalog, rows: &[(String, String, String, i64)])
     db.forget(&rels);
 }
 
+/// After a job that wrote through its own connection: what the open catalog keeps
+/// in memory (Develop settings) is read again.
+pub(crate) fn reread_catalog(app: &AppHandle) {
+    app.state::<Catalog>().lead();
+}
+
 /// Files that left the Trash some other way (emptied in Explorer): their rows
 /// stay on the list, their names are free again.
 pub(crate) fn trash_lost(db: &Catalog, names: &[String]) {

@@ -1,21 +1,32 @@
+mod auto;
 mod beats;
 mod cameras;
 mod cast;
 mod catalog;
 mod clipboard;
+mod color;
 mod commands;
 mod config;
+mod develop;
+mod develop_cmds;
+mod developed;
 mod edit_screens;
+mod exif_write;
 mod exports;
 mod films;
 mod folders;
+mod icc;
 mod library;
 mod library_db;
 mod removed;
 mod log;
+mod looks;
 mod media;
+mod photo;
+mod photo_export;
 mod procs;
 mod raw;
+mod raw_decode;
 mod second_screen;
 mod shapes;
 mod thumbs;
@@ -126,6 +137,7 @@ pub fn run() {
 
             let catalog = Catalog::open(&catalog_path)
                 .map_err(|e| format!("failed to open catalog: {e}"))?;
+            catalog.lead();
             app.manage(catalog);
 
             // Serve cached thumbnails/previews to the webview via the asset
@@ -217,11 +229,21 @@ pub fn run() {
             commands::add_to_event,
             commands::remove_from_event,
             commands::set_event_cover,
-            commands::export_jpegs,
             commands::get_trim,
             commands::set_trim,
             commands::clear_trim,
             commands::trim_video,
+            develop_cmds::develop_get,
+            develop_cmds::develop_set,
+            develop_cmds::develop_auto,
+            develop_cmds::develop_open,
+            develop_cmds::develop_preview,
+            develop_cmds::looks_list,
+            develop_cmds::look_strip,
+            develop_cmds::look_lut,
+            develop_cmds::look_cube,
+            photo_export::export_photos,
+            photo_export::export_photos_estimate,
             commands::get_video_segments,
             commands::set_video_segments,
             commands::video_ranges,
@@ -287,7 +309,6 @@ pub fn run() {
             cast::cast_toggle,
             cast::cast_seek_by,
             raw::raw_embedded_probe,
-            raw::export_raw_jpegs,
         ])
         .build(tauri::generate_context!());
 

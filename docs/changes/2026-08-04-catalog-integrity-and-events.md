@@ -12,7 +12,7 @@ Two owner-requested features, both about making metadata survive the real world.
    path *dragging photos onto a folder in the left pane*, with the ability to
    create subfolders there.
 2. **Events** — a virtual collection that sits at the same level as tags ("Monar
-   trip", "Rashi's birthday"), spans every folder, and renders as a visually
+   trip", "Mum's birthday"), spans every folder, and renders as a visually
    distinct block with cover art the way Google Photos fronts an album, so a long
    recursive feed becomes readable.
 

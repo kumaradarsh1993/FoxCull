@@ -47,6 +47,7 @@ export const GLYPH_ICONS: Record<string, string> = {
   "↩": '<path d="M9 14 4.5 9.5 9 5"/><path d="M4.5 9.5H14a5.5 5.5 0 0 1 0 11h-3"/>',
   "↑": '<path d="M12 19V5.5M6.5 11 12 5.5l5.5 5.5"/>',
   "↓": '<path d="M12 5v13.5M6.5 13l5.5 5.5 5.5-5.5"/>',
+  "≡": '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/>',
   "◐": '<circle cx="12" cy="12" r="7.5"/><path d="M12 4.5a7.5 7.5 0 0 1 0 15z" fill="currentColor"/>',
   "⌗": '<path d="M7 3v14h14M3 7h14v14"/>',
   "♪": '<path d="M11 5 6.5 9H3v6h3.5L11 19z"/><path d="M15 9a4 4 0 0 1 0 6"/>',
