@@ -756,6 +756,7 @@ pub fn set_library_root(
     *state.root.lock() = Some(drive.clone());
     crate::developed::set_root(&drive);
     let _ = app.asset_protocol_scope().allow_directory(&drive, true);
+    crate::faces::cmds::drive_opened(&drive, &lib.dir);
     // Files deleted earlier whose bytes weren't read before the app closed. Not
     // now: the folder being opened comes first.
     crate::library::read_removed_soon(&app, 20);
@@ -1291,7 +1292,7 @@ mod scan_filter_tests {
 /// `true` to abandon the walk. It carries both jobs deliberately: a folder
 /// switch must abandon an in-flight walk instead of racing it, and a drive-root
 /// walk that runs for minutes must report progress or it looks like a hang.
-fn collect_cancellable(
+pub(crate) fn collect_cancellable(
     dir: &Path,
     recursive: bool,
     out: &mut Vec<(PathBuf, i64, u64)>,
@@ -1644,6 +1645,7 @@ pub async fn list_folder_media(
     // One query for the whole subtree, then attach.
     let rels: Vec<String> = dirs.iter().map(|d| rel_of(&root, d)).collect();
     let prefix = crate::folders::common(&rels);
+    crate::faces::cmds::listed(&prefix, recursive && dirs.len() == 1, &items);
     let decisions = catalog.get_under(&prefix);
     let map: HashMap<&str, _> = decisions.iter().map(|d| (d.rel.as_str(), d)).collect();
     let apart = catalog.apart_all();
@@ -6561,9 +6563,13 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
     }
     if !plan.cross_drive {
         let res = if plan.copy_mode { catalog.copy_media_entries(pairs) } else { catalog.move_media_entries(pairs) };
+        if !plan.copy_mode {
+            crate::faces::cmds::moved(pairs);
+        }
         return res.map_err(|e| e.to_string());
     }
     let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
+    crate::faces::cmds::carried(&resolve_library(data_root, &plan.dest_root).dir, &plan.dest_root, pairs);
     let metas = catalog.export_entries(&froms);
     let dest_lib = resolve_library(data_root, &plan.dest_root);
     let _ = std::fs::create_dir_all(&dest_lib.dir);
@@ -6573,6 +6579,7 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
         .map_err(|e| e.to_string())?;
     if !plan.copy_mode {
         catalog.forget(&froms);
+        crate::faces::cmds::forgotten(&froms);
         catalog.clear_counts();
     }
     Ok(())
@@ -6884,6 +6891,7 @@ pub async fn catalog_scan(
             catalog
                 .move_media_entries(&relinked)
                 .map_err(|e| format!("relink failed: {e}"))?;
+            crate::faces::cmds::moved(&relinked);
             crate::films::moved(&app, abs_pairs(&root, &relinked));
             let resolved: HashSet<String> = relinked.iter().map(|(f, _)| f.clone()).collect();
             missing.retain(|m| !resolved.contains(m));
@@ -6947,6 +6955,7 @@ pub fn relink_missing(
     catalog
         .move_media_entries(&[(rel.clone(), to.clone())])
         .map_err(|e| format!("relink failed: {e}"))?;
+    crate::faces::cmds::moved(&[(rel.clone(), to.clone())]);
     crate::films::moved(&app, abs_pairs(&root, &[(rel, to.clone())]));
     Ok(to)
 }
@@ -7002,6 +7011,7 @@ pub fn relink_folder(
         catalog
             .move_media_entries(&pairs)
             .map_err(|e| format!("relink failed: {e}"))?;
+        crate::faces::cmds::moved(&pairs);
         crate::films::moved(&app, abs_pairs(&root, &pairs));
     }
     crate::log::line(&format!(
@@ -7020,6 +7030,7 @@ pub fn relink_folder(
 #[tauri::command]
 pub fn forget_missing(catalog: State<'_, Catalog>, rels: Vec<String>) -> usize {
     catalog.forget(&rels);
+    crate::faces::cmds::forgotten(&rels);
     rels.len()
 }
 
@@ -7362,7 +7373,8 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
             });
             trash::delete(&src).map_err(|e| e.to_string()).map(|_| {
                 let _ = drive.db.add_removed(&[row]);
-                drive.db.forget(&[rel]);
+                drive.db.forget(&[rel.clone()]);
+                crate::faces::cmds::forgotten(&[rel]);
             })
         };
         match result {

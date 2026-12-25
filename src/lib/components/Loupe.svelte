@@ -36,6 +36,7 @@
     type MarkState,
   } from "$lib/segments";
   import type { OriginInfo } from "$lib/origins.svelte";
+  import PeopleHere from "./people/PeopleHere.svelte";
 
   let {
     item,
@@ -1213,6 +1214,9 @@
    *  the reports instead of jumping (30 px at a time on a short clip in 4K). */
   let gliding = $derived(!displayPaused && !casting && !scrubbing && !glimpsing);
   let pct = (s: number) => (dur > 0 ? (s / dur) * 100 : 0);
+  /** The face pointed at in the info panel, in parts of the picture. */
+  let faceBox = $state<{ x: number; y: number; w: number; h: number } | null>(null);
+  let shape = $state<[number, number]>([0, 0]);
   let infoRows = $derived.by(() => {
     if (!item) return [];
     const rows = [
@@ -1528,7 +1532,11 @@
         <img class="layer ph" src={lowSrc} alt="" draggable="false" />
       {/if}
       {#if curSrc}
-        <img class="layer hi" src={curSrc} alt={item.name} draggable="false" />
+        <img class="layer hi" src={curSrc} alt={item.name} draggable="false" onload={(e) => { const i = e.currentTarget as HTMLImageElement; shape = [i.naturalWidth, i.naturalHeight]; }} />
+      {/if}
+      {#if infoVisible && faceBox && shape[0]}
+        <!-- Lies on the picture exactly: "meet" is object-fit: contain. -->
+        <svg class="layer faceBox" viewBox="0 0 {shape[0]} {shape[1]}" aria-hidden="true"><rect x={faceBox.x * shape[0]} y={faceBox.y * shape[1]} width={faceBox.w * shape[0]} height={faceBox.h * shape[1]} rx={faceBox.w * shape[0] * 0.08} /></svg>
       {/if}
     </div>
   {/if}
@@ -1542,6 +1550,7 @@
         {@const other = origin.other}
         <button onclick={() => onshow?.(other.path)}>{other.label}</button>
       {/if}
+      {#if item.rel}<PeopleHere rel={item.rel} onbox={(b) => (faceBox = b)} />{/if}
     </div>
   {/if}
 </div>
@@ -2099,6 +2108,8 @@
     pointer-events: none;
     overflow-wrap: anywhere;
   }
+  .faceBox { pointer-events: none; }
+  .faceBox rect { fill: none; stroke: #fff; stroke-width: 2.5; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.8)); }
   .infoOverlay button {
     margin-top: 8px;
     padding: 5px 12px;

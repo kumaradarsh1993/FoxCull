@@ -93,6 +93,8 @@ struct Entry {
     partial: Option<PathBuf>,
     /// Part of the running merge (the one Pause applies to).
     merge: bool,
+    /// Only reading (Faces looking at a video): no reason to ask before quitting.
+    quiet: bool,
     /// Suspended by us. Tracked so Pause/Resume stay idempotent: Windows
     /// counts suspensions, so two suspends would need two resumes.
     suspended: bool,
@@ -107,9 +109,19 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// Track a running ffmpeg. Hand the returned token back to `unregister`
 /// before the `Child` is dropped (on Windows its handle dies with it).
 pub fn register(child: &Child, partial: Option<&Path>, merge: bool) -> u64 {
+    add(child, partial, merge, false)
+}
+
+/// Track an ffmpeg that only reads: killed on quit like the rest, but it doesn't
+/// count as work in progress.
+pub fn register_quiet(child: &Child) -> u64 {
+    add(child, None, false, true)
+}
+
+fn add(child: &Child, partial: Option<&Path>, merge: bool, quiet: bool) -> u64 {
     let id = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let mut map = RUNNING.lock();
-    let mut e = Entry { proc: Proc::of(child), partial: partial.map(Path::to_path_buf), merge, suspended: false };
+    let mut e = Entry { proc: Proc::of(child), partial: partial.map(Path::to_path_buf), merge, quiet, suspended: false };
     // Started while the merge is paused (the next clip of a conversion):
     // hold it until Resume.
     if merge && MERGE_PAUSED.load(Ordering::SeqCst) {
@@ -171,7 +183,7 @@ pub fn scratch_remove(p: &Path) {
 
 /// Anything still running or half-written (asked before quitting).
 pub fn busy() -> bool {
-    !RUNNING.lock().is_empty() || !SCRATCH.lock().is_empty()
+    RUNNING.lock().values().any(|e| !e.quiet) || !SCRATCH.lock().is_empty()
 }
 
 /// Quitting: stop every child and remove what it was writing.
