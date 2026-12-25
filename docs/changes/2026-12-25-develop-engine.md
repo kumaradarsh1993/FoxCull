@@ -31,5 +31,27 @@ place written into it (the old one carried none of that) and any Develop setting
 - *The release build unwinds instead of aborting on a panic*: the RAW library panics on some
   damaged files, and one of those must not end an export of five hundred.
 
-**Not done:** the panel; the Edit window still has its own older looks (mapping in the design
+**Added later the same day**
+
+- *A slider on the move gets half-size pictures* (`draft`), and the sharp one 0.14 s after it
+  stops. On a 4K screen the full picture took too long to keep up with the hand.
+- *Turn, straighten and crop*, in the panel's "Crop" group: a box on the photo with corners
+  and sides to drag, six shapes, quarter turns, and a tilt of up to 15 degrees. It is part of
+  the photo's settings, so tiles, the second screen and the export show the same frame.
+  Shift+C opens it, Enter closes it. Copying settings leaves the crop out unless "Copy with
+  crop" is used, because a crop belongs to its photo.
+
+- **Fixed: leafing with the panel open could hang the picture for minutes** (in nightlies 30
+  and 31). Holding an arrow key asked for every photo passed by, and each RAW is read with
+  every core, so dozens were read at once: one took up to 137 s, and memory went with them.
+  Now two are read at a time, photos passed by are never started, and one that is overtaken
+  while it waits is dropped. A second cause showed up while proving it: a core that waited
+  for its part of a photo picked up the next set of look thumbnails instead, and only came
+  back when the leafing stopped (8-10 s). Those sets are now made one at a time.
+- *Fixed:* a square crop could come out one pixel off square.
+- *The looks on videos are prepared, not built in*: how a video's colours have to be brought to
+  the table and back, for the export and for a WebGL preview, tested on five real clips
+  (design document, section 7).
+
+**Not done:** the Edit window still has its own older looks (mapping in the design
 document); Nikon's "high efficiency" RAWs can't be read and use the camera's JPEG.

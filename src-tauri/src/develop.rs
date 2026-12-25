@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::color::{self, Curve};
+use crate::frame::Frame;
 use crate::looks::{self, Look};
 
 /// Every setting of one photo. All zero (and no look) means "as it came".
@@ -56,6 +57,10 @@ pub struct Develop {
     /// saying so on screen: it changes nothing about the picture.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// Turned, straightened and cropped. The engine itself never looks at it: the
+    /// picture it gets has been through [`Frame::of`] already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Frame>,
 }
 
 pub const VERSION: u32 = 1;
@@ -83,6 +88,7 @@ impl Default for Develop {
             noise: 0.0,
             grain: 0.0,
             auto: false,
+            frame: None,
         }
     }
 }
@@ -109,6 +115,7 @@ impl Develop {
         if self.look.is_none() {
             self.amount = 1.0;
         }
+        self.frame = self.frame.map(Frame::clean).filter(|f| !f.is_whole());
         self
     }
 
@@ -116,8 +123,18 @@ impl Develop {
         self.look.as_deref().filter(|_| self.amount > 0.0).and_then(looks::find)
     }
 
+    /// The frame, if there is anything to cut or turn.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref().filter(|f| !f.is_whole())
+    }
+
     /// Nothing to do: the photo is shown and exported exactly as it is.
     pub fn is_neutral(&self) -> bool {
+        self.frame().is_none() && self.is_plain()
+    }
+
+    /// Light, colour and detail are as they came; only the frame may differ.
+    fn is_plain(&self) -> bool {
         self.active_look().is_none()
             && [
                 self.exposure, self.contrast, self.highlights, self.shadows, self.whites, self.blacks, self.temp, self.tint,
@@ -131,7 +148,8 @@ impl Develop {
     /// it must not depend on the platform or the compiler (FNV-1a over the
     /// settings as text).
     pub fn key(&self) -> u64 {
-        let text = serde_json::to_string(&Self { auto: false, ..self.clone() }).unwrap_or_default();
+        let frame = self.frame().map(|f| Frame { ratio: None, ..f.clone() });
+        let text = serde_json::to_string(&Self { auto: false, frame, ..self.clone() }).unwrap_or_default();
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
     }
 }
@@ -787,11 +805,7 @@ pub fn render_quiet(p: &Picture, d: &Develop, out: Channels, crisp: f32) -> Vec<
     let n = out as usize;
     let mut buf = vec![255u8; p.w * p.h * n];
     let sharp = Sharpen::new(p, d, crisp);
-    let only_as_is = d.is_neutral() || {
-        let mut rest = d.clone();
-        rest.noise = 0.0;
-        rest.is_neutral()
-    };
+    let only_as_is = d.is_plain() || Develop { noise: 0.0, ..d.clone() }.is_plain();
     if only_as_is && p.rendering.is_none() && sharp.is_none() {
         // Nothing to work out: the very same values, not even dithered.
         let table: Vec<u8> = (0..=u16::MAX).map(|v| (color::encode(light(v)).min(1.0) * 255.0 + 0.5) as u8).collect();
