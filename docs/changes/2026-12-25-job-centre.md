@@ -18,6 +18,8 @@ intuitive, more robust". The audit and how it works now: `docs/design/activity.m
 | The computer could fall asleep during a long merge | Not while a job he started runs. Not for housekeeping, not while paused |
 | Long jobs showed no time left | They do: the progress is exact now, not whole percents |
 | Marks kept on this computer, for a drive that couldn't be written to and had no catalog, stayed there for good | They go to the drive once it takes marks, and a message says so. Files that may be others of the same name are asked about: "Are these the same files?" |
+| An edit, a crop, an in or out point, a stack taken apart or an event's cover that couldn't be saved: gone, or an error in a corner | The same as a mark: tried again, then taken back, and the line says what and why, with Try again |
+| A clip whose in and out points couldn't be read showed none, and the next one set wrote over the real ones | It says so, and doesn't save |
 | Progress only inside the window | Also on the button on the taskbar |
 
 ## Messages
@@ -58,6 +60,7 @@ be deleted (one of the two now, and it stays).
 | `src-tauri/src/procs.rs` | logic | Pause and Stop per job, whether an ffmpeg does anything at all |
 | `src-tauri/src/library.rs` | logic | `Progress` with Stop, Pause, parts and an end that says what came of it |
 | `src-tauri/src/commands.rs`, `photo_export.rs`, `video.rs` | logic, texts | Stop where it was missing; a batch ends at a fault of the drive; exact progress; the last merge again |
+| `src/lib/saves.svelte.ts`, `develop-session.svelte.ts`, `Loupe.svelte`, `stack-view.svelte.ts` | logic | Every kind of change through one queue; what can't be saved goes back |
 | `src/lib/activity.svelte.ts`, `ActivityBar.svelte` | logic, look | Standing still, read or not, Try again, the four parts of the list |
 | `src/routes/+page.svelte` | logic, texts | The three ways to close; moves that ended at a drive; the messages above |
 
@@ -69,6 +72,8 @@ be deleted (one of the two now, and it stays).
 - **Between two files, ask `progress.stopped()`**: it also waits there while the job is paused.
 - **Is it this file or its drive?** `jobs::drive_fault` decides, and a batch ends there. Files it never reached are
   reported as not done.
+- **Everything he does goes through `saves`**, edits and cuts too: `saves.put(kind, …)`, and `saves.on(kind, …)` says how
+  it goes back on screen. A list that couldn't be read is not an empty list: don't save over it.
 - **A drive letter is not a drive.** Cameras use the same names again and again, so marks kept here go only to files
   whose size and time are as they were when they were marked. The drive's own marks always win, and the catalog as it
   was stays on this computer (`kept-<time>.sqlite`).

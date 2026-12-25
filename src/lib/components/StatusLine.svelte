@@ -3,7 +3,7 @@
   // know about: a drive that can't be written to, marks that couldn't be saved,
   // a folder that couldn't be opened. Nothing here goes away by itself while it
   // is still true, and never more than one line: the most pressing one.
-  import { saves } from "$lib/saves.svelte";
+  import { saves, type Kind } from "$lib/saves.svelte";
   import { driveWatch } from "$lib/drive-watch.svelte";
   import type { LibraryInfo } from "$lib/types";
   import { api } from "$lib/api";
@@ -29,6 +29,14 @@
   } = $props();
 
   let lost = $derived(saves.trouble);
+  function unsaved(what: Kind, n: number): string {
+    const many = n.toLocaleString();
+    if (what === "cover") return "The cover wasn't saved and was";
+    if (what === "cuts") return `The in and out points of ${n === 1 ? "1 clip" : `${many} clips`} weren't saved and were`;
+    const [one, more] = { marks: ["mark on 1 file", "marks on # files"], edits: ["edit of 1 photo", "edits of # photos"], stacks: ["change to 1 stacked file", "change to # stacked files"], changes: ["changes to 1 file", "changes to # files"] }[what];
+    const plural = what === "changes" || (n > 1 && what !== "stacks");
+    return `The ${n === 1 ? one : more.replace("#", many)} ${plural ? "weren't" : "wasn't"} saved and ${plural ? "were" : "was"}`;
+  }
 
   // Marks kept on this computer for a drive that takes them now. "Leave them" is
   // remembered per drive, until there are others.
@@ -56,8 +64,8 @@
   let text = $derived.by(() => {
     if (driveWatch.gone) return `${drive} isn't connected any more. Plug it in again to go on.`;
     if (failed) return `${drive} couldn't be opened: ${failed}.`;
-    if (lost?.trying) return "Saving the marks again…";
-    if (lost) return `${lost.files === 1 ? "The mark on 1 file wasn't" : `The marks on ${lost.files.toLocaleString()} files weren't`} saved and ${lost.files === 1 ? "was" : "were"} taken back: ${lost.why}.`;
+    if (lost?.trying) return "Saving again…";
+    if (lost) return `${unsaved(lost.what, lost.files)} taken back: ${lost.why}.`;
     if (driveWatch.full) return `${drive} is full. Make some room: marks and edits can't be saved without it.`;
     if (info?.marks === "none") return `${drive} can't be written to: you can look, but marks won't be saved.`;
     // (On the computer's own disk marks are always kept elsewhere: nothing to say.)

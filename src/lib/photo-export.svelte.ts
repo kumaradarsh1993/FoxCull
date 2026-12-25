@@ -2,6 +2,7 @@
 // components/develop/ExportSheet.svelte; the work is `export_photos` (Rust), which
 // never overwrites, never deletes, and counts a JPEG only once it was opened again.
 import { api } from "./api";
+import { saves } from "./saves.svelte";
 import { activity } from "./activity.svelte";
 import { develop } from "./develop-session.svelte";
 import type { MediaItem, PhotoExportOptions, PhotosExported } from "./types";
@@ -86,11 +87,12 @@ class PhotoExport {
         const doubtful = new Set(r.fromPreview.map((f) => f.path));
         const kinds = new Map(photos.map((i) => [i.path, i]));
         const good = r.made.filter((m) => kinds.get(m.from)?.kind === "raw" && !doubtful.has(m.from));
-        rejected.push(...good.map((m) => m.from));
-        if (rejected.length) await api.setFlagMany(rejected, "reject");
+        const raws = good.map((m) => m.from);
+        const were = raws.map((p) => kinds.get(p)?.flag ?? null);
+        if (await saves.put("flag", raws, raws.map(() => "reject"), were, (all) => api.setFlagMany(all, "reject"))) rejected.push(...raws);
         // A RAW that was rejected before hands its mark to the JPEG: not wanted here.
         const heirs = good.filter((m) => kinds.get(m.from)?.flag === "reject").map((m) => m.to);
-        if (heirs.length) await api.setFlagMany(heirs, null);
+        await saves.put("flag", heirs, heirs.map(() => null), heirs.map(() => "reject"), (all) => api.setFlagMany(all, null));
       }
       const folder = r.made.length && options.place !== "beside" ? r.made[0].to.replace(/[\\/][^\\/]*$/, "") : null;
       const o: Outcome = { ...r, asked: photos.length, rejected, folder };

@@ -52,4 +52,19 @@ const make = () => {
   const { s, items, rate } = make(); db.down = true; await rate("a", 5); db.down = false; s.root = () => "F:\\"; const n = db.tries; await s.tryAgain();
   eq([db.tries, s.trouble.why, items.a.rating], [n, "open a folder on drive E: first", 0], "other drive"); s.forget(); eq(s.trouble, null, "left");
 }
+{ // other kinds of change: they go back their own way, and Try again brings them
+  const { s, rate } = make(); const on = { a: { exposure: 1 } }; const backs = [];
+  s.on("develop", (to) => to.forEach((t) => (on[t.path] = t.value))); s.tookBack = (to) => backs.push(to.length);
+  const edit = (p, d) => { const was = on[p] ?? null; on[p] = d; return s.put("develop", [p], [d], [was], async (all) => { if (db.down) throw "locked"; for (const x of all) db.v[`edit ${x}`] = d; }); };
+  db.down = true;
+  eq([await edit("a", { exposure: 2 }), on.a, s.trouble.what, backs], [false, { exposure: 1 }, "edits", [1]], "an edit taken back");
+  await rate("b", 4); eq([s.trouble.what, s.trouble.files], ["changes", 2], "an edit and a mark");
+  db.down = false; await s.tryAgain();
+  eq([on.a, db.v["edit a"], db.v.b, s.trouble, backs.length], [{ exposure: 2 }, { exposure: 2 }, 4, null, 2], "both saved after Try again");
+}
+{ // a drive that takes nothing: back at once, no waiting, no second line
+  const { s } = make(); const on = { a: [1] }; s.blocked = () => true; const t0 = Date.now();
+  s.on("segments", (to) => to.forEach((t) => (on[t.path] = t.value))); on.a = [1, 2];
+  eq([await s.put("segments", ["a"], [[1, 2]], [[1]], async () => db.tries++), on.a, db.tries, s.trouble, Date.now() - t0 < 100], [false, [1], 0, null, true], "blocked");
+}
 console.log(ok, "checks passed");

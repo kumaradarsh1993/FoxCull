@@ -60,7 +60,7 @@
   import DevelopMenu from "$lib/components/develop/DevelopMenu.svelte";
   import ExportSheet from "$lib/components/develop/ExportSheet.svelte";
   import { photoExport, type Outcome } from "$lib/photo-export.svelte";
-  import { saves, type Field, type Marked } from "$lib/saves.svelte";
+  import { saves, type Mark, type Marked } from "$lib/saves.svelte";
   import StatusLine from "$lib/components/StatusLine.svelte";
   import { closeLater } from "$lib/close-later.svelte";
   import { driveWatch } from "$lib/drive-watch.svelte";
@@ -2165,12 +2165,7 @@
     showUndoToast(`Kept ${it.name}, rejected ${rest.size}`);
   }
   async function setApart(path: string, apart: boolean) {
-    try {
-      await stacks.setApart(path, apart);
-      showUndoToast(apart ? "Taken apart for good. Right-click one of them to stack them again" : "They stack again");
-    } catch (e) {
-      openAsk({ title: "That couldn't be saved", body: String(e) });
-    }
+    if (await stacks.setApart(path, apart)) showUndoToast(apart ? "Taken apart for good. Right-click one of them to stack them again" : "They stack again");
   }
   function stackMenu(ctx: MediaItem): MenuEntry[] {
     const s = inStack(ctx);
@@ -2441,11 +2436,18 @@
   }
   /** Save what was just changed on `ts`. One that can't be saved is taken back
    *  on screen, and a line says so (saves.svelte.ts). */
-  function save(field: Field, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
+  function save(field: Mark, ts: Marked[], before: { path: string; [k: string]: unknown }[], run: (paths: string[]) => Promise<unknown>): Promise<boolean> {
     const was = new Map(before.map((s) => [s.path, s[field]]));
-    return saves.add(field, ts, ts.map((i) => was.get(i.path) as MediaItem[Field]), run);
+    return saves.add(field, ts, ts.map((i) => was.get(i.path) as MediaItem[Mark]), run);
   }
   saves.root = () => libInfo?.root ?? "";
+  saves.blocked = noMarks;
+  saves.tookBack = (to) => {
+    // Edits that didn't come about are no steps to take back either.
+    const back = new Map(to.filter((s) => s.field === "develop").map((s) => [s.path, JSON.stringify(s.value ?? null)]));
+    const lost = (e: UndoEntry) => e.kind === "develop" && Object.entries(e.after).some(([p, d]) => back.has(p) && back.get(p) !== JSON.stringify(d ?? null));
+    while (undoStack.length && lost(undoStack[undoStack.length - 1])) undoStack = undoStack.slice(0, -1);
+  };
   saves.show = (to) => {
     const byPath = itemsByPath(to.map((s) => s.path));
     for (const s of to) {
@@ -2533,14 +2535,14 @@
     let away: string | null = null;
     // Saved together per value, like the marks themselves: one write for a
     // whole selection, not one per file.
-    const writes = new Map<string, { field: Field; its: Marked[]; was: MediaItem[Field][]; save: (paths: string[]) => Promise<unknown> }>();
+    const writes = new Map<string, { field: Mark; its: Marked[]; was: MediaItem[Mark][]; save: (paths: string[]) => Promise<unknown> }>();
     // Called before the change, for what it was.
-    const write = (field: Field, to: unknown, it: MarkSnap, save: (paths: string[]) => Promise<unknown>) => {
+    const write = (field: Mark, to: unknown, it: MarkSnap, save: (paths: string[]) => Promise<unknown>) => {
       const key = `${field} ${to}`;
       const w = writes.get(key) ?? { field, its: [], was: [], save };
       writes.set(key, w);
       w.its.push(it);
-      w.was.push((it as Marked)[field] as MediaItem[Field]);
+      w.was.push((it as Marked)[field] as MediaItem[Mark]);
     };
     for (const [n, s] of snaps.entries()) {
       let it: MarkSnap | undefined = byPath.get(s.path);
@@ -2914,13 +2916,11 @@
   /** Make the active item the face of one of its events. */
   async function setEventCoverFromActive(ev: EventInfo) {
     if (!active) return;
-    try {
-      await api.setEventCover(ev.id, active.path);
-    } catch (e) {
-      openAsk({ title: "The cover wasn't saved", body: String(e) });
-      return;
-    }
-    await refreshEvents();
+    const path = active.path;
+    await saves.put("cover", [`event ${ev.id}`], [path], [ev.cover_rel], async () => {
+      await api.setEventCover(ev.id, path);
+      void refreshEvents();
+    });
   }
 
   function renameEventPrompt(ev: EventInfo) {
