@@ -1,16 +1,24 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Open several folders as one list
+## Edit keeps your films, and takes clips the way you'd expect
 
-**Ctrl+click** a folder in the sidebar to show it together with the one that's open, and Ctrl+click it
-again to leave it out. **Shift+click** takes every folder in between. On a Mac, use ⌘ instead of Ctrl.
+**Your work saves itself.** Every film is kept as you go, even if FoxCull or the computer closes in the
+middle. Edit now opens with a list of your films, where you can rename, duplicate or delete them. The film
+you had open in the last version comes along.
 
-Everything treats them as one list: filters, picks, events, moving, exporting and the second screen.
-"Delete rejected" covers exactly the folders you see. A button in the toolbar shows how many are open,
-and the same folders come back when you start FoxCull again.
+**Copy and paste.** Press Ctrl+C on clips in the library or in Explorer, click a spot on the timeline, and
+press Ctrl+V.
 
-Try it with a phone's folder and Google's copies of the same year: Filters → Google copies →
-"Only those with their original here" shows the duplicates that are safest to delete.
+**One key from the library.** Select videos and press E to add them to the open film. You stay in the
+library and can keep choosing. Shift+E starts a new film. Files already in the film get a small mark.
 
-Folders from two different drives can't be open together, because each drive keeps its own ratings.
+**Ctrl+Tab** goes back and forth between the library and Edit. With two screens, Edit opens on the larger
+one and the library stays on the other.
+
+**Exports take turns.** Start several and they run one after another, each with its own Stop, even with
+Edit closed. If something goes wrong, like a full drive, FoxCull says so in plain words. An unfinished film
+never looks like a finished one.
+
+Photos can't be added to a film yet. That comes next. If a clip says "File not found", use "Find it" on
+the clip to point to the file.

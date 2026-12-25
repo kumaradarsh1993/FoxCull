@@ -1,5 +1,15 @@
 # Agent Handover: FoxCull
 
+## 2026-12-25 (morning) — films, copy and paste, an export queue (nightly.29)
+
+Ledger: `docs/changes/2026-12-25-films-and-export-queue.md`.
+
+- A film is a JSON file in the app's data folder, saved after every change. `edit_export` returns
+  an id at once; the result comes as the event `export-ended`.
+- **Never open another drive's catalog in place, not even read-only**: SQLite leaves `-wal` and
+  `-shm` files there. Copy it to a temporary folder and open the copy.
+- Next on `wip/edit`: photos as clips, films of 60 clips, both screen sizes.
+
 ## 2026-12-25 (morning) — several folders at once (nightly.28)
 
 Ledger: `docs/changes/2026-12-25-several-folders.md`. `openDirs` beside `currentDir` in
