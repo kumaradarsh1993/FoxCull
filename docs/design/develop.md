@@ -60,6 +60,9 @@ interface Develop {            // every field optional; a missing one does nothi
   contrast?, highlights?, shadows?, whites?, blacks?,
   temp?, tint?, vibrance?, saturation?, clarity?, dehaze?, vignette?: number;  // -100..100
   sharpen?, noise?, grain?: number;                                            // 0..100
+  auto?: boolean;              // set by developAuto. For the screen only: it changes no pixel,
+                               // doesn't count as a setting, and isn't part of the cache name.
+                               // Send it back without it once a light or colour slider moves
 }
 ```
 

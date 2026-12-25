@@ -90,7 +90,7 @@ export function developHandlers(
       const label = `Auto for ${n} photo${n === 1 ? "" : "s"}`;
       const ok = await job(a.job, n, 300 + n * 200, { label });
       const done = ok ? n : Math.floor(n / 2);
-      for (const p of a.paths.slice(0, done)) set([p], { ...saved.get(p), exposure: ((seed(p) % 9) - 3) / 8, shadows: 18, highlights: -22, vibrance: 14 });
+      for (const p of a.paths.slice(0, done)) set([p], { ...saved.get(p), exposure: ((seed(p) % 9) - 3) / 8, shadows: 18, highlights: -22, vibrance: 14, auto: true });
       await finish(a.job, label, done, n, ok ? "done" : "cancelled");
       return { done, failed: [], cancelled: !ok };
     },

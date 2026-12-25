@@ -236,6 +236,9 @@ export interface Develop {
   sharpen?: number;
   noise?: number;
   grain?: number;
+  /** Auto chose the light and colour. Send it back without this once a light or
+   *  colour slider moves; it changes nothing about the picture. */
+  auto?: boolean;
 }
 
 /** A photo that could not be done, and why (a sentence to show). */
