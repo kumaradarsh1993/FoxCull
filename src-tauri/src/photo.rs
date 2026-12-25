@@ -47,7 +47,7 @@ fn from_image(path: &Path, kind: Kind, size: Size) -> Result<Opened, String> {
     if let Some((w, h)) = full {
         picture.full_edge = picture.full_edge.max(w.max(h) as usize);
     }
-    Ok(Opened { picture, note: None, match_error: None })
+    Ok(Opened { picture, note: None, match_error: None, took: String::new() })
 }
 
 /// HEIC goes through the bundled ffmpeg, which wants a file to write to.

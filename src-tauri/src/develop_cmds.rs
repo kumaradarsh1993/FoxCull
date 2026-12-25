@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::Serialize;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::catalog::Catalog;
 use crate::commands::{emit_job, job_finished, job_token, rel_of, Activity, AppState};
@@ -200,7 +200,18 @@ fn source(path: &Path, edge: u32) -> Result<(Arc<Source>, Arc<Opened>), String> 
     let opened = match &*slot {
         Some(o) => o.clone(),
         None => {
+            let t = std::time::Instant::now();
             let o = Arc::new(photo::open(path, size).inspect_err(|e| crate::log::line(&format!("DEVELOP-FAIL {path:?}: {e}")))?);
+            crate::log::line(&format!(
+                "DEVELOP-OPEN {} {}x{} in {}ms {}match={:.2} {}",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                o.picture.w,
+                o.picture.h,
+                t.elapsed().as_millis(),
+                o.took,
+                o.match_error.unwrap_or(f32::NAN),
+                o.note.as_deref().unwrap_or_default()
+            ));
             *slot = Some(o.clone());
             o
         }
@@ -335,9 +346,14 @@ pub async fn look_strip(path: String, edge: u32, develop: Option<Develop>) -> Re
 }
 
 /// The colour part of `develop` as a table for video: 33 x 33 x 33 RGBA, red
-/// fastest, then green, then blue (143,748 bytes). For ffmpeg use
-/// `develop::cube`, which gives the same table as a `.cube` file.
+/// fastest, then green, then blue (143,748 bytes).
 #[tauri::command]
 pub async fn look_lut(develop: Develop) -> Result<Response, String> {
     tauri::async_runtime::spawn_blocking(move || Response::new(develop::lut_rgba(&develop.clean()))).await.map_err(|e| e.to_string())
+}
+
+/// The same table as the text of a `.cube` file, for ffmpeg's `lut3d`.
+#[tauri::command]
+pub async fn look_cube(develop: Develop) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || develop::cube(&develop.clean())).await.map_err(|e| e.to_string())
 }

@@ -14,15 +14,6 @@ use crate::color::{self, Curve};
 /// The eight hues a look can address, as OKLCh degrees: red, orange, yellow,
 /// green, teal, blue, violet, pink. Colours between two get some of each.
 const HUES: [f32; 8] = [28.0, 58.0, 105.0, 142.0, 195.0, 254.0, 305.0, 350.0];
-const RED: usize = 0;
-const ORANGE: usize = 1;
-const YELLOW: usize = 2;
-const GREEN: usize = 3;
-const TEAL: usize = 4;
-const BLUE: usize = 5;
-const VIOLET: usize = 6;
-const PINK: usize = 7;
-
 /// What happens to one hue: turned by degrees (up is towards the next hue in the
 /// list), times this strong, this much lighter.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +78,8 @@ const BASE: Look = Look {
     mono: false,
 };
 
+/// The groups, in the order they are shown.
+#[cfg(test)]
 pub const GROUPS: [&str; 5] = ["Natural", "Film", "Cinema", "Social", "Black & white"];
 
 pub static LOOKS: &[Look] = &[
@@ -383,7 +376,7 @@ pub static LOOKS: &[Look] = &[
         shadows: Tint(262.0, 0.042),
         mids: Tint(255.0, 0.022),
         highlights: Tint(62.0, 0.012),
-        skin: 0.74,
+        skin: 0.86,
         ..BASE
     },
     Look {
@@ -657,7 +650,6 @@ mod tests {
         // Reading order on screen: the groups in their order, each in one piece.
         let order: Vec<usize> = LOOKS.iter().map(|l| GROUPS.iter().position(|g| *g == l.group).unwrap()).collect();
         assert!(order.windows(2).all(|w| w[0] <= w[1]));
-        let _ = (RED, ORANGE, YELLOW, GREEN, TEAL, BLUE, VIOLET, PINK);
     }
 
     /// Brighter in stays brighter out, and neighbours stay neighbours: what

@@ -38,6 +38,8 @@ pub struct Opened {
     pub note: Option<String>,
     /// How far (CIEDE2000, mean) the untouched render is from the camera's own.
     pub match_error: Option<f32>,
+    /// Where the time went.
+    pub took: String,
 }
 
 /// How large a picture is wanted: its long side.
@@ -77,7 +79,7 @@ pub fn open(path: &Path, size: Size, embedded: impl Fn(&[u8], u32) -> Result<Vec
             let want = edge.map_or(u32::MAX, |e| e as u32);
             let (w, h, rgb) = decode_jpeg(&embedded(&bytes, want)?)?;
             let (rgb, w, h) = if turn > 1 { upright(&rgb, w, h, 3, turn) } else { (rgb, w, h) };
-            Ok(Opened { picture: from_rgb(rgb, w, h, edge, None), note: Some(why), match_error: None })
+            Ok(Opened { picture: from_rgb(rgb, w, h, edge, None), note: Some(why), match_error: None, took: String::new() })
         }
     }
 }
@@ -838,7 +840,7 @@ fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, size: Size, camera: impl FnOnce
     };
     // The curve is steepest in the shadows; in JPEG values the noise is about this.
     rendering.noise = noise * 0.9;
-    clock.tell(&format!("noise {noise:.4} match"));
+    clock.tell("match");
     let edge_full = s.w.max(s.h);
     let quick = match size {
         Size::Full => None,
@@ -863,20 +865,21 @@ fn open_sensor(path: &Path, bytes: Arc<Vec<u8>>, size: Size, camera: impl FnOnce
     let (px, w, h) = if turn > 1 { upright(&px, w, h, 3, turn) } else { (px, w, h) };
     let picture = Picture::new(w, h, px, Some(Arc::new(rendering)), edge_full);
     clock.tell("picture");
-    Ok(Opened { picture, note: None, match_error: error })
+    Ok(Opened { picture, note: None, match_error: error, took: clock.text.into_inner() })
 }
 
-/// Says where the time went, in the lab only.
-struct Clock(std::cell::Cell<std::time::Instant>);
+/// Where the time went, for the log.
+struct Clock {
+    last: std::cell::Cell<std::time::Instant>,
+    text: std::cell::RefCell<String>,
+}
 impl Clock {
     fn new() -> Self {
-        Self(std::cell::Cell::new(std::time::Instant::now()))
+        Self { last: std::cell::Cell::new(std::time::Instant::now()), text: Default::default() }
     }
     fn tell(&self, what: &str) {
-        if cfg!(feature = "lab") && std::env::var_os("CLOCK").is_some() {
-            eprint!("{what} {} ms  ", self.0.get().elapsed().as_millis());
-            self.0.set(std::time::Instant::now());
-        }
+        let now = std::time::Instant::now();
+        *self.text.borrow_mut() += &format!("{what}={}ms ", (now - self.last.replace(now)).as_millis());
     }
 }
 
@@ -994,22 +997,6 @@ fn patches(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpeg) ->
             })
         })
         .collect()
-}
-
-#[cfg(feature = "lab")]
-pub fn lab_patches(path: &Path, embedded: impl Fn(&[u8], u32) -> Result<Vec<u8>, String>) -> Result<Vec<f32>, String> {
-    let bytes = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
-    let j = decode_quarter(&embedded(&bytes, u32::MAX)?).ok_or("jpeg")?;
-    let s = read_sensor(path, bytes)?;
-    let (hw, hh, small) = half(&s);
-    let p = patches(hw, hh, &small, &IDENTITY, &j);
-    let (gw, gh) = fit(hw, hh, (j.0.max(j.1) / 2).min(300));
-    let mut out = vec![gw as f32, gh as f32];
-    out.extend(s.matrix.iter().flatten());
-    out.extend(s.full);
-    out.resize(16, 0.0);
-    p.iter().for_each(|q| out.extend(q.raw.iter().chain(&q.jpg).chain([&q.weight])));
-    Ok(out)
 }
 
 fn match_camera(w: usize, h: usize, px: &[u16], to_srgb: &[[f32; 3]; 3], j: &Jpeg) -> Matched {

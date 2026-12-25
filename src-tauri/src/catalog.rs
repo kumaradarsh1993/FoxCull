@@ -1324,7 +1324,7 @@ impl Catalog {
 
 #[cfg(test)]
 mod transfer_tests {
-    use super::{Catalog, MediaMeta};
+    use super::{develops_in, Catalog, Develop, MediaMeta};
 
     fn temp_catalog(tag: &str) -> (Catalog, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("foxcull-cat-{tag}-{}-{}", std::process::id(), super::now()));

@@ -230,6 +230,7 @@ pub fn run() {
             develop_cmds::looks_list,
             develop_cmds::look_strip,
             develop_cmds::look_lut,
+            develop_cmds::look_cube,
             photo_export::export_photos,
             photo_export::export_photos_estimate,
             commands::get_video_segments,
