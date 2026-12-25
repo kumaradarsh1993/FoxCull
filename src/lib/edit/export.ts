@@ -36,7 +36,8 @@ export const fpsClass = (f: number) => (f > 0 ? ([12, 15, 24, 25, 30, 48, 50, 60
 export const facing = (p: { width: number; height: number }) => (p.height > p.width ? "upright" : p.height === p.width ? "square" : "sideways");
 
 type Kindred = Pick<MediaProbe, "width" | "height" | "fps" | "hdr" | "codec">;
-/** How `p` differs from `ref` in ways the export has to iron out, or null. */
+/** How `p` differs from `ref` in ways one can see, or null. How it was compressed
+ *  isn't one: only `plan` asks that, to know whether a copy will do. */
 export function difference(p: MediaProbe | undefined, ref: Kindred | null | undefined): string | null {
   if (!p?.width || !ref?.width) return null;
   const out: string[] = [];
@@ -44,7 +45,6 @@ export function difference(p: MediaProbe | undefined, ref: Kindred | null | unde
   else if (p.width !== ref.width || p.height !== ref.height) out.push(`${p.width}×${p.height}`);
   if (fpsClass(p.fps) && fpsClass(ref.fps) && fpsClass(p.fps) !== fpsClass(ref.fps)) out.push(`${fpsClass(p.fps)} fps`);
   if (!!p.hdr !== !!ref.hdr) out.push(p.hdr ? "HDR" : "not HDR");
-  if (p.codec && ref.codec && p.codec !== ref.codec) out.push(p.codec);
   return out.length ? out.join(", ") : null;
 }
 

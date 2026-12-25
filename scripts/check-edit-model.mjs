@@ -158,6 +158,8 @@ for (const [what, e, k = probes] of [
   if (X.plan(e, probes, best, 0).choice || !X.plan(e, probes, best, 0.3).choice || X.plan(M.patch(e, "all", { look: LOOK }), probes, best, 3).choice) fail("cuts: a choice where there is none", 0);
   if (X.cutsOf(film([take("a.mp4", 2, 9), take("b.mp4", 0, 4)])).length !== 1) fail("cuts: a clip from its start needs none", 0);
 }
+// Another codec is nothing to mark on the clip, but it can't be copied.
+if (X.difference({ ...probes["a.mp4"], codec: "hevc" }, probes["b.mp4"])) fail("a codec is marked as a difference", 0);
 // And what can't, with the reason it gives.
 const drag = (e, id, dt) => M.move(e, new Set([id]), { dt, tracks: 0, held: id });
 {
