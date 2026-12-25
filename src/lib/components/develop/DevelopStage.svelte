@@ -260,6 +260,19 @@
     await im.decode().catch(() => {});
     return im.naturalHeight ? im : null;
   }
+  /** Still another photo's picture after a blink (a slow drive): show nothing then.
+   *  He marks what he sees, so never the wrong photo under a name. */
+  let wrong = $derived((stand ? stand.path : on?.path) !== item.path);
+  let blank = $state(false);
+  $effect(() => {
+    if (!wrong) {
+      blank = false;
+      return;
+    }
+    const t = setTimeout(() => (blank = true), 250);
+    return () => clearTimeout(t);
+  });
+
   /** The tile's picture, which also tells the photo's shape. */
   async function small(path: string): Promise<string | null> {
     const src = await loadThumb(path, tile);
@@ -442,10 +455,10 @@
   <canvas
     bind:this={canvas}
     data-path={on?.path}
-    class:away={!on || (stand !== null && stand.path !== on.path)}
+    class:away={!on || blank || (stand !== null && stand.path !== on.path)}
     style={place ? `width:${place.w}px;height:${place.h}px;transform:translate(${place.x}px,${place.y}px)${angle ? ` rotate(${angle}deg)` : ""}` : ""}
   ></canvas>
-  {#if stand}<img src={stand.src} alt="" draggable="false" />{/if}
+  {#if stand && !blank}<img src={stand.src} alt="" draggable="false" />{/if}
   {#if cropping && place && on?.path === item.path && !stand}
     <CropBox {place} frame={develop?.frame ?? null} {shape} {oncrop} {onhold} {onrelease} {ondone} />
   {/if}
