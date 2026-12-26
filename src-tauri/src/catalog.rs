@@ -1365,7 +1365,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// A copied file inherits its original's marks, tags, trims and events.
+    /// Out of the catalog and in again, for tests.
+    #[cfg(test)]
     pub fn copy_media_entries(&self, pairs: &[(String, String)]) -> rusqlite::Result<()> {
         let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
         let mut metas = self.export_entries(&froms)?;
