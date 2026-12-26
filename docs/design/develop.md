@@ -169,7 +169,7 @@ sharpening, noise and grain need the picture around a pixel and are not in them.
 
 | Wrapper | Command | Arguments | Returns |
 |---|---|---|---|
-| `exportPhotos(paths, options, job)` | `export_photos` | `{ paths, options, job }` | `{ made: {from, to}[], copied, fromPreview: {path, reason}[], failed: {path, reason}[], skipped, cancelled, bytes, originalBytes }` |
+| `exportPhotos(paths, options, job)` | `export_photos` | `{ paths, options, job }` | `{ made: {from, to}[], copied, fromPreview: {path, reason}[], rejected: path[], failed: {path, reason}[], skipped, cancelled, bytes, originalBytes }` |
 | `exportPhotosEstimate(paths, options)` | `export_photos_estimate` | `{ paths, options }` | `{ photos, bytes, originalBytes }`. Really makes up to three of the photos in memory, so it takes 1-6 s: ask when the options have stood still for a moment |
 
 ```ts
@@ -194,6 +194,10 @@ interface PhotoExportOptions {          // all optional
   RAW marked rejected) after the finished JPEG was decoded and its size checked.
 - `rejectOriginals` clears the flag on the new file, so a RAW that was already rejected
   doesn't take its JPEG with it.
+- An export and Auto for many keep the drive, catalog and settings they began with, whatever
+  is opened meanwhile. `rejectOriginals` marks only RAWs whose own data was read.
+- `keepLocation: false` leaves out everything after the main picture but an HDR gain map
+  (`exif_write::without_location`; decided in `docs/changes/2026-12-26-right-photo.md`).
 - `fromPreview` lists RAWs exported from the camera's JPEG because their own data couldn't be
   read. **Tell the user before those RAWs are deleted.**
 - EXIF: date with time zone, camera, lens, exposure, GPS, description, author, copyright.

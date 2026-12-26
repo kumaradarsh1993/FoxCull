@@ -39,4 +39,6 @@ something out of sight, is fixed here.
 
 ## Limits
 
+- The rules for the selection came a day later and replaced `spot`:
+  `2026-12-26-right-photo.md`.
 - Moving files to another folder is still not undone by Ctrl+Z.
