@@ -58,6 +58,11 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Is the file held by somebody who is reading it? Only Windows minds.
+pub fn in_use(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
 /// `path`, or with " (2)", " (3)", … before the ending when that is `taken`.
 pub fn free_name(path: PathBuf, taken: &dyn Fn(&Path) -> bool) -> PathBuf {
     if !taken(&path) {

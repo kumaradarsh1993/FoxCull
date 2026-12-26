@@ -436,6 +436,48 @@ fn marks_written_by_an_older_version_are_read() {
     assert_eq!((m.decision, m.apart, m.covers.len()), (Some((4, None, None)), false, 0));
 }
 
+/// A thumbnail of it is just being made: that's no reason to refuse. Somebody
+/// who keeps it open is.
+#[cfg(windows)]
+#[test]
+fn a_file_that_is_in_use_is_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let hold = |p: PathBuf| std::fs::File::options().read(true).share_mode(1).open(p).unwrap();
+    let (a, b) = (scratch("use-a"), scratch("use-b"));
+    let (d, t) = (open(&a), open(&b));
+    for n in ["a", "b", "c"] {
+        put(&a, &format!("Trip/{n}.jpg"), n);
+        d.db.set_rating(&format!("Trip/{n}.jpg"), 5).unwrap();
+    }
+    std::thread::scope(|s| {
+        let h = hold(a.join("Trip/a.jpg"));
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(h);
+        });
+        assert!(rename_batch(&d, Kind::Move, false, &[item(&d, "Trip/a.jpg", "Picks")], &place::rename_new).unwrap()[0].is_ok());
+    });
+    // The original, after the copy.
+    let load = loaded(&d, &t, "Trip/b.jpg");
+    std::thread::scope(|s| {
+        let h = hold(a.join("Trip/b.jpg"));
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(h);
+        });
+        assert!(carry_batch(&d, &There::Other(&t), false, &[load], &[]).unwrap().each[0].is_ok());
+    });
+    assert_eq!((stars(&d, "Picks/a.jpg"), stars(&t, "Picks/b.jpg"), a.join("Trip/b.jpg").exists()), (5, 5, false));
+    // Kept open: once for the batch, not once for every file, and nothing changes.
+    let held = [hold(a.join("Trip/c.jpg")), hold(a.join("Picks/a.jpg"))];
+    let started = Instant::now();
+    let out = rename_batch(&d, Kind::Trash, false, &[to_trash(&d, "Trip/c.jpg"), to_trash(&d, "Picks/a.jpg")], &place::rename_new).unwrap();
+    assert!(out.iter().all(|r| r.as_ref().is_err_and(place::in_use)));
+    assert!(started.elapsed() < IN_USE * 2);
+    drop(held);
+    assert_eq!((stars(&d, "Trip/c.jpg"), stars(&d, "Picks/a.jpg"), d.db.list_trash().len(), idle(&d)), (5, 5, 0, true));
+}
+
 /// Closing asks for the lock twice. The second time used to wait for the first, in
 /// vain and for 20 seconds.
 #[test]

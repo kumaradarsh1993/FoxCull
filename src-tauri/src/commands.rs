@@ -6543,7 +6543,7 @@ fn transfer_files(plan: &TransferPlan, paths: Vec<String>, cancel: &AtomicBool, 
                     }
                     Err(e) => {
                         out.failed.push(shown(&d.root, &l.key));
-                        out.errors.push(e.to_string());
+                        out.errors.push(if crate::place::in_use(&e) { in_use(&l.name, "move") } else { e.to_string() });
                     }
                 }
             }
@@ -7025,18 +7025,8 @@ fn describe_move_failure(src: &Path, e: &std::io::Error) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        match e.raw_os_error() {
-            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION) => {
-                return format!(
-                    "{name}: another program still has this file open — close whatever is playing or reading it, then delete again"
-                )
-            }
-            _ => {}
-        }
+    if crate::place::in_use(e) {
+        return in_use(&name, "delete");
     }
     if is_permission_denied(e) {
         return format!(
@@ -7343,10 +7333,14 @@ fn out_of_the_trash(from: &Path, to: &Path) -> std::io::Result<()> {
     })
 }
 
+fn in_use(name: &str, what: &str) -> String {
+    format!("{name} is open in another program. Close it there, then {what} it again.")
+}
+
 fn restore_failure(name: &str, e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(32 | 33) if cfg!(windows) => format!("{name} is open in another program. Close it there, then restore it again."),
-        _ if e.kind() == std::io::ErrorKind::NotFound => format!("{name} isn't in the Trash any more."),
+    match e.kind() {
+        _ if crate::place::in_use(e) => in_use(name, "restore"),
+        std::io::ErrorKind::NotFound => format!("{name} isn't in the Trash any more."),
         _ => format!("{name} couldn't be moved back ({e})."),
     }
 }

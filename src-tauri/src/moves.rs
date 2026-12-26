@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection};
@@ -332,6 +332,32 @@ pub(crate) struct Done {
     pub key: String,
 }
 
+/// How long a batch waits for files that are in use. Most often it is FoxCull itself
+/// that is reading one, for a thumbnail or in the player, and only for a moment.
+const IN_USE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct Patience(std::cell::Cell<Option<Instant>>);
+
+impl Patience {
+    /// Try, and again while the file is in use and this batch has time left.
+    fn with(&self, mut what: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        loop {
+            match what() {
+                Err(e) if place::in_use(&e) => {
+                    let until = self.0.get().unwrap_or_else(|| Instant::now() + IN_USE);
+                    self.0.set(Some(until));
+                    if Instant::now() >= until {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+    }
+}
+
 /// How a file gets its new name: `place::rename_new`, or that with something
 /// tried in between.
 pub(crate) type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
@@ -407,9 +433,10 @@ pub(crate) fn rename_batch(d: &Drive, kind: Kind, undo: bool, items: &[Item], re
     if crash("written") {
         return Err("crash".into());
     }
+    let patience = Patience::default();
     for (it, e) in items.iter().zip(&mut each) {
         while let Ok((to, row)) = e {
-            match rename(&it.src, &to.to) {
+            match patience.with(|| rename(&it.src, &to.to)) {
                 Ok(()) => break,
                 // The name was free a moment ago. The next one. (Without a note of
                 // it this file stays; the ones before it go on to their marks.)
@@ -600,9 +627,10 @@ pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load], 
     }
 
     // 2. The files get their names.
+    let patience = Patience::default();
     for ((l, e), m) in loads.iter().zip(&mut each).zip(&metas) {
         while let Ok((to, stamp)) = e {
-            match place::rename_new(&l.ready, &to.to) {
+            match patience.with(|| place::rename_new(&l.ready, &to.to)) {
                 Ok(()) => break,
                 Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {
                     cross_out(&[(l, to)]);
@@ -680,7 +708,7 @@ pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load], 
             gone.push(l.key.clone());
             continue;
         }
-        match remove_original(&l.src) {
+        match patience.with(|| remove_original(&l.src)) {
             Ok(()) => gone.push(l.key.clone()),
             // It won't go, so it wasn't moved: no second one, and the marks stay.
             Err(why) => {
@@ -691,7 +719,7 @@ pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load], 
                 }
                 let _ = std::fs::remove_file(&to.to);
                 cross_out(&[(l, to)]);
-                *e = Err(io::Error::new(why.kind(), format!("couldn't remove the original: {why}")));
+                *e = Err(if place::in_use(&why) { why } else { io::Error::new(why.kind(), format!("couldn't remove the original: {why}")) });
             }
         }
     }
