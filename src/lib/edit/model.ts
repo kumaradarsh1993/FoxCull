@@ -750,6 +750,8 @@ export function finishMove(m: Moving): Edit {
       if (at >= s.b - EPS) by += s.b - s.a;
       else if (at > s.a) by += at - s.a;
     }
+    // Where something lands there has to be room, or it would cover what's there.
+    for (const p of m.puts) if (p.kind === "video") still.delete(rest.video[p.track]?.id ?? "");
   }
   return putDown(rest, m.puts.map((p) => ({ ...p, item: { ...p.item, start: q(p.item.start - by) } }) as Put), true, still);
 }
@@ -1102,31 +1104,34 @@ export function setMark(e: Edit, edge: Edge, t: number | null): Edit {
   return next;
 }
 
-/** The file turned out shorter than its header said, by some frames. What touched
- *  the end of a clip comes along, or there'd be a flash of black. */
+/** The file turned out some frames shorter than its header said. A clip with nothing
+ *  right behind it ends sooner. One that another picture follows keeps its end and
+ *  its last frame stands there (the player and the export both do that): cut short,
+ *  it would leave a flash of black, and pulling the rest up would move other tracks. */
 export function setDuration(e: Edit, path: string, duration: number): Edit {
+  const wrong = (c: Piece) => c.path === path && !(c as Clip).still && Math.abs(c.duration - duration) >= 0.005;
+  if (!everything(e).some((f) => wrong(f.item))) return e;
   const fix = <T extends Piece>(c: T): T => {
-    if (c.path !== path || (c as Piece as Clip).still || Math.abs(c.duration - duration) < 0.005) return c;
-    const outS = q(Math.min(c.outS, duration));
-    const inS = Math.min(c.inS, q(Math.max(0, outS - MIN_S)));
-    return { ...c, duration, inS, outS: Math.max(outS, q(inS + Math.min(MIN_S, duration))) };
+    if (!wrong(c)) return c;
+    return { ...c, duration, outS: q(Math.min(c.outS, duration)) };
   };
-  let next = mapItems(e, fix, fix);
-  if (next === e) return e;
-  const shorter = e.video.flatMap((t, track) =>
-    t.items.flatMap((c, i) => {
-      const now = next.video[track].items[i];
-      return endOf(c) > endOf(now) + EPS ? [{ track, b: endOf(c), d: q(endOf(c) - endOf(now)) }] : [];
+  const tiny = (c: Piece) => Math.min(c.outS, duration) - c.inS < MIN_S - EPS;
+  const cut = mapItems(e, fix, (s) => s);
+  const keep = new Set<string>();
+  e.video.forEach((t, track) =>
+    t.items.forEach((c, i) => {
+      const [was, now] = [endOf(c), endOf(cut.video[track].items[i])];
+      if (now > was - EPS) return;
+      const next = t.items[i + 1];
+      // On its own track, or another one takes over just there. (Or next to nothing
+      // would be left of it.)
+      if (tiny(c) || (next && next.start < was + EPS) || (!t.off && !seenAt(cut, (was + now) / 2) && seenAt(cut, was))) [c.id, c.link].forEach((k) => k && keep.add(k));
     }),
   );
-  // From the last on, so the places of those before still hold.
-  for (const { track, b, d } of shorter.sort((x, y) => y.b - x.b)) {
-    const touched = next.video[track].items.some((c) => Math.abs(c.start - b) < EPS);
-    // Or another track took over just there.
-    const flash = !touched && !e.video[track].off && !seenAt(next, b - d / 2) && !!seenAt(next, b);
-    if (touched || flash) next = close(next, b, d, touched ? new Set([track]) : new Set(next.video.flatMap((t, i) => (t.off ? [] : [i])))).edit;
-  }
-  return next;
+  const held = <T extends Piece>(c: T) => wrong(c) && (keep.has(c.id) || (!!c.link && keep.has(c.link)));
+  const end = <T extends Piece>(c: T): T => (held(c) ? { ...c, duration: Math.max(duration, c.outS) } : fix(c));
+  const heard = (s: Sound) => (wrong(s) && !held(s) && tiny(s) ? [] : [end(s)]);
+  return tidy(mapTracks(e, (items) => items.map(end), (items) => items.flatMap(heard)));
 }
 
 // ── the film, as the player and the export read it ─────────────────────────

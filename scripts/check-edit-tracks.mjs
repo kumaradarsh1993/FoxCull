@@ -191,7 +191,10 @@ function sameStep(was, now, why, except = new Set()) {
     if (id !== s.sound || !old.has(id) || except.has(id)) continue;
     // One sound under two clips that don't agree: which one it follows can change.
     const l = old.get(id).item.link;
-    if (new Set(M.clipsOf(was).filter((c) => c.link === l).map((c) => place(c).toFixed(3))).size > 1) continue;
+    const own = M.clipsOf(was).filter((c) => c.link === l);
+    if (new Set(own.map((c) => place(c).toFixed(3))).size > 1) continue;
+    // Nor one that was out of step already: it's counted from the nearer of the two.
+    if (own.length > 1 && a.get(id)?.by) continue;
     if (!near(a.get(id)?.by ?? 0, s.by, 1e-3)) fail(why, now, { id, was: a.get(id), now: s });
   }
 }
@@ -391,7 +394,7 @@ for (let s = 0; s < sessions; s++) {
         const len = p.item.outS - p.item.inS;
         for (const c of e.video[p.track].items) if (!group.has(c.id) && !near(now.get(c.id).item.start, c.start >= p.item.start ? c.start - len : c.start, 1e-5)) fail("its own track didn't close", next, { c, f });
       }
-      for (const x of M.soundsOf(e)) if (x.path === "s.mp3" && !x.link && pics.length && !group.has(x.id) && x.start < pics[0].item.start && now.get(x.id).item.start !== x.start) fail("a song that began earlier moved", next, x);
+      for (const x of M.soundsOf(e)) if (x.path === "s.mp3" && !x.link && pics.length && !group.has(x.id) && x.start < Math.min(...pics.map((p) => p.item.start)) && now.get(x.id).item.start !== x.start) fail("a song that began earlier moved", next, x);
       sameStep(e, next, "closing up made a sound slip");
     } else if (op === "gap" || op === "gaps") {
       const kind = pick(["video", "video", "audio"]);
@@ -486,6 +489,8 @@ for (let s = 0; s < sessions; s++) {
         const joints = (x) => x.video[i].items.filter((c, k, all) => k && near(c.start, M.endOf(all[k - 1]), 1e-5)).length;
         if (joints(next) < joints(e)) fail("two clips that touched don't any more", next, { track: i });
       }
+      // And nothing but its own clips changes, not even its place.
+      for (const f of all) { const n = items(next).get(f.item.id)?.item; if (f.kind === "video" ? n.start !== f.item.start : n && n.start !== f.item.start) fail("a shorter file moved something", next, f); }
       sameStep(e, next, "a shorter file made a sound slip");
     }
     else if (op === "marks") {
