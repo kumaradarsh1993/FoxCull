@@ -436,6 +436,21 @@ fn marks_written_by_an_older_version_are_read() {
     assert_eq!((m.decision, m.apart, m.covers.len()), (Some((4, None, None)), false, 0));
 }
 
+/// Closing asks for the lock twice. The second time used to wait for the first, in
+/// vain and for 20 seconds.
+#[test]
+fn closing_waits_once() {
+    static LOCK: Mutex<()> = Mutex::new(());
+    static KEPT: Mutex<bool> = Mutex::new(false);
+    let batch = LOCK.lock();
+    assert!(!keep(&LOCK, &KEPT, Duration::from_millis(30)), "one is under way");
+    drop(batch);
+    let t = std::time::Instant::now();
+    assert!(keep(&LOCK, &KEPT, Duration::from_secs(20)) && keep(&LOCK, &KEPT, Duration::from_secs(20)));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(LOCK.try_lock().is_none(), "and no other batch begins");
+}
+
 /// Another card in the slot since the job began.
 #[cfg(windows)]
 #[test]

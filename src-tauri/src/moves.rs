@@ -42,11 +42,24 @@ pub(crate) fn files() -> MutexGuard<'static, ()> {
 }
 
 /// FoxCull is closing: wait for the batch at hand, and let no other one begin.
+/// Asked more than once on the way out.
 pub(crate) fn last_one() {
-    match FILES.try_lock_for(Duration::from_secs(20)) {
-        Some(hold) => std::mem::forget(hold),
-        None => crate::log::line("QUIT a batch of files is still under way; it is finished the next time"),
+    static KEPT: Mutex<bool> = Mutex::new(false);
+    if !keep(&FILES, &KEPT, Duration::from_secs(20)) {
+        crate::log::line("QUIT a batch of files is still under way; it is finished the next time");
     }
+}
+
+/// Take a lock for good. Whoever asks again finds that it is taken already.
+fn keep(lock: &'static Mutex<()>, kept: &Mutex<bool>, wait: Duration) -> bool {
+    let mut kept = kept.lock();
+    if !*kept {
+        if let Some(hold) = lock.try_lock_for(wait) {
+            std::mem::forget(hold);
+            *kept = true;
+        }
+    }
+    *kept
 }
 
 // In tests: where the power goes out.
