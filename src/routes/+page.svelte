@@ -1017,10 +1017,11 @@
             "It can finish out of your way and close by itself. If you stop it, what is done stays and nothing half finished is left.",
           confirmLabel: "Finish first, then close",
           onconfirm: () => closeLater.start(),
-          other: { label: "Stop and close", run: () => void api.quitApp().catch(() => {}) },
+          other: { label: "Stop and close", run: () => void saveThenQuit() },
         });
       })
       .catch(() => {});
+    void api.onSaveFirst(() => void saveThenQuit()).catch(() => {});
     // Reopen the last folder AND land on the last photo we were looking at —
     // unless it was a whole system drive (C:\ or the Mac's startup disk). That
     // is the one folder whose scan costs minutes, so it is never re-run
@@ -1036,6 +1037,43 @@
       if (settings.s.scanOnLaunch) void runCatalogScan();
     }
   });
+
+  // Closing waits for marks and edits that are still being saved (tool_windows.rs
+  // holds the window): a few seconds at most, then it asks.
+  const SAVE_FIRST_MS = 4000;
+  let unsaved = $derived(saves.waiting || develop.dirty);
+  let toldUnsaved = false;
+  $effect(() => {
+    const tell = (on: boolean) => {
+      if (on !== toldUnsaved) void api.unsaved(on).catch(() => {});
+      toldUnsaved = on;
+    };
+    if (unsaved) return tell(true);
+    // (Not after each mark: culling sets one every second.)
+    const t = setTimeout(() => tell(false), 300);
+    return () => clearTimeout(t);
+  });
+  let quitting = false;
+  async function saveThenQuit() {
+    if (quitting) return;
+    quitting = true;
+    develop.save();
+    const saved = await Promise.race([saves.settled().then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), SAVE_FIRST_MS))]);
+    quitting = false;
+    if (saved && !saves.trouble) return void api.quitApp().catch(() => {});
+    openAsk({
+      title: "Close without saving?",
+      body: saved
+        ? `Your last changes couldn't be saved: ${saves.trouble?.why}. If you close now, they are lost.`
+        : "Your last changes aren't saved yet: another program is using the catalog, or its drive is slow. If you close now, they are lost.",
+      confirmLabel: "Try again",
+      onconfirm: async () => {
+        await saves.tryAgain();
+        await saveThenQuit();
+      },
+      other: { label: "Close without saving", run: () => void api.quitApp().catch(() => {}) },
+    });
+  }
 
   // Heartbeat: log heap + loader caches every 20s so the logfile shows whether
   // memory climbs while scrolling a folder (not just across switches). In an
