@@ -15,6 +15,8 @@ could lose its stars, give them to another photo, or replace a file. The rules a
 | A file could get the stars of a missing photo that had the same name | It gets the next free name, and the missing photo keeps its stars |
 | Looking for moved files could give stars to a different photo of the same name | Only when name, size and time fit and there is one candidate. Otherwise the "?" stays |
 | A folder renamed from `trip` to `Trip` lost its marks until the next check | They show at once; a copy of the catalog is kept first |
+| While another program held the catalog, every star or pick stopped the window for up to five seconds | It waits beside it |
+| A mark for a photo on another drive than the open one was saved where nobody looks for it | It is refused, and the bar about unsaved marks says so |
 | "Files couldn't be restored" | It says why, for example that another program has the file open |
 | Opening a drive and reconnecting a folder ran on the thread that draws the window, so a slow drive could hold it up | They run beside it |
 
@@ -41,6 +43,8 @@ New tables: `moving`, `about`. Older versions ignore both.
   command that moves files calls one of them.
 - **`moves::files()` can't be taken twice** by one thread: a function that holds it calls nothing that takes it.
 - **A job calls `library::drive` once**, at its start. `State<Catalog>` is for the page, not for jobs.
+- **`commands::marking` is how a command saves marks**: it makes the keys and saves while no other drive can be
+  opened. Such a command is `(async)`: opening a drive can take seconds, and the window's thread mustn't wait for it.
 - **`std::fs::rename` replaces on both systems.** `place::rename_new` doesn't.
 - **An `Err` for a whole batch means that nothing was moved.** What goes wrong with one file is that file's error.
 - `serde(default)` on every new field of `MediaMeta`: it is stored in the Trash and in the journal.

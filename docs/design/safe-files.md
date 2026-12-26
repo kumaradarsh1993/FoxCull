@@ -7,7 +7,8 @@ wrong photo. Ten rules; the review of 26 December 2026 (part A) is what happens 
 
 1. **One job, one drive.** A job takes the drive's root, its catalog (a connection of its own), its Trash and its
    volume number when it starts, and uses those to the end. Which folder is open meanwhile makes no difference.
-   (`library::drive`)
+   (`library::drive`) A star or a tag is saved while no other drive can be opened, and only for a file on the open one.
+   (`commands::marking`)
 2. **A volume has a number, not a letter.** The number is asked again before every batch: another card in the same
    slot stops the job. Marks kept on this computer for a locked card carry that number. Some volumes have none
    (network drives, some card readers): then everything works as before. Unknown is never "another card", and two
