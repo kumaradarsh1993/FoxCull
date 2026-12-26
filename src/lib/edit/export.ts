@@ -166,7 +166,7 @@ function pace(): number {
     return 0.021;
   }
 }
-const work = (p: { w: number; h: number; fps: number; seconds: number; hdr: boolean }, keepHdr: boolean) => ((p.w * p.h * p.fps * p.seconds) / 1e6) * (p.hdr ? (keepHdr ? 3 : 1.7) : 1);
+const work = (p: { w: number; h: number; fps: number; seconds: number; hdr: boolean }, keepHdr: boolean) => ((p.w * p.h * p.fps * p.seconds) / 1e6) * (p.hdr && !keepHdr ? 1.7 : 1);
 export function learn(p: Plan, keepHdr: boolean, took: number) {
   const now = took / Math.max(1, work(p, keepHdr));
   if (!p.reasons.length || !(now > 0)) return;

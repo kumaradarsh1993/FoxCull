@@ -5263,16 +5263,24 @@ fn quality_args(encoder: &str, quality: &str) -> Vec<String> {
 /// transfer function — HLG (Osmo Pocket 3) stays HLG, PQ/HDR10 (S23 Ultra
 /// HDR10+) stays PQ. Blanket-tagging PQ footage as HLG decodes with the wrong
 /// gamma (dim/washed). `hvc1` tag keeps it playable in QuickTime/Instagram.
-fn hdr_encoder_args(pq: bool) -> Vec<String> {
+/// `card`: on the graphics card, many times as fast. x265's crf 20 (SSIM 0.985 on
+/// 4K60) lies between its cq 24 (0.987) and cq 26 (0.984). Without a highest rate and
+/// the high tier it stays at 33 Mbit/s, whatever quality is asked for.
+fn hdr_encoder_args(pq: bool, card: bool) -> Vec<String> {
     let trc = if pq { "smpte2084" } else { "arib-std-b67" };
-    [
-        "-c:v", "libx265", "-preset", "medium", "-crf", "20",
-        "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
-        "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    let encoder: &[&str] = if card {
+        &[
+            "-c:v", "hevc_nvenc", "-preset", "p5", "-profile:v", "main10", "-tier", "high", "-pix_fmt", "p010le",
+            "-rc", "vbr", "-cq", "25", "-b:v", "0", "-maxrate", "180M", "-bufsize", "360M",
+        ]
+    } else {
+        &["-c:v", "libx265", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p10le"]
+    };
+    encoder
+        .iter()
+        .chain(&["-tag:v", "hvc1", "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc"])
+        .map(|s| s.to_string())
+        .collect()
 }
 
 /// The CPU tone-map chain (PQ/HLG → SDR Rec.709, filmic `hable`). Standard zscale
@@ -5723,7 +5731,7 @@ fn export_reencoded(
     if passthrough {
         // Tag with the source's transfer (any PQ clip → PQ; else HLG).
         let pq = probes.iter().any(|p| p.5);
-        for arg in hdr_encoder_args(pq) {
+        for arg in hdr_encoder_args(pq, encoder == "nvenc") {
             cmd.arg(arg);
         }
     } else {
@@ -5948,10 +5956,20 @@ fn run_edit_export(
     let run = || -> Result<EditExportOutcome, String> {
         if reencode {
             let mode = if req.normalize && req.keep_hdr {
-                // Keep HDR: try 10-bit HEVC HLG passthrough. If that encode fails
-                // (no libx265 / HDR support), fall back to SDR so the export still
+                // Keep HDR: 10-bit HEVC, on the graphics card if it can, else on the
+                // processor. If neither works, fall back to SDR so the export still
                 // succeeds — the mode string records what actually happened.
-                match export_reencoded(&ffmpeg, &req, &dest, "x264", false, true, w) {
+                let hdr = |encoder: &str| export_reencoded(&ffmpeg, &req, &dest, encoder, false, true, w);
+                let kept = match if req.encoder == "x264" { Err(String::new()) } else { hdr("nvenc") } {
+                    Err(e) if e.is_empty() || !export_over(&e, &req, &dest) => {
+                        if !e.is_empty() {
+                            crate::log::line(&format!("EXPORT HDR on the graphics card failed, using the processor: {e}"));
+                        }
+                        hdr("x265")
+                    }
+                    done => done,
+                };
+                match kept {
                     Ok(()) => "reencoded-hdr".to_string(),
                     Err(e) if export_over(&e, &req, &dest) => return Err(e),
                     Err(_) => match reencode_pick_encoder(&ffmpeg, &req, &dest, true, w) {
