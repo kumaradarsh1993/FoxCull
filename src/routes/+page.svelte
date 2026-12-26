@@ -2508,7 +2508,7 @@
       await new Promise((r) => setTimeout(r, 60));
     }
     const went = out?.trashed ?? [];
-    const back = went.length ? await api.restoreTrash(went, true) : { restored: 0, failed: [] as string[] };
+    const back = went.length ? await api.restoreTrash(went, true) : { restored: 0, failed: [] as string[], why: null };
     const kept = (out?.deleted ?? 0) - went.length;
     showUndoToast(
       back.failed.length
@@ -3881,7 +3881,7 @@
   async function restoreSelected(rows: TrashItem[]) {
     if (!rows.length) return;
     const out = await api.restoreTrash(rows.map((r) => r.stored));
-    if (out.failed.length) activity.error("trash-restore", `${out.failed.length} of ${rows.length} files couldn't be restored`, "They are still in the Trash. The drive may be locked, or another program has them open.");
+    if (out.failed.length) activity.error("trash-restore", `${out.failed.length} of ${rows.length} files couldn't be restored`, `They are still in the Trash. ${out.why ?? "The drive may be locked, or another program has them open."}`);
     await loadTrashRows();
     if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });
   }
@@ -3904,7 +3904,8 @@
     });
   }
   async function restoreFromTrash(stored: string[]) {
-    await api.restoreTrash(stored);
+    const out = await api.restoreTrash(stored);
+    if (out.failed.length) activity.error("trash-restore", `${out.failed.length} of ${stored.length} files couldn't be restored`, `They are still in the Trash. ${out.why ?? ""}`);
     trashItems = await api.listTrash();
     // A restored file may belong to the open folder — refresh it.
     if (currentDir) await openFolder(currentDir, { selectIndex: activeIndex });

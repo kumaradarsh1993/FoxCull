@@ -49,7 +49,7 @@ pub(crate) fn last_one() {
     }
 }
 
-/// In tests: where the power goes out.
+// In tests: where the power goes out.
 #[cfg(test)]
 thread_local!(static CRASH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
 

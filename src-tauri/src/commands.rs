@@ -1284,7 +1284,7 @@ pub(crate) fn collect_cancellable(
 }
 
 /// Uncancellable convenience wrapper for callers with a bounded walk.
-fn collect(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, i64, u64)>) {
+pub(crate) fn collect(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, i64, u64)>) {
     collect_cancellable(dir, recursive, out, &|_| false);
 }
 

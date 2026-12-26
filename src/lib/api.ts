@@ -379,7 +379,7 @@ export const api = {
   listTrash: () => invoke<TrashItem[]>("list_trash"),
   /** `undo`: rejected files come back as rejects, for Ctrl+Z after a delete. */
   restoreTrash: (stored: string[], undo = false) =>
-    invoke<{ restored: number; failed: string[] }>("restore_trash", { stored, undo }),
+    invoke<{ restored: number; failed: string[]; why: string | null }>("restore_trash", { stored, undo }),
   purgeTrash: (stored: string[]) => invoke<number>("purge_trash", { stored }),
   /** Take files out of their stack for good, or let them stack again. */
   setApart: (paths: string[], apart: boolean) => invoke<void>("set_apart", { paths, apart }),

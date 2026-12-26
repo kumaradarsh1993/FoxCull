@@ -137,11 +137,15 @@ export interface ScanReport {
   still_missing: number;
   scanned_files: number;
   elapsed_ms: number;
+  /** Those it found: old path, new path. */
+  moved: [string, string][];
 }
 
 export interface RelinkOutcome {
   relinked: number;
   unresolved: string[];
+  /** Old path, new path. */
+  moved: [string, string][];
 }
 
 export interface MediaProbe {
