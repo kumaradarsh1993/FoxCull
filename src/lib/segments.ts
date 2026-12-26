@@ -13,10 +13,14 @@
 // at its start, and the note says so. A [ inside an existing segment moves
 // THAT segment's in (refining it) rather than starting an overlapping one.
 
-export interface Seg {
-  in_s: number;
-  out_s: number;
-}
+//
+// M grabs: a few seconds around what is on screen, in passing (`grab`). A
+// segment can have stars, a reject and the place of its crop. None of that ever
+// cuts or deletes anything.
+
+import type { VideoSegment } from "$lib/types";
+
+export type Seg = VideoSegment;
 
 export interface MarkState {
   /** Closed segments: sorted, never overlapping. */
@@ -25,6 +29,22 @@ export interface MarkState {
   open: number | null;
   /** The segment the keys last touched ("] again moves that out"). */
   last: number | null;
+}
+
+/** All that is marked in a clip: what an undo puts back. */
+export interface Cuts {
+  segments: Seg[];
+  open: number | null;
+}
+
+/** One change to a clip's parts, for Ctrl+Z. */
+export interface CutStep {
+  path: string;
+  label: string;
+  before: Cuts;
+  after: Cuts;
+  /** Steps of one movement (a marker nudged frame by frame) share this. */
+  run?: string;
 }
 
 export type MarkResult = { state: MarkState; note: string | null; changed: boolean };
@@ -45,14 +65,17 @@ export function fmtT(s: number): string {
 export function normalize(segs: Seg[], dur = Infinity): Seg[] {
   const clean = segs
     .filter((s) => Number.isFinite(s.in_s) && Number.isFinite(s.out_s))
-    .map((s) => ({ in_s: Math.max(0, s.in_s), out_s: Math.min(dur, s.out_s) }))
+    .map((s) => ({ ...s, in_s: Math.max(0, s.in_s), out_s: Math.min(dur, s.out_s) }))
     .filter((s) => s.out_s - s.in_s >= MIN_LEN / 2)
     .sort((a, b) => a.in_s - b.in_s);
   const out: Seg[] = [];
   for (const s of clean) {
     const prev = out[out.length - 1];
-    if (prev && s.in_s < prev.out_s) prev.out_s = Math.max(prev.out_s, s.out_s);
-    else out.push({ ...s });
+    if (prev && s.in_s < prev.out_s) {
+      prev.out_s = Math.max(prev.out_s, s.out_s);
+      if ((s.stars ?? 0) > (prev.stars ?? 0)) prev.stars = s.stars;
+      if (!s.reject) delete prev.reject;
+    } else out.push({ ...s });
   }
   return out;
 }
@@ -190,4 +213,108 @@ export function totalLen(segs: Seg[]): number {
 export function snapFrame(t: number, fps: number): number {
   if (!(fps > 0)) return t;
   return Math.round(t * fps) / fps;
+}
+
+// ── grabbing in passing ───────────────────────────────────────────────────
+
+/** From seeing something to the key being down. At 10x that is three seconds
+ *  of film, so the middle of a grab goes back by this much times the speed. */
+export const REACTION_S = 0.35;
+
+const part = (i: number) => `Part ${i + 1}`;
+const secs = (n: number) => `${Number(n.toFixed(1))} s`;
+
+/** M at time `t`: `len` seconds around it. In a segment, or touching one, that
+ *  one gets longer instead, by a second at its end when it covers all of that
+ *  already; it stops at its neighbours, and a reject on it goes (it was wanted
+ *  after all). `last` in the answer is the segment meant. */
+export function grab(st: MarkState, t: number, len: number, dur: number, fps = 0): MarkResult {
+  const end = dur > 0 ? dur : Infinity;
+  t = Math.max(0, Math.min(t, end));
+  const a = Math.max(0, snapFrame(t - len / 2, fps));
+  const b = Math.min(end, snapFrame(t + len / 2, fps));
+  const segs = st.segments.map((s) => ({ ...s }));
+  let hit = segs.findIndex((s) => t >= s.in_s && t <= s.out_s);
+  if (hit < 0) {
+    const gap = (s: Seg) => Math.max(s.in_s - t, t - s.out_s);
+    segs.forEach((s, i) => {
+      if (s.in_s <= b && s.out_s >= a && (hit < 0 || gap(s) < gap(segs[hit]))) hit = i;
+    });
+  }
+  // An in that waits for its out can't lie in a finished segment.
+  const openLeft = (s: Seg) => (st.open != null && st.open > s.in_s && st.open < s.out_s ? null : st.open);
+  if (hit < 0) {
+    if (b - a < MIN_LEN) return same(st, "This video is too short to grab a part of it");
+    const seg: Seg = { in_s: a, out_s: b };
+    segs.push(seg);
+    segs.sort((x, y) => x.in_s - y.in_s);
+    const at = segs.indexOf(seg);
+    return { state: { segments: segs, open: openLeft(seg), last: at }, note: `Grabbed ${secs(b - a)}: ${fmtT(a)} to ${fmtT(b)}`, changed: true };
+  }
+  const s = segs[hit];
+  const was = { ...s };
+  const most = hit < segs.length - 1 ? segs[hit + 1].in_s : end;
+  s.in_s = Math.max(Math.min(s.in_s, a), hit > 0 ? segs[hit - 1].out_s : 0);
+  s.out_s = Math.min(Math.max(s.out_s, b), most);
+  delete s.reject;
+  const longer = () => s.out_s - s.in_s - (was.out_s - was.in_s) > 0.001;
+  if (!longer() && was.reject) return { state: { segments: segs, open: st.open, last: hit }, note: `${part(hit)} is kept again`, changed: true };
+  if (!longer()) s.out_s = Math.min(s.out_s + 1, most);
+  if (!longer()) return { state: { ...st, last: hit }, note: `${part(hit)} can't get longer: ${most === end ? "the video ends there" : "the next part begins there"}`, changed: false };
+  return { state: { segments: segs, open: openLeft(s), last: hit }, note: `${part(hit)} is ${secs(s.out_s - s.in_s)} now`, changed: true };
+}
+
+/** Shift+M: a second off the end of segment `i`. */
+export function shorten(st: MarkState, i: number, by = 1): MarkResult {
+  const s = st.segments[i];
+  if (!s) return same(st, "Grab a part first, with M");
+  const len = s.out_s - s.in_s;
+  if (len <= 1.001) return same(st, `${part(i)} is only ${secs(len)} long. Right-click it to remove it`);
+  const segs = st.segments.map((x) => ({ ...x }));
+  segs[i].out_s = Math.max(s.in_s + 1, s.out_s - by);
+  return { state: withSegs(st, segs, i), note: `${part(i)} is ${secs(segs[i].out_s - s.in_s)} now`, changed: true };
+}
+
+/** Stars on segment `i`; the same number again takes them off. */
+export function rateSeg(st: MarkState, i: number, stars: number): MarkResult {
+  const segs = st.segments.map((s) => ({ ...s }));
+  const s = segs[i];
+  if (!s || stars === (s.stars ?? 0) && !stars) return same(st, null);
+  s.stars = s.stars === stars ? 0 : stars;
+  if (!s.stars) delete s.stars;
+  return { state: withSegs(st, segs, i), note: `${part(i)}: ${s.stars ? "★".repeat(s.stars) : "no stars"}`, changed: true };
+}
+
+/** Reject segment `i`, or take that back. Its video is never touched by it. */
+export function rejectSeg(st: MarkState, i: number, on?: boolean): MarkResult {
+  const segs = st.segments.map((s) => ({ ...s }));
+  const s = segs[i];
+  if (!s || on === !!s.reject) return same(st, null);
+  if (s.reject) delete s.reject;
+  else s.reject = true;
+  return { state: withSegs(st, segs, i), note: s.reject ? `${part(i)} rejected. The video stays` : `${part(i)} is kept again`, changed: true };
+}
+
+/** The segments worth using: rejected ones are left out. An empty answer doesn't
+ *  say why: `toUse` does. */
+export const kept = (segs: readonly Seg[] | undefined): Seg[] => (segs ?? []).filter((s) => !s.reject);
+
+/** What of a clip goes into a film, a merge or an export. null = nothing is
+ *  marked, so the whole clip; none = every part is rejected, so nothing of it.
+ *  `only`: that part, rejected or not, because it was chosen by itself. */
+export function toUse(segs: readonly Seg[] | undefined, only: Seg | null = null): Seg[] | null {
+  if (!segs?.length) return null;
+  return segs.filter((s) => !s.reject || (!!only && Math.abs(only.in_s - s.in_s) < 0.001));
+}
+export const allRejected = (segs: readonly Seg[] | undefined): boolean => toUse(segs)?.length === 0;
+
+/** Parts as they were at some time, with the frames their crops have now. A
+ *  frame is placed in the export window and is no step of its own, so a step
+ *  back must not take it away. */
+export function withFrames(segs: readonly Seg[], now: readonly Seg[]): Seg[] {
+  return segs.map((s) => {
+    const shared = (o: Seg) => Math.min(o.out_s, s.out_s) - Math.max(o.in_s, s.in_s);
+    const same = now.reduce<Seg | null>((best, o) => (shared(o) > (best ? shared(best) : 0) ? o : best), null);
+    return same?.frame ? { ...s, frame: { ...same.frame } } : { ...s };
+  });
 }

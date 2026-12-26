@@ -27,7 +27,8 @@
   import { api } from "$lib/api";
   import { activity, fmtBytes } from "$lib/activity.svelte";
   import { pad } from "$lib/gamepad.svelte";
-  import { settings, GLIMPSE_MIN, GLIMPSE_MAX, type Accent, type FilmstripPos, type Surround, type Theme, type UiScale } from "$lib/settings.svelte";
+  import { SPEEDS } from "$lib/skim";
+  import { settings, type Accent, type FilmstripPos, type Surround, type Theme, type UiScale } from "$lib/settings.svelte";
   import { updates } from "$lib/updates.svelte";
   import type { LibraryInfo } from "$lib/types";
   import ControllerPanel from "./ControllerPanel.svelte";
@@ -80,7 +81,7 @@
   type Section = Exclude<SettingsPage, "excludes" | "controller">;
   const SECTIONS: { id: Section; title: string; blurb: string }[] = [
     { id: "appearance", title: "Appearance", blurb: "How FoxCull looks, and what the grid shows." },
-    { id: "playback", title: "Playback", blurb: "How videos play in the grid, in Focus and in Glimpse." },
+    { id: "playback", title: "Playback", blurb: "How videos play in the grid and in Focus, and how you run through them." },
     { id: "speed", title: "Speed & storage", blurb: "Building previews ahead of time, and what they take on disk." },
     { id: "files", title: "Files & catalog", blurb: "Deleting, the Trash, and the catalog that remembers your marks." },
     { id: "people", title: "People", blurb: "Who is in your photos. Found on this computer, and kept on it." },
@@ -109,7 +110,8 @@
 
     { id: "autoplay", section: "playback", card: "Videos", label: "Play videos when opened", desc: "A clip starts playing as soon as it opens in Focus.", keys: "autoplay auto play" },
     { id: "minimalBar", section: "playback", card: "Videos", label: "Minimal video bar", desc: "The controls shrink to a thin line until you hover, so the picture stays edge to edge.", keys: "transport controls hover player" },
-    { id: "glimpse", section: "playback", card: "Glimpse", label: "Glimpse speed", desc: "How fast Glimpse (Ctrl+Space) plays, as a multiple of real time: at 5×, a 20 s clip takes 4 s.", keys: "skim fast preview ctrl space speed" },
+    { id: "skim", section: "playback", card: "Skim and grab", label: "Skim starts at", desc: "N runs through a video at this speed, and pressing it again goes faster. At the end it goes on to the next video.", keys: "glimpse skim fast preview ctrl space speed n" },
+    { id: "grab", section: "playback", card: "Skim and grab", label: "M grabs", desc: "How much around what you see. Shift+M makes it a second shorter, M in the same part makes it longer.", keys: "grab moment segment part seconds m" },
 
     { id: "prepare", section: "speed", card: "Previews", label: "Prepare this folder", desc: "Builds every Focus preview and video poster now, so stepping through later never waits. Worth it on SD cards and spinning disks; on an SSD there's nothing to gain.", keys: "build previews precache cache warm thumbnails sd card slow", wide: true },
     { id: "cache", section: "speed", card: "Previews", label: "Preview cache", desc: "Thumbnails, previews and filmstrips for this drive, kept in its _FoxCull folder. Anything missing is rebuilt when it's needed.", keys: "disk space size thumbs storage" },
@@ -443,10 +445,16 @@
     {@render toggle(settings.s.videoAutoplay, (v) => settings.set({ videoAutoplay: v }), "Play videos when opened")}
   {:else if id === "minimalBar"}
     {@render toggle(settings.s.minimalVideoBar, (v) => settings.set({ minimalVideoBar: v }), "Minimal video bar")}
-  {:else if id === "glimpse"}
+  {:else if id === "skim"}
+    <div class="seg" role="radiogroup" aria-label="Skim starts at">
+      {#each SPEEDS as v (v)}
+        <button class:on={settings.s.skimStart === v} role="radio" aria-checked={settings.s.skimStart === v} onclick={() => settings.set({ skimStart: v })}>{v}×</button>
+      {/each}
+    </div>
+  {:else if id === "grab"}
     <span class="slider">
-      <input type="range" min={GLIMPSE_MIN} max={GLIMPSE_MAX} step="1" value={settings.s.glimpseSpeed} oninput={(e) => settings.set({ glimpseSpeed: +e.currentTarget.value })} aria-label="Glimpse speed" />
-      <span class="sliderVal">{settings.s.glimpseSpeed}×</span>
+      <input type="range" min="1" max="15" step="1" value={settings.s.grabSeconds} oninput={(e) => settings.set({ grabSeconds: +e.currentTarget.value })} aria-label="Seconds M grabs" />
+      <span class="sliderVal">{settings.s.grabSeconds} s</span>
     </span>
   {:else if id === "prepare"}
     <div class="prep">

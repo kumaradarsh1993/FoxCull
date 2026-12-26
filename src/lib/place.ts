@@ -156,11 +156,10 @@ export class Place<T extends Has> {
   }
 
   /** A folder was read. `again`: the one that is on screen, so you stay where you
-   *  are, with what is selected. `path`: the photo to be on instead; `index`: else
-   *  this one, in another folder. */
-  opened(c: Choice, now: readonly T[], o: { again: boolean; path?: string | null; index?: number; reviewing: boolean }): Choice {
+   *  are, with what is selected. `path`: the photo to be on instead. */
+  opened(c: Choice, now: readonly T[], o: { again: boolean; path?: string | null; reviewing: boolean }): Choice {
     const asked = o.path ? now.findIndex((t) => t.path === o.path || this.files(t).some((f) => f.path === o.path)) : -1;
-    const choice = this.keep(o.again ? this.go(c, now, asked) : only(now, asked >= 0 ? asked : (o.index ?? 0)), now);
+    const choice = this.keep(o.again ? this.go(c, now, asked) : only(now, Math.max(0, asked)), now);
     this.chosen = asked >= 0 || (o.again && this.chosen);
     this.reviewing = o.reviewing;
     if (!o.again || !o.reviewing) this.before = null;

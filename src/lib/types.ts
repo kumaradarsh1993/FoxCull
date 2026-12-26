@@ -47,6 +47,8 @@ export interface MediaItem {
   /** A video's marked in/out ranges (Focus → Mark range, else its trim).
    *  Absent = the whole clip. Each becomes a segment on the Edit timeline. */
   ranges?: VideoSegment[];
+  /** A clip exported from a video in the same list: that video. */
+  clip_of?: string;
   /** Taken out of its stack for good. */
   apart?: boolean;
 }
@@ -60,7 +62,8 @@ export interface ClipRef {
   ext: string;
   mtime: number;
   size: number;
-  /** In/out ranges marked in the library; empty = the whole clip. */
+  /** In/out ranges marked in the library, the rejected ones too; empty = the
+   *  whole clip (`toUse` in segments.ts). */
   ranges: VideoSegment[];
   missing?: boolean;
 }
@@ -137,10 +140,14 @@ export interface ScanReport {
   still_missing: number;
   scanned_files: number;
   elapsed_ms: number;
+  /** Old path, new path. */
+  moved: [string, string][];
 }
 
 export interface RelinkOutcome {
   relinked: number;
+  /** Old path, new path. */
+  moved: [string, string][];
   unresolved: string[];
 }
 
@@ -158,15 +165,31 @@ export interface MediaProbe {
   audio?: boolean;
 }
 
+/** A marked part of a video. */
 export interface VideoSegment {
   in_s: number;
   out_s: number;
+  /** 1 to 5; missing = none. */
+  stars?: number;
+  /** Not wanted: left out of exports, Merge, Reel and Edit. */
+  reject?: boolean;
+  /** Where it is cropped to another shape: the middle of the rectangle, in
+   *  parts of the picture, and how far it is zoomed in. The shape itself is
+   *  chosen when exporting. Missing = the middle of the picture. */
+  frame?: { x: number; y: number; zoom: number };
 }
 
-export interface SegmentExportOutcome {
-  exported: string[];
-  failed: string[];
-  errors: string[];
+/** The shape of an exported clip; "filmed" = its own, nothing changed. */
+export type ClipShape = "filmed" | "9:16" | "4:5" | "1:1";
+export interface ClipWanted {
+  path: string;
+  /** null = the whole video. */
+  in_s: number | null;
+  out_s: number | null;
+  stars: number;
+  frame: { x: number; y: number; zoom: number };
+  /** The day it was filmed (2026-10-12), for the name. */
+  date: string;
 }
 
 export interface TrashOutcome {

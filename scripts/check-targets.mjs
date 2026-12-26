@@ -28,7 +28,8 @@ const chance = (p) => rnd() < p;
 let serial = 0;
 const KIND = { nef: "raw", mp4: "video" };
 const file = (dir, name) => ({ path: `${dir}/${name}`, name, ext: name.split(".").pop().toLowerCase(), kind: KIND[name.split(".").pop().toLowerCase()] ?? "image", flag: null, rating: 0, n: serial++, order: rnd() });
-/** Single photos, RAW and JPEG, bursts, edits, videos with parts, an album by number. */
+/** Single photos, RAW and JPEG, bursts, edits, videos with parts and exported clips,
+ *  an album by number. */
 function shoot(dir) {
   const out = [];
   const shots = new Map();
@@ -44,7 +45,12 @@ function shoot(dir) {
     if (what === 0) (add(`R${id}.NEF`, t), add(`R${id}.JPG`, t));
     else if (what === 1) for (let i = 0; i < 3 + upTo(4); i++) add(`B${id}_${i}.JPG`, t + i * 200);
     else if (what === 2) (add(`E${id}.jpg`, t), add(`E${id}_crop.jpg`), chance(0.5) && add(`E${id}_ig.jpg`));
-    else if (what === 3) (add(`V${id}.mp4`), add(`V${id}_sub1.mp4`));
+    else if (what === 3) {
+      add(`V${id}.mp4`), add(`V${id}_sub1.mp4`);
+      const video = out.at(-2).path;
+      // Clips FoxCull exported from it: with it on screen, but no action on it goes to them.
+      for (let i = 0; i < upTo(3); i++) (add(`Fun ${id} ${i}.mp4`), (out.at(-1).clip_of = video));
+    }
     else if (what === 4) for (let i = 1; i < 4; i++) add(`Album${id}-${i}.jpg`);
     else add(`S${id}.JPG`, t);
   }
@@ -99,11 +105,11 @@ function library() {
       return st && { folded: folded(st), items: st.items };
     });
   };
-  const land = (again, path, index) => {
+  const land = (again, path) => {
     s.items = [...disk[s.dir].files];
     if (!again) (s.flipped = new Set()), (s.fresh = true); // the top stays the top until something is chosen
     lay();
-    s.c = place.opened(s.c, s.view, { again, path, index, reviewing: reviewing() });
+    s.c = place.opened(s.c, s.view, { again, path, reviewing: reviewing() });
     s.loading = false;
   };
   land(false);
@@ -112,6 +118,8 @@ function library() {
 
 // ── a session ───────────────────────────────────────────────────────────────
 const paths = (list) => list.map((f) => f.path).sort();
+/** The files a tile means to an action. */
+const meant = (files) => files.filter((f) => !files.some((v) => v.path === f.clip_of));
 let steps = 0;
 let marked = 0;
 function session() {
@@ -129,8 +137,10 @@ function session() {
     assert(lit.includes(here), `the photo you are on shows as selected: ${log}`);
     const seen = new Set(s.view.flatMap((t) => L.filesOf(t)).map((f) => f.path));
     for (const p of s.c.picked) assert(seen.has(p), `${p} is selected and not on screen: ${log}`);
-    assert.deepEqual(to, paths((lit.length > 1 ? lit : [here]).flatMap((t) => L.filesOf(t))), `an action goes to what is lit: ${log}`);
+    assert.deepEqual(to, paths((lit.length > 1 ? lit : [here]).flatMap((t) => meant(L.filesOf(t)))), `an action goes to what is lit: ${log}`);
   };
+  /** Every file behind what is lit. */
+  const under = () => new Set(s.view.filter((t) => isPicked(t, s.c.picked, L.filesOf)).flatMap((t) => paths(L.filesOf(t))));
   look();
   for (let k = 0; k < 40; k++) {
     steps++;
@@ -145,7 +155,7 @@ function session() {
       if (!s.loading) L.choose(only(s.view, i));
     } else if (n && what < 6) {
       const tile = s.view[i];
-      const mine = paths(L.filesOf(tile));
+      const mine = paths(meant(L.filesOf(tile)));
       L.choose(toggle(s.view, s.c, i, L.filesOf));
       const to = paths(L.targets());
       if (!lit.includes(tile.path)) assert.deepEqual(to, [...new Set([...before, ...mine])].sort(), `Ctrl+click adds one: ${log}`);
@@ -170,8 +180,7 @@ function session() {
       L.settle();
       const seen = new Set(s.view.flatMap((t) => L.filesOf(t)).map((f) => f.path));
       const left = lit.filter((p) => seen.has(p));
-      const to = paths(L.targets());
-      if (left.length && !(s.fresh && lit.length < 2)) assert(left.every((p) => to.includes(p)), `what is still there of a selection stays: ${log}`);
+      if (left.length && !(s.fresh && lit.length < 2)) assert(left.every((p) => under().has(p)), `what is still there of a selection stays: ${log}`);
     } else if (what === 12) {
       s.sort = s.sort === "name" ? "date" : "name";
       L.settle();
@@ -186,10 +195,13 @@ function session() {
       // Another folder: clicked, then read.
       s.loading = true;
       look();
-      const index = upTo(4);
       s.dir = s.dir === "A" ? "B" : "A";
-      L.land(false, null, index);
-      assert.deepEqual([s.c.at, L.targets().length > 0], [s.view.length ? Math.min(index, s.view.length - 1) : 0, s.view.length > 0]);
+      const asked = chance(0.5) ? L.disk[s.dir].files[0].path : null;
+      L.land(false, asked);
+      const found = s.view.findIndex((t) => L.filesOf(t).some((f) => f.path === asked));
+      const at = Math.max(0, found);
+      s.fresh = found < 0;
+      assert.deepEqual([s.c.at, s.c.picked.size], [s.view.length ? at : 0, s.view.length ? 1 : 0], `another folder: on the photo asked for, or the top: ${log}`);
     } else if (what === 15) {
       // A job ends: new files, the same folder again.
       const open = [...s.by.values()].filter((st) => !L.folded(st)).flatMap((st) => paths(st.items));
@@ -211,7 +223,7 @@ function session() {
       const to = paths(L.targets());
       const left = lit.filter((p) => !gone.has(p));
       assert(to.every((p) => !gone.has(p)));
-      if (left.length) assert(left.every((p) => to.includes(p)), `the rest of the selection stays: ${log}`);
+      if (left.length) assert(left.every((p) => under().has(p)), `the rest of the selection stays: ${log}`);
       const now = new Set([...s.by.values()].filter((st) => L.folded(st)).flatMap((st) => paths(st.items)));
       assert(open.every((p) => !now.has(p)), `an open burst stays open when its first frame goes: ${log}`);
     }

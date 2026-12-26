@@ -14,6 +14,8 @@ export interface StackFile {
   readonly name: string;
   readonly kind: string;
   readonly ext: string;
+  /** A clip exported from this video, wherever it lies. */
+  readonly clip_of?: string;
 }
 
 export interface StackEntry {
@@ -95,8 +97,14 @@ const still = (kind: string) => kind === "image" || kind === "raw";
 export function unitsOf(files: readonly StackFile[], apart: ReadonlySet<string>): Unit[] {
   const units = new Map<string, Unit>();
   const alone: Unit[] = [];
+  const listed = new Set(files.filter((f) => !f.clip_of).map((f) => f.path));
+  const clips: Named[] = [];
   files.forEach((file, order) => {
     const n = named(file, order);
+    if (file.clip_of && listed.has(file.clip_of) && !apart.has(file.path) && !apart.has(file.clip_of)) {
+      clips.push({ ...n, relation: "subclip" });
+      return;
+    }
     if (apart.has(file.path)) {
       alone.push({ dir: n.dir, root: n.stem, files: [n], apart: true });
       return;
@@ -123,7 +131,14 @@ export function unitsOf(files: readonly StackFile[], apart: ReadonlySet<string>)
       break;
     }
   }
-  return [...[...units.values()].flatMap(noAlbums), ...alone];
+  const all = [...units.values()].flatMap(noAlbums);
+  // Exported clips are with their video, whatever they are called and wherever
+  // they lie.
+  if (clips.length) {
+    const home = new Map(all.flatMap((u) => u.files.map((n): [string, Unit] => [n.file.path, u])));
+    for (const c of clips) home.get(c.file.clip_of!)?.files.push(c);
+  }
+  return [...all, ...alone];
 }
 
 /** Edits of one photo that differ only in their number, at most. */
@@ -350,32 +365,60 @@ export interface Marked {
   readonly kind: string;
   readonly flag: string | null;
   readonly rating: number;
+  readonly clip_of?: string;
 }
 
-/** The file that stands for a folded stack: one that is kept. In a burst the
- *  picked one, then the one with the most stars. */
+/** Without the clips that were made of a video that is among them: they are
+ *  files of their own, the good seconds, and no action on the video or on its
+ *  folded stack may take them along. (Rejecting a video rejected its clips once,
+ *  and "Also 1 rejected video" would have deleted all of them.) */
+export const ownFiles = <T extends { readonly path: string; readonly clip_of?: string }>(files: readonly T[]): T[] => {
+  if (!files.some((f) => f.clip_of)) return [...files];
+  const all = new Set(files.map((f) => f.path));
+  return files.filter((f) => !f.clip_of || !all.has(f.clip_of));
+};
+
+/** Files that can stand as one stack: a clip whose video isn't among them (a
+ *  filter hides it) is on its own. */
+export const withVideos = <T extends { readonly path: string; readonly clip_of?: string }>(files: readonly T[]): T[] => {
+  if (!files.some((f) => f.clip_of)) return [...files];
+  const all = new Set(files.map((f) => f.path));
+  return files.filter((f) => !f.clip_of || all.has(f.clip_of));
+};
+
+/** What a move takes: a clip that lies in another folder stays there when it is
+ *  chosen together with its video. */
+export const toMove = <T extends { readonly path: string; readonly clip_of?: string }>(files: readonly T[], elsewhere: (f: T) => boolean): T[] => {
+  const own = new Set(ownFiles(files));
+  return files.filter((f) => own.has(f) || !elsewhere(f));
+};
+
+/** The file that stands for a folded stack: one that is kept, and never a clip
+ *  made of its video, because a mark on the tile is for the video. In a burst
+ *  the picked one, then the one with the most stars. */
 export function coverOf<T extends Marked>(files: readonly T[], burst: boolean): T {
   let best: T | null = null;
   const score = (f: T) => (f.flag === "reject" ? -100 : 0) + (f.flag === "pick" ? 10 : 0) + (burst ? f.rating : 0);
-  for (const f of files) if (!best || score(f) > score(best)) best = f;
+  for (const f of ownFiles(files)) if (!best || score(f) > score(best)) best = f;
   return best!;
 }
 
 /** What a folded stack hides about its rejects: "RAW rejected", "7 of 8
  *  rejected"; null when all or none are. */
-export function partlyRejected(files: readonly Marked[]): { short: string; long: string } | null {
+export function partlyRejected(all: readonly Marked[]): { short: string; long: string } | null {
+  const files = ownFiles(all);
   const out = files.filter((f) => f.flag === "reject");
   if (!out.length || out.length === files.length) return null;
-  const all = (kind: string) => files.filter((f) => f.kind === kind).length === out.length && out.every((f) => f.kind === kind);
-  if (all("raw")) return { short: "RAW", long: "The RAW is rejected, the rest is kept" };
-  if (all("image") && files.some((f) => f.kind === "raw")) return { short: "JPEG", long: "The JPEG is rejected, the RAW is kept" };
+  const only = (kind: string) => files.filter((f) => f.kind === kind).length === out.length && out.every((f) => f.kind === kind);
+  if (only("raw")) return { short: "RAW", long: "The RAW is rejected, the rest is kept" };
+  if (only("image") && files.some((f) => f.kind === "raw")) return { short: "JPEG", long: "The JPEG is rejected, the RAW is kept" };
   return { short: `${out.length}`, long: `${out.length} of the ${files.length} files in this stack are rejected` };
 }
 
 /** THE rule for every action (marks, tags, events, moving, deleting, exporting,
- *  Edit, copying): a folded stack is one thing, so all its files are meant;
- *  open, each file is on its own. */
-export function expandTargets<T extends { readonly path: string }>(
+ *  Edit, copying): a folded stack is one thing, so all its own files are meant,
+ *  not the clips made of them; open, each file is on its own. */
+export function expandTargets<T extends { readonly path: string; readonly clip_of?: string }>(
   chosen: readonly T[],
   stackOf: (path: string) => { folded: boolean; items: readonly T[] } | undefined,
 ): T[] {
@@ -383,7 +426,7 @@ export function expandTargets<T extends { readonly path: string }>(
   const seen = new Set<string>();
   for (const it of chosen) {
     const s = stackOf(it.path);
-    for (const x of s?.folded ? s.items : [it]) {
+    for (const x of s?.folded ? ownFiles(s.items) : [it]) {
       if (seen.has(x.path)) continue;
       seen.add(x.path);
       out.push(x);

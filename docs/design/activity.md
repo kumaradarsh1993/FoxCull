@@ -72,7 +72,7 @@ finishes a large file, so what counts there is whether the process still reads, 
 | Finding faces | it waits on purpose while the computer is in use | 10 minutes, and only while it says it works |
 
 **Stop** is there for every job that can end between two pieces of work: what is done stays, half a file never
-does. **Pause** is there where nothing is lost by it: moves, copies, merges, photo exports, subclips, the Trash
+does. **Pause** is there where nothing is lost by it: moves, copies, merges, photo and clip exports, the Trash
 and the list for Google Photos. Film and reel exports have Stop and the queue, no Pause (decided 25 December 2026).
 
 **A drive that is full, locked or gone** ends the whole job with one sentence, instead of one error per file.

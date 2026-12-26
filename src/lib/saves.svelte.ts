@@ -63,6 +63,9 @@ export class Saves {
   tookBack: (to: Shown[]) => void = () => {};
   /** The open drive takes nothing (and he has been told). Set by the library. */
   blocked: () => boolean = () => false;
+  /** Another folder is being opened: what is still on screen may be another drive's
+   *  than the catalog. Set by the library. */
+  opening: () => boolean = () => false;
   /** Something is on its way: closing now would lose it. */
   waiting = $state(false);
   /** How the other kinds go back on screen. */

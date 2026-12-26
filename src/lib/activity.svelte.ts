@@ -199,7 +199,7 @@ function classify(id: string): { kind: JobKind; quiet: boolean } {
     case "edit":
     case "reel":
     case "export":
-    case "subclips":
+    case "clips":
     case "raw":
       return { kind: "export", quiet: false };
     case "prepare":

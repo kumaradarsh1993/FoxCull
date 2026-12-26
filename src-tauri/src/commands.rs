@@ -461,7 +461,7 @@ pub struct TreeDir {
     pub has_children: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct MediaItem {
     pub name: String,
     pub path: String,
@@ -488,6 +488,9 @@ pub struct MediaItem {
     /// Taken out of its stack for good (`library::set_apart`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub apart: bool,
+    /// A clip exported from a video in the same list: that video (`clips.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_of: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1701,6 +1704,7 @@ pub async fn list_folder_media(
                 missing: false,
                 ranges: Vec::new(),
                 apart: false,
+                clip_of: None,
             }
         })
         .collect();
@@ -1782,8 +1786,12 @@ pub async fn list_folder_media(
                 missing: true,
                 ranges: Vec::new(),
                 apart: false,
+                clip_of: None,
             });
         }
+    }
+    if let Some(root) = &root {
+        crate::clips::link(root, &catalog, &mut items);
     }
     crate::log::line(&format!(
         "SCAN dir={:?} folders={} recursive={} files={} walk={}ms total={}ms",
@@ -1809,7 +1817,7 @@ fn parse_duration_token(token: &str) -> Option<f64> {
     (secs > 0.0).then_some(secs)
 }
 
-fn parse_banner_duration(err: &str) -> f64 {
+pub(crate) fn parse_banner_duration(err: &str) -> f64 {
     err.find("Duration:")
         .and_then(|idx| {
             err[idx + "Duration:".len()..]
@@ -1853,7 +1861,7 @@ fn parse_banner_creation(err: &str) -> Option<i64> {
     None
 }
 
-fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
+pub(crate) fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 0.0f64;
@@ -1901,7 +1909,7 @@ fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
 /// Is the video stored on its side, to be turned a quarter when shown? Phones
 /// record an upright clip as 1920×1080 plus "rotate by -90". ffmpeg turns it
 /// while decoding, so every size we reason about has to be the turned one.
-fn stored_sideways(err: &str) -> bool {
+pub(crate) fn stored_sideways(err: &str) -> bool {
     err.lines()
         .find_map(|l| l.split("rotation of").nth(1))
         .and_then(|v| v.split_whitespace().next())
@@ -2652,7 +2660,7 @@ pub(crate) fn file_stamp(p: &Path) -> (i64, i64) {
 }
 
 /// ffmpeg's `-i` banner (stderr) for one file, or None if ffmpeg won't run.
-fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
+pub(crate) fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-i")
@@ -4005,6 +4013,7 @@ mod transfer_tests {
             dest_dir: std::fs::canonicalize(&dest_dir).unwrap(),
             dest_root: droot.clone(),
             copy_mode: copy,
+            names: Default::default(),
             cross_drive: root != droot,
         };
         let paths: Vec<String> = originals.iter().map(|(n, _)| root.join("Trip").join(n).to_string_lossy().to_string()).collect();
@@ -4489,55 +4498,9 @@ pub fn clear_trim(state: State<'_, AppState>, catalog: State<'_, Catalog>, path:
     catalog.clear_trim(&rel);
 }
 
-/// Export a lossless cut of `path` between in/out (seconds) next to the original
-/// as `<name>_cut.<ext>` (uniquified). No re-encode. Returns the new file path.
-#[tauri::command]
-pub async fn trim_video(
-    state: State<'_, AppState>,
-    path: String,
-    in_s: f64,
-    out_s: f64,
-) -> Result<String, String> {
-    let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
-    }
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".into());
-    let ext = src
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-    // Pick a non-colliding destination in the same folder.
-    let mut dest = src.with_file_name(format!("{stem}_cut.{ext}"));
-    let mut n = 2;
-    while dest.exists() {
-        dest = src.with_file_name(format!("{stem}_cut{n}.{ext}"));
-        n += 1;
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        video::trim(&ffmpeg, &src, in_s, out_s, &dest)
-            .map(|_| dest.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// Already-built H.264 proxy for a clip, if one is cached — lets the player
 /// fall back to it instantly on a decode failure without asking the user again.
 // ── quick editor export (timeline/crop/music) ───────────────────────────────
-
-#[derive(Serialize)]
-pub struct SegmentExportOutcome {
-    pub exported: Vec<String>,
-    pub failed: Vec<String>,
-    pub errors: Vec<String>,
-}
 
 fn clean_segments(segments: Vec<VideoSegment>) -> Vec<VideoSegment> {
     let mut out: Vec<VideoSegment> = segments
@@ -4546,22 +4509,11 @@ fn clean_segments(segments: Vec<VideoSegment>) -> Vec<VideoSegment> {
         .map(|s| VideoSegment {
             in_s: s.in_s.max(0.0),
             out_s: s.out_s.max(0.0),
+            more: s.more,
         })
         .collect();
     out.sort_by(|a, b| a.in_s.partial_cmp(&b.in_s).unwrap_or(std::cmp::Ordering::Equal));
     out
-}
-
-fn subclip_output_path(src: &Path, idx: usize) -> PathBuf {
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".into());
-    let ext = src
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-    uniquify(src.with_file_name(format!("{stem}_sub{idx:02}.{ext}")))
 }
 
 #[tauri::command]
@@ -4578,6 +4530,8 @@ pub fn get_video_segments(
 /// the catalog of the drive the clip is on, whichever drive the library is
 /// showing now. For the Merge and Reel windows, which outlive the library's
 /// folder: "nothing marked" must mean nothing is marked, not "another drive".
+/// With the rejected parts, marked as such: a video that has only those is not a
+/// video without any.
 #[tauri::command]
 pub fn video_ranges(
     state: State<'_, AppState>,
@@ -4632,78 +4586,6 @@ pub fn set_video_segments(
     catalog
         .set_video_segments(&rel, &clean_segments(segments))
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn export_video_segments(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    path: String,
-    segments: Vec<VideoSegment>,
-) -> Result<SegmentExportOutcome, String> {
-    let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
-    }
-    let segments = clean_segments(segments);
-    if segments.is_empty() {
-        return Err("no marked subclips to export".into());
-    }
-    let rel = rel_under(&root, &src);
-    catalog
-        .set_video_segments(&rel, &segments)
-        .map_err(|e| e.to_string())?;
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let total = segments.len() as u64;
-        let label = format!("Exporting {total} subclip{}", if total == 1 { "" } else { "s" });
-        let tell = |done: u64, state: &str, detail: Option<String>| {
-            emit_job(&app, Activity { id: "subclips".into(), label: label.clone(), done, total, state: state.into(), detail, cancellable: state == "running", ..Default::default() });
-        };
-        let stop = job_token("subclips");
-        tell(0, "running", None);
-        let mut out = SegmentExportOutcome {
-            exported: Vec::new(),
-            failed: Vec::new(),
-            errors: Vec::new(),
-        };
-        for (i, segment) in segments.iter().enumerate() {
-            crate::procs::hold("subclips", &stop);
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let dest = subclip_output_path(&src, i + 1);
-            let part = crate::exports::part_path(&dest);
-            crate::procs::scratch_add(&part);
-            let made = video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &part).and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| e.to_string()));
-            if made.is_err() {
-                let _ = std::fs::remove_file(&part);
-            }
-            crate::procs::scratch_remove(&part);
-            match made {
-                Ok(()) => out.exported.push(dest.to_string_lossy().to_string()),
-                Err(e) => {
-                    out.failed.push(src.to_string_lossy().to_string());
-                    out.errors.push(e);
-                }
-            }
-            tell(i as u64 + 1, "running", None);
-        }
-        job_finished("subclips", &stop);
-        crate::procs::set_paused("subclips", false);
-        match (stop.load(Ordering::SeqCst), out.errors.first()) {
-            (true, _) => tell(0, "cancelled", Some(format!("{} of {total} were saved before that", out.exported.len()))),
-            (_, Some(e)) => emit_job(&app, Activity { id: "subclips".into(), label: format!("{} of {total} subclips couldn't be saved", out.failed.len()), done: total, total, state: "error".into(), detail: Some(e.clone()), ..Default::default() }),
-            _ => emit_job(&app, Activity { id: "subclips".into(), label: format!("Saved {total} subclip{}", if total == 1 { "" } else { "s" }), done: total, total, state: "done".into(), ..Default::default() }),
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[derive(Clone, Deserialize)]
@@ -5005,26 +4887,26 @@ pub const EXPORT_CANCELLED: &str = "export cancelled";
 
 /// Progress + cancellation context for a watched export run.
 #[derive(Clone)]
-struct ExportWatch {
-    app: AppHandle,
+pub(crate) struct ExportWatch {
+    pub(crate) app: AppHandle,
     /// Activity id the run reports under: "edit-export" or "merge".
-    job: &'static str,
+    pub(crate) job: &'static str,
     /// This run's own Stop.
-    flag: Option<Arc<AtomicBool>>,
-    label: String,
+    pub(crate) flag: Option<Arc<AtomicBool>>,
+    pub(crate) label: String,
     /// Second line in the job centre ("Converting clip 3 of 12").
-    detail: Option<String>,
+    pub(crate) detail: Option<String>,
     /// Total output seconds (sum of clip durations) — drives the percentage.
-    total_s: f64,
+    pub(crate) total_s: f64,
     /// The slice of the whole job's 0-100 this run covers: a convert-merge
     /// runs one ffmpeg per clip and each reports only its own share.
-    base_pct: f64,
-    span_pct: f64,
+    pub(crate) base_pct: f64,
+    pub(crate) span_pct: f64,
     /// Size the finished file should come to (a lossless merge: the clips'
     /// sizes), so the job centre can say "12.4 of 44.1 GB · 410 MB/s".
     /// 0 = don't show sizes.
-    expect_bytes: u64,
-    started: Instant,
+    pub(crate) expect_bytes: u64,
+    pub(crate) started: Instant,
 }
 
 impl ExportWatch {
@@ -5032,7 +4914,7 @@ impl ExportWatch {
         self.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
             || crate::procs::quitting()
     }
-    fn emit(&self, pct: u64, state: &str) {
+    pub(crate) fn emit(&self, pct: u64, state: &str) {
         self.emit_with(pct as f64, state, 0);
     }
     /// `at`: percent of the whole job. `written`: bytes ffmpeg has written so far
@@ -5088,7 +4970,7 @@ fn file_label(p: &str) -> String {
 }
 
 /// "830 MB", "12.4 GB" — decimal units, as Finder and Explorer's drive sizes.
-fn fmt_bytes(b: u64) -> String {
+pub(crate) fn fmt_bytes(b: u64) -> String {
     let b = b as f64;
     if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)
@@ -5103,7 +4985,7 @@ fn fmt_bytes(b: u64) -> String {
 /// args before the output path), emits percentage events, and kills the child +
 /// deletes the partial `dest` when the run is stopped.
 /// stderr is drained on a side thread so a chatty ffmpeg can't deadlock the pipe.
-fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
+pub(crate) fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
     let Some(w) = watch else {
         return run_ffmpeg(cmd);
     };
@@ -5834,7 +5716,7 @@ fn export_why(e: &str, req: &EditExportRequest, dest: &Path) -> Option<String> {
 /// Run a re-encode, honouring the encoder choice (auto = NVENC then x264 on
 /// failure). Returns the mode string. `tonemap` controls whether HDR clips are
 /// tone-mapped this attempt.
-fn reencode_pick_encoder(
+pub(crate) fn reencode_pick_encoder(
     ffmpeg: &Path,
     req: &EditExportRequest,
     dest: &Path,
@@ -6519,6 +6401,8 @@ struct TransferPlan {
     dest_root: PathBuf,
     copy_mode: bool,
     cross_drive: bool,
+    /// The name each file gets there, by its path; missing = the one it has.
+    names: HashMap<String, String>,
 }
 
 /// Move or copy the files of a plan, reporting progress through `emit` (the
@@ -6600,7 +6484,8 @@ fn transfer_files(
         };
         let shown = name.to_string_lossy().to_string();
         report(done, total, i, &shown, true, &mut last_emit);
-        let target = uniquify(plan.dest_dir.join(name));
+        let named = plan.names.get(&*src.to_string_lossy()).map_or(name, |n| std::ffi::OsStr::new(n.as_str()));
+        let target = uniquify(plan.dest_dir.join(named));
         let caches = if plan.copy_mode { Vec::new() } else { cache_files_for(&plan.cache_dir, &src.to_string_lossy()) };
         let mut result: Result<(), String> = Err(String::new());
         if renames {
@@ -6687,7 +6572,8 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
     }
     let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
     crate::faces::cmds::carried(&resolve_library(data_root, &plan.dest_root).dir, &plan.dest_root, pairs);
-    let metas = catalog.export_entries(&froms);
+    let mut metas = catalog.export_entries(&froms);
+    crate::clips::along(&mut metas, pairs);
     let dest_lib = resolve_library(data_root, &plan.dest_root);
     if dest_lib.look.is_some() {
         return Err(format!("the catalog of {} can't be written to", crate::away::drive_name(&plan.dest_root)));
@@ -6727,6 +6613,9 @@ pub async fn move_media_files(
     dest: String,
     copy: Option<bool>,
     job: Option<String>,
+    // The name each of `paths` gets there: taking a move back gives a file that
+    // had to be called "a (2).jpg" its own name again.
+    names: Option<Vec<String>>,
 ) -> Result<MoveOutcome, String> {
     let copy_mode = copy.unwrap_or(false);
     let job = job.unwrap_or_else(|| "move".into());
@@ -6771,7 +6660,15 @@ pub async fn move_media_files(
     let cache_dir = state.cache_dir.lock().clone();
     let cancel = job_token(&job);
 
+    let plain = |n: &str| !n.is_empty() && !n.contains(['/', '\\', ':']) && media::is_media(Path::new(n));
+    let names = paths
+        .iter()
+        .zip(names.unwrap_or_default())
+        .filter(|(_, n)| plain(n))
+        .filter_map(|(p, n)| Some((canonical_file(Path::new(p)).ok()?.to_string_lossy().to_string(), n)))
+        .collect();
     let plan = TransferPlan {
+        names,
         root: root.clone(),
         lib,
         cache_dir,
@@ -6813,6 +6710,12 @@ pub async fn move_media_files(
     ));
     if !copy_mode {
         crate::films::moved(&app, out.files.iter().map(|f| (f.from.clone(), f.to.clone())).collect());
+    }
+    // As the library spells them: it finds its files by path.
+    let spell = root_state.map(|r| (r, root));
+    for f in &mut out.files {
+        f.from = crate::films::spelled(&f.from, spell.as_ref());
+        f.to = crate::films::spelled(&f.to, spell.as_ref());
     }
     Ok(out)
 }
@@ -6867,6 +6770,15 @@ pub struct ScanReport {
     /// needed because nothing was missing — the fast, common path).
     pub scanned_files: usize,
     pub elapsed_ms: u64,
+    /// Those it resolved: old path, new path, as the library shows them.
+    pub moved: Vec<(String, String)>,
+}
+
+/// For the undo list, which goes by path.
+fn shown_pairs(root: &Option<PathBuf>, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let Some(root) = root else { return Vec::new() };
+    let at = |rel: &str| crate::clips::join(root, rel).to_string_lossy().to_string();
+    pairs.iter().map(|(a, b)| (at(a), at(b))).collect()
 }
 
 /// Directory part of a rel-path ("" for a file at the library root).
@@ -7055,6 +6967,7 @@ pub async fn catalog_scan(
         .map_err(|e| format!("could not record missing files: {e}"))?;
 
     let report = ScanReport {
+        moved: shown_pairs(&root_state, &relinked),
         tracked: tracked_count,
         missing: missing_before,
         relinked: relinked.len(),
@@ -7116,6 +7029,8 @@ pub fn relink_missing(
 pub struct RelinkOutcome {
     pub relinked: usize,
     pub unresolved: Vec<String>,
+    /// Old path, new path.
+    pub moved: Vec<(String, String)>,
 }
 
 /// Relink every missing entry that used to live under `rel_dir` by looking for
@@ -7174,6 +7089,7 @@ pub fn relink_folder(
     Ok(RelinkOutcome {
         relinked: pairs.len(),
         unresolved,
+        moved: shown_pairs(&root_state, &pairs),
     })
 }
 

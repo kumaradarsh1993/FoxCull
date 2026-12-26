@@ -27,6 +27,10 @@ On writable drives, FoxCull creates one library folder at the drive root:
     "Forget" action removes them.
   - `cameras`: which camera took each file and when, read once from its header.
     A cache: it can be dropped and is read again.
+  - `video_segments`: the parts marked in a video. `more` is JSON with what a part
+    has besides its in and out: stars, reject, and the middle and zoom of its crop.
+  - `clips`: which video a clip in `FoxCull Clips` was exported from, and from
+    where to where. It only ties the two together in the library.
   - `removed`: every file deleted through FoxCull, for the list described below.
   - `apart`: files taken out of their stack for good. A moved file stays out.
   - `trash_marks`: the stars, labels, tags, events and cuts of files that are in
