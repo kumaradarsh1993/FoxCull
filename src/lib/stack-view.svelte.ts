@@ -49,7 +49,8 @@ class StackView {
   /** The open files as they were listed. */
   private files = $state.raw<MediaItem[]>([]);
   private apart = $state.raw<ReadonlySet<string>>(new Set());
-  /** Stacks that are the other way round than the rest. */
+  /** The files of the stacks that are the other way round than the rest. Files,
+   *  not stacks: a burst whose first frame is deleted is still the one you opened. */
   private flipped = $state.raw<ReadonlySet<string>>(new Set());
 
   /** A folder was opened or read again. */
@@ -76,6 +77,17 @@ class StackView {
   private stackOf = $derived.by(() => {
     const out = new Map<string, { stack: Stack; at: number }>();
     for (const stack of findStacks(this.units, this.shots)) stack.entries.forEach((e, at) => out.set(e.path, { stack, at }));
+    return out;
+  });
+
+  /** The stacks those files are in now. In doubt a stack is open: an action on a
+   *  folded one goes to all of it. */
+  private turned = $derived.by(() => {
+    const out = new Set<Stack>();
+    for (const p of this.flipped) {
+      const stack = this.stackOf.get(p)?.stack;
+      if (stack && (this.allFolded || stack.entries.every((e) => this.flipped.has(e.path)))) out.add(stack);
+    }
     return out;
   });
 
@@ -146,11 +158,11 @@ class StackView {
    *  side by side. */
   view = $derived.by(() => {
     if (!this.rows) return this.source().items;
-    const { allFolded, flipped } = this;
+    const { allFolded, turned } = this;
     const out: MediaItem[] = [];
     for (const { it, s } of this.rows) {
       if (!s) out.push(it);
-      else if (allFolded !== flipped.has(s.stack.id)) out.push(this.cover(s));
+      else if (allFolded !== turned.has(s.stack)) out.push(this.cover(s));
       else out.push(...s.items);
     }
     return out;
@@ -180,6 +192,11 @@ class StackView {
       return s && { folded: this.folded(s), items: s.items };
     });
   }
+  /** The files a tile stands for: itself, or all of a folded stack. */
+  filesOf = (tile: MediaItem): readonly MediaItem[] => {
+    const s = this.byPath.get(tile.path);
+    return s && this.folded(s) ? s.items : [tile];
+  };
 
   // ── folding ───────────────────────────────────────────────────────────────
 
@@ -187,11 +204,15 @@ class StackView {
     return settings.s.relatedMode === "collapsed";
   }
   folded(s: Shown): boolean {
-    return this.allFolded !== this.flipped.has(s.stack.id);
+    return this.allFolded !== this.turned.has(s.stack);
   }
   toggle(s: Shown) {
     const next = new Set(this.flipped);
-    if (!next.delete(s.stack.id)) next.add(s.stack.id);
+    const back = this.turned.has(s.stack);
+    for (const { path } of s.stack.entries) {
+      if (back) next.delete(path);
+      else next.add(path);
+    }
     this.flipped = next;
   }
   fold(all: boolean) {
@@ -204,8 +225,9 @@ class StackView {
   /** The shown files to reject when `path` is the one to keep. */
   /** The same for an export: each photo once, not its RAW and its JPEG. */
   once(files: readonly MediaItem[]): MediaItem[] {
+    const all = new Set(files.map((i) => i.path));
     const out = new Set<string>();
-    for (const s of new Set(files.map((i) => this.byPath.get(i.path)))) if (s && this.folded(s)) for (const p of twins(s.stack, s.items)) out.add(p);
+    for (const s of new Set(files.map((i) => this.byPath.get(i.path)))) if (s && this.folded(s)) for (const p of twins(s.stack, s.items.filter((i) => all.has(i.path)))) out.add(p);
     return files.filter((i) => !out.has(i.path));
   }
 

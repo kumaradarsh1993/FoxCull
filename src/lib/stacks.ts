@@ -123,7 +123,33 @@ export function unitsOf(files: readonly StackFile[], apart: ReadonlySet<string>)
       break;
     }
   }
-  return [...units.values(), ...alone];
+  return [...[...units.values()].flatMap(noAlbums), ...alone];
+}
+
+/** Edits of one photo that differ only in their number, at most. */
+const NUMBERED_MAX = 8;
+/** "Wedding-Export-1" to "Wedding-Export-300" are three hundred photos, not one:
+ *  other programs number an album like that, and rejecting it as a stack would
+ *  reject all of it. Names that differ only in a number are versions of one photo
+ *  when that photo is there too, and when they are few. */
+function noAlbums(u: Unit): Unit[] {
+  if (u.files.length < 2) return [u];
+  const home = u.files.some((n) => n.relation === "original");
+  const rows = new Map<string, Set<string>>();
+  for (const n of u.files) {
+    // (Parts cut from a video that is there are its parts, however many.)
+    if (n.relation !== "edit" && (home || n.relation !== "subclip")) continue;
+    const plain = n.stem.replace(/[_\-. (]*\d+\)?/g, "");
+    rows.set(plain, (rows.get(plain) ?? new Set()).add(n.stem));
+  }
+  const own = new Map<string, Unit>();
+  for (const names of rows.values()) if (names.size > (home ? NUMBERED_MAX : 1)) for (const s of names) own.set(s, { dir: u.dir, root: s, files: [] });
+  if (!own.size) return [u];
+  const rest = u.files.filter((n) => {
+    own.get(n.stem)?.files.push({ ...n, root: n.stem, relation: "original" });
+    return !own.has(n.stem);
+  });
+  return [...(rest.length ? [{ ...u, files: rest }] : []), ...own.values()];
 }
 
 // ── times: bursts, and RAW and JPEG in folders of their own ─────────────────
@@ -367,12 +393,15 @@ export function expandTargets<T extends { readonly path: string }>(
 }
 
 /** What an export leaves out of a folded stack: a RAW and its JPEG are one photo,
- *  so it is saved once. From the RAW, unless the RAW is rejected and the JPEG kept. */
+ *  so it is saved once. From the RAW, unless the RAW is rejected and the JPEG kept.
+ *  `files`: those that are exported. One whose other half isn't among them (a
+ *  filter hides it) stays. */
 export function twins(stack: Stack, files: readonly Marked[]): string[] {
   const flag = new Map(files.map((f) => [f.path, f.flag]));
+  const here = stack.entries.filter((e) => flag.has(e.path));
   const out: string[] = [];
-  for (const raw of stack.entries.filter((e) => e.role === "raw")) {
-    const jpegs = stack.entries.filter((e) => e.role === "jpeg" && e.shot === raw.shot);
+  for (const raw of here.filter((e) => e.role === "raw")) {
+    const jpegs = here.filter((e) => e.role === "jpeg" && e.shot === raw.shot);
     const kept = jpegs.some((e) => flag.get(e.path) !== "reject");
     if (flag.get(raw.path) === "reject" && kept) out.push(raw.path);
     else out.push(...jpegs.map((e) => e.path));

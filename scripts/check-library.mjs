@@ -162,5 +162,5 @@ for (const [was, at, now, want, why] of [
   ["abc", 1, "xyz", -1, "another folder"],
   ["abc", 1, "", -1, "an empty list"],
   ["", 0, "abc", -1, "from an empty list"],
-]) assert.equal(follow(L(was), at, L(now)), want, why);
+]) assert.equal(follow(L(was), at, (path) => now.indexOf(path)), want, why);
 console.log("ok: your place");

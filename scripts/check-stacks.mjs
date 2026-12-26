@@ -40,6 +40,20 @@ for (const [files, want, why] of [
   [none("D/a_crop.jpg", "D/a_ig.jpg"), "a_crop.jpg+a_ig.jpg", "edits whose original is gone"],
 ]) assert.equal(say(stacks(files)), want, why);
 assert.equal(stacks(none("D/a_crop.jpg", "D/a_ig.jpg"))[0].orphaned, true);
+
+// Numbered exports of other programs are an album, not versions of one photo: X
+// on such a stack would reject three hundred photos.
+const album = (n, name, ...more) => none(...more, ...Array.from({ length: n }, (_, i) => `D/${name(i + 1)}`));
+const none1 = (files, why) => assert.equal(say(stacks(files)), "", why);
+none1(album(300, (i) => `Wedding-Export-${i}.jpg`), "an album exported by number");
+none1(album(2, (i) => `Wedding-Export-${i}.jpg`), "two of them");
+none1(album(40, (i) => `Wedding-Export-${i}-final.jpg`), "a word after the number");
+none1(album(40, (i) => `Wedding export (${i}).jpg`), "numbers in brackets");
+none1(album(5, (i) => `v_sub${i}.mp4`), "parts of a video that is gone: each is another moment");
+none1(album(300, (i) => `Goa 2019 ${String(i).padStart(3, "0")}.jpg`, "D/Goa 2019.jpg"), "an album beside a photo with its name");
+assert.equal(say(stacks(album(2, (i) => `Wedding-Export-${i}.jpg`, "D/Wedding-Export-1.nef"))), "Wedding-Export-1.nef+Wedding-Export-1.jpg", "each has its own RAW still");
+assert.equal(stacks(album(3, (i) => `a_crop${i}.jpg`, "D/a.jpg"))[0].entries.length, 4, "three crops of a photo that is there");
+assert.equal(stacks(album(30, (i) => `v_sub${i}.mp4`, "D/v.mp4"))[0].entries.length, 31, "all parts of a video that is there");
 assert.equal(say(stacks(none("D/a.JPG", "D/a.NEF", "D/b.JPG", "D/b.NEF"), { apart: ["D/a.JPG", "D/a.NEF"] })), "b.NEF+b.JPG", "taken apart for good");
 
 // ── RAW and JPEG in folders of their own ───────────────────────────────────
@@ -110,7 +124,9 @@ const pair = stacks(none("D/a.JPG", "D/a.NEF"))[0];
 assert.deepEqual(twins(pair, [m("D/a.NEF"), m("D/a.JPG")]), ["D/a.JPG"], "one photo is exported once, from the RAW");
 assert.deepEqual(twins(pair, [m("D/a.NEF", "reject"), m("D/a.JPG")]), ["D/a.NEF"], "unless only the JPEG is kept");
 assert.deepEqual(twins(pair, [m("D/a.NEF", "reject"), m("D/a.JPG", "reject")]), ["D/a.JPG"]);
-assert.deepEqual(twins(mixed, []), ["D/a.JPG", "D/b.JPG", "D/c.JPG"], "each frame of a burst, crops stay");
+assert.deepEqual(twins(pair, [m("D/a.JPG")]), [], "a filter hides the RAW: the JPEG is exported");
+assert.deepEqual(twins(pair, [m("D/a.NEF", "reject")]), [], "or the JPEG: the RAW is");
+assert.deepEqual(twins(mixed, mixed.entries.map((e) => m(e.path))), ["D/a.JPG", "D/b.JPG", "D/c.JPG"], "each frame of a burst, crops stay");
 
 // ── speed ──────────────────────────────────────────────────────────────────
 const big = {};
