@@ -679,6 +679,25 @@ export function inARow(takes: Take[], t: number, track: number): Put[] {
   }
   return out;
 }
+/** Clips and songs from outside: the clips in a row, the songs in a row beside them. */
+export function broughtIn(takes: Take[], songs: Sound[], clip: { t: number; track: number }, song: { t: number; track: number }): Put[] {
+  const out = inARow(takes, clip.t, clip.track);
+  let from = q(Math.max(0, song.t));
+  for (const s of songs) {
+    const item = { ...s, start: from };
+    from = endOf(item);
+    out.push({ kind: "audio", track: song.track, item });
+  }
+  return out;
+}
+/** Put them down: what the drop does and what is drawn before it. With clips among
+ *  them (`aside`), those make the room; a three-minute song would push the film three
+ *  minutes on. */
+export function land(e: Edit, puts: Put[], aside = false): Edit {
+  const songs = puts.filter((p) => p.kind === "audio" && !p.item.link);
+  if (!songs.length || songs.length === puts.length) return putDown(e, puts, aside);
+  return putDown(putDown(e, puts.filter((p) => !songs.includes(p)), aside), songs);
+}
 /** Where a clip added "at the end" goes. */
 export const endOfTrack = (e: Edit, track = 0) => {
   const last = e.video[track]?.items.at(-1);

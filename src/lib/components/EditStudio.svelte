@@ -7,19 +7,19 @@
     photos: number;
     missing: number;
     other: number;
-    /** Names of videos that couldn't be read, so they were left out. */
-    unread: string[];
-    /** What they cut away where they landed: seconds, and of what. */
-    covered: string;
-    /** Where the last of them ends. */
-    end: number;
     paths: string[];
     /** Where they went, in words. */
     where: string;
+    /** Names of videos that couldn't be read, so they were left out. */
+    unread?: string[];
+    /** What they cut away where they landed: seconds, and of what. */
+    covered?: string;
+    /** Where the last of them ends. */
+    end?: number;
     /** The film was put away while they were being read: they aren't in it. */
     late?: true;
-    /** Take exactly these out again. */
-    undo: () => void;
+    /** Take exactly these out again. Gives back how to put them back, if it did. */
+    undo: () => (() => void) | void;
   };
   export type Note = (text: string, o?: { warn?: boolean; action?: { label: string; run: () => void }; about?: string }) => void;
 </script>
@@ -66,7 +66,8 @@
     filmLength,
     filmStart,
     find,
-    inARow,
+    broughtIn,
+    land,
     inStep,
     isEmpty as nothingIn,
     isLinked,
@@ -75,7 +76,7 @@
     move,
     moving,
     newId,
-    pasteInto,
+    pastePuts,
     patch,
     patchSound,
     patchTrack,
@@ -229,14 +230,17 @@
       settled();
     }
   }
-  /** Takes the last change back, or, when more was done since, just `ids` out.
-   *  Not when they covered something: that would stay gone without a word. */
-  function undoer(ids: string[], covers = false) {
+  /** For the Undo under a message: takes that change back, never a later one. When
+   *  more was done since, just `ids` come out; not when they covered something, that
+   *  would stay gone without a word. Gives back how to do it again, if it did. */
+  function undoer(ids: string[] = [], covers = false) {
     const after = history.now;
-    return () => {
+    return (): (() => void) | void => {
+      if (history.now !== after && (covers || !ids.length)) return note(`More was changed since. ${key("undo")} goes back step by step.`, { about: "clips" });
       if (history.now === after) undo();
-      else if (covers) note(`More was changed since. ${key("undo")} goes back step by step, and brings back what they covered.`, { about: "clips" });
       else change(remove(edit, new Set(ids)));
+      const now = history.now;
+      return history.now === after ? undefined : () => void (history.now === now && (now === edit) && (canRedo ? redo() : undo()));
     };
   }
 
@@ -288,6 +292,16 @@
   /** Files that aren't where they were, and files that are but can't be used. */
   let gone = $state.raw<Set<string>>(new Set());
   let bad = $state<Record<string, string>>({});
+  /** Files that are there and couldn't be read (another program has them, or they are
+   *  damaged). Tried again now and then: how often so far. */
+  let unread = $state.raw<ReadonlyMap<string, number>>(new Map());
+  function readable(path: string, yes: boolean) {
+    if (yes ? !unread.has(path) : gone.has(path)) return;
+    const next = new Map(unread);
+    if (yes) next.delete(path);
+    else next.set(path, (next.get(path) ?? 0) + 1);
+    unread = next;
+  }
   /** Files known to be there (and this window may open them). */
   let ready = $state.raw<Set<string>>(new Set());
   const facts: Record<string, FileFacts> = { ...first.files };
@@ -295,7 +309,9 @@
   let sizes = $derived(Object.fromEntries(Object.entries(probes).map(([p, x]) => [p, { w: x.width, h: x.height }]).filter(([, s]) => (s as { w: number }).w)) as Record<string, { w: number; h: number }>);
   let videoPaths = $derived([...new Set(clips.map((c) => c.path))]);
   let soundPaths = $derived([...new Set(soundsOf(edit).map((s) => s.path))]);
-  let reading = $derived(videoPaths.some((p) => !probes[p] && !gone.has(p)));
+  let reading = $derived(videoPaths.some((p) => !probes[p] && !gone.has(p) && !unread.has(p)));
+  /** Those of the film nothing is known about: without them it can't be exported. */
+  let cannot = $derived(videoPaths.filter((p) => !probes[p] && !gone.has(p) && unread.has(p)));
 
   // Every probe is an ffmpeg process: a few at a time, or a big drop pins the
   // computer.
@@ -303,12 +319,27 @@
   /** The photos among them. They are shown, and exported, as an upright picture
    *  of up to 3840 pixels that FoxCull makes from the file: RAW and HEIC too. */
   const photos = new Set(clipsOf(first.edit).filter((c) => c.still).map((c) => c.path));
-  async function photo(path: string): Promise<MediaProbe | null> {
+  const making3840 = new Map<string, Promise<MediaProbe>>();
+  function photo(path: string): Promise<MediaProbe> {
+    const had = making3840.get(path);
+    if (had) return had;
+    const p = drawPhoto(path)
+      .catch((why) => {
+        // Without a word about it the player would wait for this picture for ever.
+        if (!gone.has(path)) urls[path] = null;
+        throw why;
+      })
+      .finally(() => making3840.delete(path));
+    making3840.set(path, p);
+    return p;
+  }
+  async function drawPhoto(path: string): Promise<MediaProbe> {
     const src = address(path, await api.loupeSrc(path, 3840));
     const pic = new Image();
     pic.src = src;
     await pic.decode();
-    urls[path] = src;
+    if (!gone.has(path)) urls[path] = src;
+    delete bad[path];
     return { duration: STILL_FILE, width: pic.naturalWidth, height: pic.naturalHeight, fps: 0, codec: null, camera: null, captured: null, hdr: false, audio: false };
   }
   let busyProbes = 0;
@@ -326,14 +357,17 @@
         // of the film for good. Asked again the next time.
         if (!info?.width && !info?.duration) {
           asked.delete(path);
+          readable(path, false);
           return null;
         }
+        readable(path, true);
         probes[path] = info;
         // Filmed without sound, and only known now: it has none on the timeline.
         if (info.audio === false && info.width && !photos.has(path) && soundsOf(edit).some((s) => s.path === path)) void rewrite((e) => dropSilent(e, path));
         return info;
       } catch {
         asked.delete(path);
+        readable(path, false);
         return null;
       } finally {
         busyProbes--;
@@ -345,8 +379,13 @@
   }
   /** Where the player loads a file from: its playable copy when it has one. */
   async function locate(path: string) {
-    if (urls[path]) return;
-    if (photos.has(path)) return void photo(path).catch((e) => note(`${baseName(path)} can't be shown here: ${e}`, { warn: true }));
+    if (urls[path] || bad[path]) return;
+    if (photos.has(path))
+      return void photo(path).catch((e) => {
+        if (gone.has(path)) return;
+        bad[path] = `${baseName(path)} can't be shown here`;
+        note(`${bad[path]}: ${e}`, { warn: true, about: path });
+      });
     const proxy = await api.videoProxyCached(path).catch(() => null);
     if (!gone.has(path)) urls[path] = address(path, proxy ?? path);
   }
@@ -383,7 +422,8 @@
         asked.delete(p);
         if (had.size && had.size !== f.size) other.push(p);
       }
-      if (same && had.probe && !probes[p]) {
+      // (Which kind of HDR a clip has wasn't asked before.)
+      if (same && had.probe && !(had.probe.hdr && had.probe.pq == null) && !probes[p]) {
         probes[p] = had.probe;
         asked.set(p, Promise.resolve(had.probe));
       }
@@ -392,6 +432,7 @@
     if (there.length) {
       for (const p of there.filter((p) => gone.has(p))) {
         returns[p] = (returns[p] ?? 0) + 1;
+        delete bad[p]; // whatever went wrong, its drive was going
         // What was cut short is made after all.
         for (const made of [strips, posters, waves]) if (!made[p]) delete made[p];
         if (AUDIO.test(p) && waves[p]) urls[p] = address(p);
@@ -473,8 +514,18 @@
       // One is gone: are the others on its drive?
       if (!all && here.some((p) => gone.has(p))) await look(left.filter((p) => gone.has(drives.get(driveOf(p))!)));
       if (there.some((p) => missed.has(p))) stillAway();
+      await readAgain(all);
     } finally {
       checking = false;
+    }
+  }
+  /** Those that couldn't be read: a few times by itself, then when he comes back to
+   *  the window or asks for it (`all`). */
+  async function readAgain(all: boolean) {
+    for (const p of cannot) {
+      if (!all && (unread.get(p) ?? 0) > 3) continue;
+      if (await probe(p)) delete bad[p];
+      if (!urls[p]) void locate(p);
     }
   }
   const driveOf = (p: string) => /^([a-z]:|\\\\[^\\]+\\[^\\]+|\/Volumes\/[^/]+)/i.exec(p)?.[0].toLowerCase() ?? "";
@@ -536,10 +587,12 @@
     const paths = soundPaths.filter((p) => ready.has(p));
     untrack(() => {
       for (const p of paths) {
+        // Also when its outline is known: after its drive came back it has no address,
+        // and with its picture gone from the film nobody else asks for one.
+        if (!AUDIO.test(p)) void locate(p);
         if (p in waves) continue;
         waves[p] = null;
         if (!AUDIO.test(p)) {
-          void locate(p);
           films
             .wave(p)
             .then((w) => {
@@ -590,13 +643,14 @@
    *  piece of its own, a photo shows for a few seconds. In the order they were
    *  filmed. Missing files are counted, not lost quietly. */
   async function toTakes(refs: ClipRef[]): Promise<{ takes: Take[]; res: AddResult }> {
-    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, unread: [], covered: "", end: 0, paths: [], where: "", undo: () => {} };
+    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
     const look = clips.length && clips.every((c) => sameLook(c.look, clips[0].look)) ? clips[0].look : PLAIN;
     const usable = refs.filter((r) => {
       if (r.kind === "audio") return false; // songsFrom takes those
       if (r.missing) res.missing++;
-      else if (r.kind !== "video" && !isPhoto(r)) res.other++;
+      else if (isPhoto(r)) return true;
+      else if (r.kind !== "video") res.other++;
       else return true;
       return false;
     });
@@ -608,7 +662,7 @@
       const r = usable[i];
       // How long it is isn't known: a clip of a made-up length is no clip.
       if (!isPhoto(r) && !infos[i]) {
-        res.unread.push(r.name);
+        (res.unread ??= []).push(r.name);
         continue;
       }
       res.paths.push(r.path);
@@ -620,19 +674,19 @@
         res.photos++;
         continue;
       }
-      const duration = Math.max(MIN_S, infos[i]?.duration || 1);
-      let ranges = (r.ranges ?? [])
-        .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, duration - MIN_S)), outS: Math.min(duration, Math.max(x.out_s, 0)) }))
+      const whole = Math.max(MIN_S, infos[i]?.duration || 1);
+      let cuts = (r.ranges ?? [])
+        .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, whole - MIN_S)), outS: Math.min(whole, Math.max(x.out_s, 0)) }))
         .filter((x) => x.outS - x.inS >= MIN_S);
-      if (!ranges.length) ranges = [{ inS: 0, outS: duration }];
+      if (!cuts.length) cuts = [{ inS: 0, outS: whole }];
       const silent = infos[i]?.audio === false;
-      for (const cut of ranges)
+      for (const cut of cuts)
         takes.push({
-          clip: { id: newId(), ...about, ...cut, duration, ...framed },
-          sound: silent ? null : { id: newId(), ...about, ...cut, duration, volume: 1, fadeIn: 0, fadeOut: 0 },
+          clip: { id: newId(), ...about, ...cut, duration: whole, ...framed },
+          sound: silent ? null : { id: newId(), ...about, ...cut, duration: whole, volume: 1, fadeIn: 0, fadeOut: 0 },
         });
       res.clips++;
-      res.segments += ranges.length;
+      res.segments += cuts.length;
     }
     return { takes, res };
   }
@@ -645,27 +699,14 @@
     await letGo();
     if (!alive) return { ...res, late: true };
     const was = edit;
-    let next = edit;
-    const ids: string[] = [];
-    if (takes.length) {
-      const end = atTheEnd(edit);
-      const place = at?.kind === "video" ? at : { t: at?.t ?? end.t, track: at ? 0 : end.track, aside: !!at?.aside };
-      const puts = inARow(takes, place.t, place.track);
-      res.covered = place.aside ? "" : coversSaid(covered(edit, puts));
-      res.where = !at ? (clips.length ? "at the end" : "") : place.track ? `on V${place.track + 1}` : "";
-      next = putDown(next, puts, place.aside);
-      ids.push(...puts.map((p) => p.item.id));
-    }
-    let from = at?.t ?? songPlace(next);
-    for (const x of songs) {
-      const s = { ...x, start: from };
-      next = putDown(next, [{ kind: "audio", track: at?.kind === "audio" ? at.track : 1, item: s }]);
-      from = endOf(s);
-      ids.push(s.id);
-      res.songs++;
-    }
+    const puts = at ? putsAt(takes, songs, at.t, at.track, at.kind) : broughtIn(takes, songs, atTheEnd(edit), { t: songPlace(edit), track: 1 });
+    const ids = puts.map((p) => p.item.id);
     if (ids.length) {
-      change(next);
+      res.songs = songs.length;
+      res.covered = at?.aside ? "" : coversSaid(covered(edit, puts));
+      if (takes.length) res.where = !at ? (clips.length ? "at the end" : "") : puts[0].track ? `on V${puts[0].track + 1}` : "";
+      // The same as what was drawn while it was held.
+      change(land(edit, puts, !!at?.aside));
       res.undo = undoer(ids, !!res.covered);
       // Several don't stay selected: the next thing is to drag one of them, and
       // that would take all along.
@@ -685,7 +726,7 @@
   /** "They cover 2.1 s of DJI_0012.MP4" for the notice after a drop. */
   function coversSaid(hits: ReturnType<typeof covered>): string {
     const seen = hits.some((h) => h.kind === "video") ? hits.filter((h) => h.kind === "video") : hits;
-    if (!seen.length) return "";
+    if (seen.reduce((s, h) => s + h.b - h.a, 0) < 0.05) return "";
     const names = [...new Set(seen.map((h) => find(edit, h.id)?.item.name))];
     return `${seen.reduce((s, h) => s + h.b - h.a, 0).toFixed(1)} s of ${names.length === 1 ? names[0] : `${names.length} clips`}`;
   }
@@ -695,9 +736,9 @@
   export function unused(refs: ClipRef[]): ClipRef[] {
     const have = [...clips, ...soundsOf(edit)];
     return refs.flatMap((r) => {
+      if (isPhoto(r)) return have.some((c) => samePath(c.path, r.path)) ? [] : [r];
       const mine = have.filter((c) => samePath(c.path, r.path));
       if (!mine.length) return [r];
-      if (isPhoto(r)) return [];
       const ranges = (r.ranges ?? []).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
       return ranges.length ? [{ ...r, ranges }] : [];
     });
@@ -716,15 +757,10 @@
     const heard = await Promise.all(refs.filter((r) => r.kind === "audio").map((r) => songFrom(r.path)));
     if (mine === carrying) carried = { takes, songs: heard };
   }
-  function putsFor(at: number, track: number, kind: Kind): Put[] {
-    if (!carried) return [];
-    if (carried.takes.length) return inARow(carried.takes, at, kind === "video" ? track : 0);
-    let from = at;
-    return carried.songs.map((s) => {
-      const item = { ...s, start: from };
-      from = endOf(item);
-      return { kind: "audio", track, item };
-    });
+  const putsFor = (t: number, track: number, kind: Kind) => (carried ? putsAt(carried.takes, carried.songs, t, track, kind) : []);
+  /** Songs dropped on a picture track go to A2, clips dropped on a sound track to V1. */
+  function putsAt(takes: Take[], songs: Sound[], t: number, track: number, kind: Kind): Put[] {
+    return broughtIn(takes, songs, { t, track: kind === "video" ? track : 0 }, { t, track: kind === "audio" ? track : 1 });
   }
 
   // ── copy and paste ──────────────────────────────────────────────────────
@@ -746,17 +782,17 @@
     if (cut) change(remove(edit, sel));
   }
   export function pastePieces(p: Pieces, at: DropPlace) {
-    const got = pasteInto(edit, p, at.t, { video: at.kind === "video" ? at.track : spot.video, audio: at.kind === "audio" ? at.track : spot.audio }, at.aside);
-    const seen = p.items.some((x) => x.kind === "video");
-    const cut = at.aside ? 0 : Math.max(0, extent(edit) ? overlap(edit, at.t, at.t + piecesLength(p), seen ? at.track : -1) : 0);
-    change(got.edit);
-    const back = undoer(got.ids, cut > 0.05);
-    sel = new Set(got.ids);
+    const puts = pastePuts(edit, p, at.t, { video: at.kind === "video" ? at.track : spot.video, audio: at.kind === "audio" ? at.track : spot.audio });
+    // On every track it lands on, pictures and sounds.
+    const covers = at.aside ? "" : coversSaid(covered(edit, puts));
+    change(putDown(edit, puts, at.aside));
+    const ids = puts.map((x) => x.item.id);
+    const back = undoer(ids, !!covers);
+    sel = new Set(ids);
     // The next paste goes after it.
     seek(Math.min(extent(edit), at.t + piecesLength(p)));
-    note(cut > 0.05 ? `What you pasted covers ${cut.toFixed(1)} s of what was there. ${key("pasteAside")} moves the rest aside instead.` : "", { about: "clips", action: { label: "Undo", run: back } });
+    note(covers ? `What you pasted covers ${covers}. ${key("pasteAside")} moves the rest aside instead.` : "", { about: "clips", action: { label: "Undo", run: back } });
   }
-  const overlap = (e: Edit, a: number, b: number, track: number) => (e.video[track]?.items ?? []).reduce((s, c) => s + Math.max(0, Math.min(b, endOf(c)) - Math.max(a, c.start)), 0);
   export const isEmpty = () => nothingIn(edit);
 
   /** What just arrived and doesn't match, and what the export does about it. */
@@ -764,8 +800,8 @@
     const distinct = [...new Set(paths)];
     await Promise.all([...distinct, ...videoPaths].map(probe));
     const out: string[] = [];
-    const unread = distinct.filter((p) => !probes[p]?.width);
-    if (unread.length) out.push(`Couldn't read ${unread.map(baseName).join(", ")}. ${unread.length === 1 ? "It" : "They"} may not play or export.`);
+    const blind = distinct.filter((p) => !probes[p]?.width);
+    if (blind.length) out.push(`Couldn't read ${blind.map(baseName).join(", ")}. ${blind.length === 1 ? "It" : "They"} may not play or export.`);
     const off = distinct.map((p) => ({ p, why: differs(p) })).filter((x) => x.why);
     if (off.length && usual)
       out.push(
@@ -822,7 +858,7 @@
     change(r.edit);
     if (r.stayed.length) {
       const names = trackNames(edit, r.stayed);
-      note(`${names.join(" and ")} stayed where ${names.length === 1 ? "it was: something on it was" : "they were: something on them was"} in the way.`, { action: { label: "Undo", run: undo } });
+      note(`${names.join(" and ")} stayed where ${names.length === 1 ? "it was: something on it was" : "they were: something on them was"} in the way.`, { action: { label: "Undo", run: undoer() } });
     }
   }
   function cutHere(all = false) {
@@ -943,7 +979,7 @@
   export function clear() {
     if (empty) return;
     change(emptyEdit(edit.shape));
-    note("Cleared.", { action: { label: "Undo", run: undo } });
+    note("Cleared.", { action: { label: "Undo", run: undoer() } });
   }
   export const isBusy = () => busy();
   export const isFull = () => full;
@@ -1068,6 +1104,14 @@
         warn: true,
         action: { label: "Find it…", run: () => void findFile(away[0]) },
       });
+    if (cannot.length) {
+      const names = cannot.length > 2 ? `${cannot.length} clips` : cannot.map(baseName).join(" and ");
+      return note(`${names} can't be read, so this film can't be exported yet. Close other programs that may be using ${cannot.length === 1 ? "it" : "them"} and try again, or remove ${cannot.length === 1 ? "it" : "them"} from the film.`, {
+        warn: true,
+        about: "unread",
+        action: { label: "Try again", run: () => void readAgain(true).then(openExport) },
+      });
+    }
     sheet = true;
   };
   /** The frame on screen, as a picture beside the clip it's from. */
@@ -1344,7 +1388,7 @@
     </div>
   {/if}
 
-  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} title={named ? name : null} behind={exports.length} onclosegaps={() => closed(closeBlack(edit))} onclose={() => (sheet = false)} onexport={(req, p, hdr) => { sheet = false; onexport(req, p, hdr); }} />{/if}
+  {#if sheet}<EditExport {edit} probes={$state.snapshot(probes)} {reading} cannot={cannot.map(baseName)} title={named ? name : null} behind={exports.length} onclosegaps={() => closed(closeBlack(edit))} onclose={() => (sheet = false)} onexport={(req, p, hdr) => { sheet = false; onexport(req, p, hdr); }} />{/if}
   {#if menu}<ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onclose={() => (menu = null)} />{/if}
 </div>
 

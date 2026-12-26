@@ -29,7 +29,7 @@
     lengthOf,
     moving,
     onFrame,
-    putDown,
+    land,
     slip,
     steady,
     trim,
@@ -659,7 +659,7 @@
     const place = { t: at, track: row.track, kind, aside };
     if (!puts?.length) return void (landing = { at: place, next: null, ids: new Set(), hits: [] });
     const real = incoming!(at, row.track, kind);
-    landing = { at: place, next: steady(landed.ids, () => putDown(edit, real, aside)), ids: new Set(real.map((p) => p.item.id)), hits: aside ? [] : covered(edit, real) };
+    landing = { at: place, next: steady(landed.ids, () => land(edit, real, aside)), ids: new Set(real.map((p) => p.item.id)), hits: aside ? [] : covered(edit, real) };
     said = { x: e.clientX, y: e.clientY, lines: [exact(at), hitsSaid(landing.hits, edit) || (aside ? "The rest makes room" : "")].filter(Boolean) };
   }
   function left(e?: DragEvent) {
