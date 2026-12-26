@@ -182,6 +182,32 @@ pub fn hold_for_saves() -> bool {
     UNSAVED.load(SeqCst) && !QUIT_OK.load(SeqCst) && HELD.lock().get_or_insert_with(std::time::Instant::now).elapsed() < HOLD_AT_MOST
 }
 
+/// The update is downloaded and its installer closes FoxCull: work that runs is
+/// asked about first, and marks on their way are saved first. `false`: the library
+/// asks, and calls `install_update` with the answer.
+pub fn may_close_for_update(app: &AppHandle) -> bool {
+    let working = work_in_progress();
+    if !working && !hold_for_saves() {
+        return true;
+    }
+    if let (true, Some(main)) = (working, app.get_webview_window("main")) {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    let _ = app.emit_to("main", "confirm-install", working);
+    false
+}
+
+/// As `quit_app`, but the installer still has to start.
+pub fn stop_for_update() {
+    QUIT_OK.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::procs::kill_all_and_clean();
+}
+pub fn update_failed() {
+    QUIT_OK.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 // A shared scratchpad between windows: "clips" is the library's ⌘C (pasted
 // into the Edit window with ⌘V), "drag" is the drag in progress (read on a
 // drop in another window when the browser didn't carry the drag's own data

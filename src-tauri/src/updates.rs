@@ -1,9 +1,9 @@
 //! In-app updates — the shared module every Fox desktop app carries.
 //!
 //! This file is deliberately **identical** in wispr-fox, FoxCull, Fox MD
-//! (md-reader) and Fox Mark. Only the three constants in the "Per-app
-//! configuration" block below differ. If you fix something here, fix it in all
-//! four — a divergence is a bug, not a customisation.
+//! (md-reader) and Fox Mark. Only the "Per-app configuration" block below
+//! differs. If you fix something here, fix it in all four — a divergence is a
+//! bug, not a customisation.
 //!
 //! ## What it does
 //!
@@ -46,6 +46,8 @@
 //! otherwise download by hand; this is strictly less error-prone than that.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -58,6 +60,21 @@ const REPO: &str = "kumaradarsh1993/FoxCull";
 const PRODUCT: &str = "FoxCull";
 /// Token used in the User-Agent. GitHub 403s any API request without one.
 const UA_NAME: &str = "FoxCull";
+/// May the app be closed for the installer now? `false`: it asked its user
+/// first and calls `install_update` when they have decided.
+fn may_close(app: &AppHandle) -> bool {
+    crate::tool_windows::may_close_for_update(app)
+}
+/// End what still runs, just before the installer starts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stop_work() {
+    crate::tool_windows::stop_for_update();
+}
+/// The installer couldn't be started after all: the app stays.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn work_goes_on() {
+    crate::tool_windows::update_failed();
+}
 
 // ─── Everything below is shared ─────────────────────────────────────────────
 
@@ -160,6 +177,15 @@ pub struct UpdateProgress {
     pub downloaded: u64,
     pub total: u64,
     pub tag: String,
+}
+
+/// What came of an install.
+#[derive(Debug, Clone, Serialize)]
+pub struct Installing {
+    /// What to tell the user; empty when a question to them says it all.
+    pub note: String,
+    /// The installer runs and closes the app: there is nothing left to press.
+    pub closing: bool,
 }
 
 // ─── Version comparison ─────────────────────────────────────────────────────
@@ -426,13 +452,56 @@ fn staging_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// One download at a time, for the whole app: the panel that shows it can be
+/// closed and opened again meanwhile, and two would write into the same file.
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+struct Downloading;
+impl Downloading {
+    fn begin() -> Option<Self> {
+        (!DOWNLOADING.swap(true, Ordering::SeqCst)).then_some(Self)
+    }
+}
+impl Drop for Downloading {
+    fn drop(&mut self) {
+        DOWNLOADING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The installer that is complete and waits for its go.
+static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Start the installer that was downloaded, once whoever sits here has said what
+/// happens to running work. `stop`: end it now. Otherwise it has to be finished,
+/// and if it isn't, the question comes again.
+#[tauri::command(async)]
+pub fn install_update(app: AppHandle, stop: bool) -> Result<Installing, String> {
+    let one = Downloading::begin().ok_or("An update is being downloaded already.")?;
+    let ready = READY.lock().map_err(|e| e.to_string())?.clone();
+    let path = ready.filter(|p| p.is_file()).ok_or("The update isn't here any more. Press Install again.")?;
+    if !stop && can_self_install() && !may_close(&app) {
+        return Ok(Installing { note: String::new(), closing: false });
+    }
+    launch(&app, &path, one)
+}
+
+/// From here on nothing else may start: with `one` kept, a second press during the
+/// app's last second is refused.
+fn launch(app: &AppHandle, path: &Path, one: Downloading) -> Result<Installing, String> {
+    let note = launch_installer(app, path)?;
+    if can_self_install() {
+        std::mem::forget(one);
+    }
+    Ok(Installing { note, closing: can_self_install() })
+}
+
 /// Download the installer for `tag` and hand it to the OS.
 ///
 /// Takes a tag rather than a URL on purpose: the URL is re-resolved here from
 /// the GitHub API, so a compromised renderer cannot ask this to run an
-/// arbitrary download. Returns the path the installer was written to.
+/// arbitrary download.
 #[tauri::command]
-pub async fn download_and_install(app: AppHandle, tag: String) -> Result<String, String> {
+pub async fn download_and_install(app: AppHandle, tag: String) -> Result<Installing, String> {
+    let one = Downloading::begin().ok_or("An update is being downloaded already.")?;
     let releases = fetch_releases().await?;
     let rel = releases
         .iter()
@@ -448,6 +517,23 @@ pub async fn download_and_install(app: AppHandle, tag: String) -> Result<String,
         return Err("refusing to download: that asset is not hosted by GitHub".into());
     }
 
+    let dest = staging_dir(&app)?.join(&asset.name);
+    // Downloaded before, and the question about running work left unanswered.
+    let here = READY.lock().map_err(|e| e.to_string())?.as_ref() == Some(&dest) && dest.is_file();
+    if !here {
+        fetch_installer(&app, &tag, asset, &dest).await?;
+        *READY.lock().map_err(|e| e.to_string())? = Some(dest.clone());
+    }
+
+    // The download took a while, and work may have been started meanwhile.
+    if can_self_install() && !may_close(&app) {
+        return Ok(Installing { note: format!("{tag} is downloaded. It is installed when you say so."), closing: false });
+    }
+    launch(&app, &dest, one)
+}
+
+/// The transfer itself: into a `.part`, checked, and only then under its name.
+async fn fetch_installer(app: &AppHandle, tag: &str, asset: &GhAsset, dest: &Path) -> Result<(), String> {
     let emit = |phase: &'static str, downloaded: u64, total: u64| {
         let _ = app.emit(
             PROGRESS_EVENT,
@@ -455,7 +541,7 @@ pub async fn download_and_install(app: AppHandle, tag: String) -> Result<String,
                 phase,
                 downloaded,
                 total,
-                tag: tag.clone(),
+                tag: tag.to_string(),
             },
         );
     };
@@ -472,12 +558,13 @@ pub async fn download_and_install(app: AppHandle, tag: String) -> Result<String,
     }
 
     let total = resp.content_length().unwrap_or(asset.size);
-    let dest = staging_dir(&app)?.join(&asset.name);
+    // It gets its name only when it is complete: what has the name can be run.
+    let part = dest.with_file_name(format!("{}.part", asset.name));
 
     // Stream to disk so a 60 MB installer never sits in memory twice, and so
     // the progress bar reports something real rather than a fake spinner.
     let mut file =
-        std::fs::File::create(&dest).map_err(|e| format!("could not write {}: {e}", dest.display()))?;
+        std::fs::File::create(&part).map_err(|e| format!("could not write {}: {e}", part.display()))?;
     let mut downloaded: u64 = 0;
     let mut stream = resp;
     loop {
@@ -499,17 +586,18 @@ pub async fn download_and_install(app: AppHandle, tag: String) -> Result<String,
     // manual download would be — but it catches the realistic failure, which is
     // a truncated or interrupted transfer being handed to the OS as an .exe.
     emit("verifying", downloaded, total);
-    let written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let written = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     if asset.size > 0 && written != asset.size {
-        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&part);
         return Err(format!(
             "download incomplete ({written} of {} bytes) — not installing",
             asset.size
         ));
     }
 
+    std::fs::rename(&part, &dest).map_err(|e| format!("could not write {}: {e}", dest.display()))?;
     emit("launching", written, total);
-    launch_installer(&app, &dest)
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -540,9 +628,12 @@ fn launch_installer(app: &AppHandle, path: &Path) -> Result<String, String> {
         c
     };
 
-    cmd.creation_flags(DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("could not start the installer: {e}"))?;
+    // Before the installer, which ends this app itself when it is quick.
+    stop_work();
+    cmd.creation_flags(DETACHED_PROCESS).spawn().map_err(|e| {
+        work_goes_on();
+        format!("could not start the installer: {e}")
+    })?;
 
     // Give the installer a beat to take its own lock before this process
     // vanishes. Quitting instantly races it and looks like a crash; not
@@ -602,6 +693,14 @@ fn launch_installer(app: &AppHandle, path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_download_at_a_time() {
+        let one = Downloading::begin();
+        assert!(one.is_some() && Downloading::begin().is_none());
+        drop(one);
+        assert!(Downloading::begin().is_some());
+    }
 
     #[test]
     fn newer_compares_numerically_not_lexically() {

@@ -32,7 +32,7 @@
   import SettingsSheet, { type SettingsPage } from "$lib/components/SettingsSheet.svelte";
   import { keepInView } from "$lib/keep-in-view";
   import Welcome from "$lib/components/Welcome.svelte";
-  import { updates, primeUpdateCheck } from "$lib/updates.svelte";
+  import { updates, primeUpdateCheck, finishInstall, install } from "$lib/updates.svelte";
   import { glyphSvg } from "$lib/icons";
   import { isMac, MOD, REVEAL } from "$lib/platform";
   const MOUSE_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="6.5" y="3.5" width="11" height="17" rx="5.5"/><path d="M12 7v3"/></svg>`;
@@ -1035,6 +1035,27 @@
       })
       .catch(() => {});
     void api.onSaveFirst(() => void saveThenQuit()).catch(() => {});
+    // The same for an update: its installer closes FoxCull.
+    void api
+      .onConfirmInstall((working) => {
+        const go = () => finishInstall(true);
+        if (!working) return void saveThenQuit(go);
+        const running = activity.foreground.map((j) => j.label.split(" → ")[0]);
+        openAsk({
+          title: "The update is ready, but FoxCull is still working",
+          body:
+            (running.length ? `${running.join("\n")}\n\n` : "") +
+            "It can finish out of your way and install the update afterwards. If you stop it, what is done stays and nothing half finished is left.",
+          confirmLabel: "Finish first, then install",
+          onconfirm: () =>
+            closeLater.start(async () => {
+              await finishInstall(false);
+              if (install.error) await api.lookAtMe();
+            }),
+          other: { label: "Stop and install", run: () => void saveThenQuit(go) },
+        });
+      })
+      .catch(() => {});
     // Reopen the last folder AND land on the last photo we were looking at —
     // unless it was a whole system drive (C:\ or the Mac's startup disk). That
     // is the one folder whose scan costs minutes, so it is never re-run
@@ -1068,13 +1089,13 @@
     return () => clearTimeout(t);
   });
   let quitting = false;
-  async function saveThenQuit() {
+  async function saveThenQuit(go: () => Promise<unknown> = api.quitApp) {
     if (quitting) return;
     quitting = true;
     develop.save();
     const saved = await Promise.race([saves.settled().then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), SAVE_FIRST_MS))]);
     quitting = false;
-    if (saved && !saves.trouble) return void api.quitApp().catch(() => {});
+    if (saved && !saves.trouble) return void go().catch(() => {});
     openAsk({
       title: "Close without saving?",
       body: saved
@@ -1083,9 +1104,9 @@
       confirmLabel: "Try again",
       onconfirm: async () => {
         await saves.tryAgain();
-        await saveThenQuit();
+        await saveThenQuit(go);
       },
-      other: { label: "Close without saving", run: () => void api.quitApp().catch(() => {}) },
+      other: { label: "Close without saving", run: () => void go().catch(() => {}) },
     });
   }
 

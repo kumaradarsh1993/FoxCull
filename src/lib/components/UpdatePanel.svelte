@@ -16,15 +16,14 @@
   //
   // If you fix something here, fix it in all four — divergence is a bug.
 
-  import { onMount, onDestroy } from "svelte";
+  import { onMount } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     checkForUpdates,
-    downloadAndInstall,
-    onUpdateProgress,
+    install as job,
+    startInstall,
     updates as updateStore,
     type ReleaseInfo,
-    type UpdateProgress,
     type UpdateStatus,
   } from "$lib/updates.svelte";
 
@@ -38,12 +37,8 @@
   let status = $state<UpdateStatus | null>(updateStore.status);
   let checking = $state(false);
   let error = $state<string | null>(null);
-  let progress = $state<UpdateProgress | null>(null);
-  /** Tag currently installing, so only that card shows a busy state. */
-  let installing = $state<string | null>(null);
-  let installError = $state<string | null>(null);
-  let installNote = $state<string | null>(null);
-  let unlisten: (() => void) | undefined;
+  let progress = $derived(job.progress);
+  let installing = $derived(job.tag);
 
   async function check() {
     checking = true;
@@ -60,30 +55,12 @@
     }
   }
 
-  onMount(async () => {
+  onMount(() => {
     // Re-check on open even when the background prime already ran: the panel is
     // the one place the answer is visible, and a stale "up to date" here is
     // worse than one extra call.
     void check();
-    unlisten = await onUpdateProgress((p) => (progress = p));
   });
-  onDestroy(() => unlisten?.());
-
-  async function install(rel: ReleaseInfo) {
-    installing = rel.tag;
-    installError = null;
-    installNote = null;
-    progress = null;
-    try {
-      installNote = await downloadAndInstall(rel.tag);
-      // On Windows the app is about to exit; anything rendered now is on screen
-      // for a moment. Elsewhere the note is the actual instruction.
-      if (!status?.can_self_install) installing = null;
-    } catch (e) {
-      installError = String(e);
-      installing = null;
-    }
-  }
 
   function bytes(n: number): string {
     if (n < 1024) return `${n} B`;
@@ -193,7 +170,7 @@
           {#if rel.newer && rel.asset}
             <button
               class="fxu-btn primary"
-              onclick={() => install(rel)}
+              onclick={() => startInstall(rel.tag)}
               disabled={installing !== null}
             >
               {#if installing === rel.tag}
@@ -231,11 +208,11 @@
     {@render channel(status?.nightly ?? null, "nightly")}
   </div>
 
-  {#if installError}
-    <p class="fxu-err">{installError}</p>
+  {#if job.error}
+    <p class="fxu-err">{job.error}</p>
   {/if}
-  {#if installNote}
-    <p class="fxu-ok">{installNote}</p>
+  {#if job.note}
+    <p class="fxu-ok">{job.note}</p>
   {/if}
 
   {#if !compact}

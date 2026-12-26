@@ -106,6 +106,9 @@ export const api = {
     listen<string>("media-output", (e) => cb(e.payload)),
   /** The backend asks the library to confirm quitting with work running. */
   onConfirmQuit: (cb: () => void): Promise<UnlistenFn> => listen("confirm-quit", () => cb()),
+  /** An update is downloaded, but closing for it would end running work (true)
+   *  or lose marks that are being saved (false). */
+  onConfirmInstall: (cb: (working: boolean) => void): Promise<UnlistenFn> => listen<boolean>("confirm-install", (e) => cb(e.payload)),
   /** Marks or edits are on their way to the catalog: a close waits for them. */
   unsaved: (on: boolean) => invoke<void>("unsaved", { on }),
   /** The window was closed while something wasn't saved: save it, then quit. */

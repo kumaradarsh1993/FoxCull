@@ -209,6 +209,7 @@ pub fn run() {
             faces::cmds::faces_pictures,
             updates::update_status,
             updates::download_and_install,
+            updates::install_update,
             commands::set_library_root,
             commands::merge_again,
             jobs::work_running,

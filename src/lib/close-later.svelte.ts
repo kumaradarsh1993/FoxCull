@@ -16,8 +16,12 @@ class CloseLater {
   private since = 0;
   private idle = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private then: () => Promise<unknown> = api.quitApp;
 
-  start() {
+  /** `then`: what happens at the end instead of closing (the installer of an
+   *  update, which closes FoxCull itself). */
+  start(then: () => Promise<unknown> = api.quitApp) {
+    this.then = then;
     this.on = true;
     this.since = Date.now();
     this.idle = 0;
@@ -47,7 +51,7 @@ class CloseLater {
     await saves.settled();
     if (!this.on || saves.trouble) return;
     this.stay();
-    await api.quitApp().catch(() => {});
+    await this.then().catch(() => {});
   }
 }
 

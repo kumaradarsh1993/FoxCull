@@ -51,6 +51,14 @@ export interface UpdateProgress {
   tag: string;
 }
 
+/** What came of an install. */
+export interface Installing {
+  /** What to say; empty when a question says it all. */
+  note: string;
+  /** The installer runs and closes the app. */
+  closing: boolean;
+}
+
 /** Same event name in every app. Declared in `src-tauri/src/updates.rs`. */
 export const PROGRESS_EVENT = "update://progress";
 
@@ -59,7 +67,12 @@ export const checkForUpdates = () => invoke<UpdateStatus>("update_status");
 /** Takes a TAG, never a URL: the download URL is re-resolved in Rust so a
  *  compromised renderer cannot ask the app to run an arbitrary file. */
 export const downloadAndInstall = (tag: string) =>
-  invoke<string>("download_and_install", { tag });
+  invoke<Installing>("download_and_install", { tag });
+
+/** Start the installer that is downloaded and was held back because the app was
+ *  working. `stop`: end that work now. Otherwise it is asked about again if there
+ *  still is some. */
+export const installUpdate = (stop: boolean) => invoke<Installing>("install_update", { stop });
 
 export const onUpdateProgress = (cb: (p: UpdateProgress) => void) =>
   listen<UpdateProgress>(PROGRESS_EVENT, (e) => cb(e.payload));
@@ -76,6 +89,45 @@ export const updates = $state({
   available: false,
   status: null as UpdateStatus | null,
 });
+
+/** The one download that can run. Kept here and not in the panel: closing the
+ *  settings meanwhile must not bring the button back. */
+export const install = $state({
+  /** Tag being downloaded or installed, so only that card shows it. */
+  tag: null as string | null,
+  progress: null as UpdateProgress | null,
+  error: null as string | null,
+  note: null as string | null,
+});
+let listening = false;
+
+export async function startInstall(tag: string) {
+  if (install.tag) return;
+  Object.assign(install, { tag, progress: null, error: null, note: null });
+  try {
+    if (!listening) await onUpdateProgress((p) => (install.progress = p));
+    listening = true;
+    const done = await downloadAndInstall(tag);
+    install.note = done.note;
+    // On Windows the app is about to exit, unless it has a question first.
+    if (!done.closing) install.tag = null;
+  } catch (e) {
+    install.error = String(e);
+    install.tag = null;
+  }
+}
+
+/** After the question about running work. */
+export async function finishInstall(stop: boolean) {
+  install.error = null;
+  try {
+    const done = await installUpdate(stop);
+    if (done.note) install.note = done.note;
+    if (done.closing) install.tag ??= "";
+  } catch (e) {
+    install.error = String(e);
+  }
+}
 
 let inflight: Promise<void> | null = null;
 
