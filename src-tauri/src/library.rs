@@ -17,6 +17,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::cameras::{self, Shot, Sidecar};
 use crate::catalog::Catalog;
 use crate::commands::{emit_job, is_trash_dirname, job_finished, job_token, now, rel_of, rel_under, skip_built_in, Activity, AppState};
+use crate::drives;
 use crate::library_db::CameraRow;
 use crate::media;
 use crate::removed::{self, Here};
@@ -164,9 +165,7 @@ fn reads_like_takeout(p: &Path) -> bool {
 #[tauri::command]
 pub async fn set_apart(app: AppHandle, paths: Vec<String>, apart: bool) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = app.state::<AppState>().root.lock().clone();
-        let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
-        app.state::<Catalog>().set_apart(&rels, apart).map_err(|e| e.to_string())
+        crate::commands::marking(&app.state::<AppState>(), &paths, |rels| app.state::<Catalog>().set_apart(rels, apart))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -174,21 +173,112 @@ pub async fn set_apart(app: AppHandle, paths: Vec<String>, apart: bool) -> Resul
 
 // ── the list of deleted files, for Google Photos (`removed.rs`) ─────────────
 
-/// The drive in use, with a catalog connection of its own: a long job must go on
-/// writing to the drive it began with when another one is opened meanwhile.
+/// A drive as a job works with it: everything it needs, taken when it begins, and
+/// a catalog connection of its own. Another folder, or another drive, can be
+/// opened meanwhile; the job goes on where it began.
 pub(crate) struct Drive {
     pub db: Catalog,
+    /// The catalog's file.
+    pub file: PathBuf,
+    /// As it is written ("E:\"), and as the system knows it.
     pub root: PathBuf,
+    pub real: PathBuf,
     pub recycle: PathBuf,
+    /// FoxCull's folder for it, and the previews there.
+    pub lib: PathBuf,
+    pub cache: PathBuf,
+    /// The volume's own number, when it has one (`drives.rs`).
+    pub number: Option<String>,
 }
 
+impl Drive {
+    /// Is it still there, and still the same one? A card can be changed for
+    /// another between two batches, at the same letter.
+    pub fn same_as_before(&self) -> Result<(), String> {
+        let name = crate::away::drive_name(&self.root);
+        if !self.root.is_dir() {
+            return Err(format!("{name} isn't connected any more"));
+        }
+        if drives::differ(self.number.as_deref(), drives::number(&self.root).as_deref()) {
+            return Err(format!("{name} is another card now"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(db: Catalog, root: &Path, real: &Path) -> Self {
+        let lib = root.join("_FoxCull");
+        Self { db, file: root.join("catalog.sqlite"), root: root.into(), real: real.into(), recycle: real.join("FoxCull Trash"), cache: lib.join("thumbs"), lib, number: None }
+    }
+}
+
+/// The drive in use.
 pub(crate) fn drive(app: &AppHandle) -> Result<Drive, String> {
     let state = app.state::<AppState>();
-    let root = state.root.lock().clone().ok_or("open a folder first")?;
-    let recycle = state.recycle_dir.lock().clone();
-    let path = state.catalog_path.lock().clone();
-    let db = Catalog::open(&path).map_err(|e| format!("couldn't open the catalog: {e}"))?;
-    Ok(Drive { db, root, recycle })
+    let (root, recycle, file, lib, cache) = {
+        let _whole = drives::SWITCH.read();
+        let root = state.root.lock().clone().ok_or("open a folder first")?;
+        let own = (state.recycle_dir.lock().clone(), state.catalog_path.lock().clone(), state.lib_dir.lock().clone(), state.cache_dir.lock().clone());
+        (root, own.0, own.1, own.2, own.3)
+    };
+    let real = std::fs::canonicalize(&root).map_err(|_| format!("{} isn't connected", crate::away::drive_name(&root)))?;
+    let db = Catalog::open(&file).map_err(|e| format!("couldn't open the catalog: {e}"))?;
+    let number = drives::number(&root);
+    Ok(Drive { db, file, root, real, recycle, lib, cache, number })
+}
+
+/// Another drive than the one in use, to put files on. Its catalog is made when
+/// it has none; an error when it takes no marks.
+pub(crate) fn drive_at(data_root: &Path, root: &Path) -> Result<Drive, String> {
+    let lib = crate::commands::resolve_library(data_root, root);
+    if lib.look.is_some() {
+        return Err(format!("the catalog of {} can't be written to", crate::away::drive_name(root).replacen("Drive ", "drive ", 1)));
+    }
+    drive_of(root, &lib, drives::number(root))
+}
+
+fn drive_of(root: &Path, lib: &crate::commands::Library, number: Option<String>) -> Result<Drive, String> {
+    let said = |e: String| crate::away::said(root, &e);
+    let real = std::fs::canonicalize(root).map_err(|_| format!("{} isn't connected", crate::away::drive_name(root)))?;
+    std::fs::create_dir_all(&lib.dir).map_err(|e| said(e.to_string()))?;
+    let db = Catalog::open(&lib.catalog).map_err(|e| said(e.to_string()))?;
+    if !lib.on_drive {
+        drives::claim(&db, &lib.catalog, root, number.as_deref());
+    }
+    Ok(Drive { db, file: lib.catalog.clone(), root: root.into(), real, recycle: lib.recycle.clone(), lib: lib.dir.clone(), cache: lib.cache.clone(), number })
+}
+
+/// A drive was opened: complete what was under way there when FoxCull ended
+/// (`moves::finish`).
+pub(crate) fn finish_moves(app: &AppHandle, data_root: &Path, root: &Path, lib: &crate::commands::Library, number: Option<String>) {
+    let d = match drive_of(root, lib, number) {
+        Ok(d) => d,
+        Err(e) => return crate::log::line(&format!("MOVE what was under way can't be looked at: {e}")),
+    };
+    if d.db.under_way().is_ok_and(|w| w.is_empty()) {
+        return;
+    }
+    // The other drive of a pair: where it was, or by its number wherever it is
+    // now. One without a number only counts when the file is there.
+    let reach = |p: &crate::moves::Open| -> Option<Drive> {
+        let noted = PathBuf::from(p.other.as_ref()?);
+        let at = match &p.volume {
+            Some(v) => {
+                let all = std::iter::once(noted).chain(crate::commands::list_drives().into_iter().map(|t| PathBuf::from(t.path)));
+                all.into_iter().find(|r| r.is_dir() && drives::number(r).as_ref() == Some(v))?
+            }
+            None => Some(noted).filter(|r| crate::relink::same_file(p.stamp, crate::commands::file_stamp(&r.join(&p.dst))))?,
+        };
+        drive_at(data_root, &at).ok()
+    };
+    let end = crate::moves::finish(&d, &reach);
+    app.state::<Catalog>().lead();
+    let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+    if let Some(first) = end.twice.first() {
+        let name = first.rsplit('/').next().unwrap_or(first);
+        let detail = format!("FoxCull ended while {} being moved, so {} still at the old place too ({name}).", if end.twice.len() == 1 { "it was" } else { "they were" }, if end.twice.len() == 1 { "it is" } else { "they are" });
+        emit_job(app, Activity { id: "moves-twice".into(), label: format!("{} at both places", files(end.twice.len())), detail: Some(detail), done: 1, total: 1, state: "done".into(), ..Activity::default() });
+    }
 }
 
 /// Shows a job in the job centre once it has lasted a moment, and no more often
@@ -435,34 +525,8 @@ fn is_link(e: &std::fs::DirEntry) -> bool {
     }
 }
 
-/// Files that just went to the FoxCull Trash, as (Trash name, where they were,
-/// their name, when), with the marks they had. Noted before the catalog forgets
-/// them, so a restored file comes back as it was.
-pub(crate) fn note_trashed(db: &Catalog, rows: &[(String, String, String, i64)]) {
-    if rows.is_empty() {
-        return;
-    }
-    let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
-    let rels: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
-    let _ = db.add_trash_many(rows);
-    // The Trash can hand out a name again whose first file is long gone.
-    db.removed_purged(&names);
-    let _ = db.note_trashed(rows);
-    let marks: Vec<_> = names.iter().cloned().zip(db.export_entries(&rels)).collect();
-    let _ = db.keep_trash_marks(&marks);
-    db.forget(&rels);
-    crate::faces::cmds::forgotten(&rels);
-}
-
 /// After a job that wrote through its own connection: what the open catalog keeps
 /// in memory (Develop settings) is read again.
 pub(crate) fn reread_catalog(app: &AppHandle) {
     app.state::<Catalog>().lead();
-}
-
-/// Files that left the Trash some other way (emptied in Explorer): their rows
-/// stay on the list, their names are free again.
-pub(crate) fn trash_lost(db: &Catalog, names: &[String]) {
-    db.removed_purged(names);
-    db.drop_trash_marks(names);
 }

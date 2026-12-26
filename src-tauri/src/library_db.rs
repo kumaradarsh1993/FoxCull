@@ -77,7 +77,8 @@ pub(crate) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
             stored TEXT PRIMARY KEY,
             marks  TEXT NOT NULL
         );",
-    )
+    )?;
+    conn.execute_batch(crate::clips::TABLE)
 }
 
 fn camera_row(r: &Row<'_>, at: usize) -> rusqlite::Result<CameraRow> {
@@ -116,13 +117,15 @@ pub(crate) fn move_caches(conn: &Connection, from: &str, to: &str) -> rusqlite::
     for table in ["cameras", "durations", "shapes", "apart"] {
         conn.execute(&format!("UPDATE OR REPLACE {table} SET rel = ?2 WHERE rel = ?1"), params![from, to])?;
     }
-    Ok(())
+    crate::clips::moved(conn, from, to)
 }
 
-pub(crate) fn forget_caches(conn: &Connection, rel: &str) {
+pub(crate) fn forget_caches(conn: &Connection, rel: &str) -> rusqlite::Result<()> {
     for table in ["cameras", "durations", "shapes", "apart"] {
-        let _ = conn.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel]);
+        conn.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
     }
+    conn.execute("DELETE FROM clips WHERE rel = ?1", params![rel])?;
+    Ok(())
 }
 
 const REMOVED: &str =
@@ -140,6 +143,54 @@ fn removed_row(r: &Row<'_>) -> rusqlite::Result<RemovedRow> {
         shape: r.get::<_, Option<u32>>(11)?.zip(r.get::<_, Option<u32>>(12)?),
         removed_at: r.get(10)?,
     })
+}
+
+pub(crate) fn add_removed_in(conn: &Connection, rows: &[RemovedRow]) -> rusqlite::Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(rows.len());
+    for r in rows {
+        conn.prepare_cached(
+            "INSERT INTO removed(stored, rel, name, size, make, model, taken, taken_ms, sha1, removed_at, width, height)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?
+        .execute(params![
+            r.stored, r.rel, r.name, r.size, r.shot.make, r.shot.model, r.shot.taken, r.shot.taken_ms, r.sha1, r.removed_at,
+            r.shape.map(|s| s.0), r.shape.map(|s| s.1)
+        ])?;
+        ids.push(conn.last_insert_rowid());
+    }
+    Ok(ids)
+}
+
+/// Files that came into the Trash, as rows for the list of deleted ones.
+pub(crate) fn rows_of(files: &[crate::moves::Trashed]) -> Vec<RemovedRow> {
+    let row = |(stored, orig, name, at): &crate::moves::Trashed| RemovedRow {
+        stored: Some(stored.clone()),
+        rel: orig.clone(),
+        name: name.clone(),
+        removed_at: *at,
+        ..RemovedRow::default()
+    };
+    files.iter().map(row).collect()
+}
+
+/// The marks of files that come back from the Trash, as (their name there, where
+/// they are now). The reject only when a delete is undone: taking a file out of
+/// the Trash is the opposite of it.
+pub(crate) fn trash_marks_in(conn: &Connection, back: &[(String, String)], reject_too: bool) -> rusqlite::Result<Vec<(String, MediaMeta)>> {
+    let mut rows = Vec::new();
+    for (stored, rel) in back {
+        let json: Option<String> =
+            conn.query_row("SELECT marks FROM trash_marks WHERE stored = ?1", params![stored], |r| r.get(0)).optional()?;
+        if let Some(mut m) = json.and_then(|j| serde_json::from_str::<MediaMeta>(&j).ok()) {
+            if let Some((_, _, flag)) = &mut m.decision {
+                if !reject_too {
+                    *flag = None;
+                }
+            }
+            rows.push((rel.clone(), m));
+        }
+    }
+    Ok(rows)
 }
 
 impl Catalog {
@@ -201,18 +252,7 @@ impl Catalog {
     pub fn add_removed(&self, rows: &[RemovedRow]) -> rusqlite::Result<Vec<i64>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let mut ids = Vec::with_capacity(rows.len());
-        for r in rows {
-            tx.prepare_cached(
-                "INSERT INTO removed(stored, rel, name, size, make, model, taken, taken_ms, sha1, removed_at, width, height)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?
-            .execute(params![
-                r.stored, r.rel, r.name, r.size, r.shot.make, r.shot.model, r.shot.taken, r.shot.taken_ms, r.sha1, r.removed_at,
-                r.shape.map(|s| s.0), r.shape.map(|s| s.1)
-            ])?;
-            ids.push(tx.last_insert_rowid());
-        }
+        let ids = add_removed_in(&tx, rows)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -258,85 +298,11 @@ impl Catalog {
     pub fn note_trashed(&self, files: &[(String, String, String, i64)]) -> rusqlite::Result<()> {
         let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
         let known = self.removed_known(&names);
-        let rows: Vec<RemovedRow> = files
-            .iter()
-            .filter(|f| !known.contains(&f.0))
-            .map(|(stored, orig, name, at)| RemovedRow {
-                stored: Some(stored.clone()),
-                rel: orig.clone(),
-                name: name.clone(),
-                removed_at: *at,
-                ..RemovedRow::default()
-            })
-            .collect();
+        let rows: Vec<RemovedRow> = rows_of(files).into_iter().filter(|r| !r.stored.as_ref().is_some_and(|s| known.contains(s))).collect();
         if rows.is_empty() {
             return Ok(());
         }
         self.add_removed(&rows).map(|_| ())
-    }
-
-    /// The same small change for many names, in one write to the disk. (One write
-    /// each is a wait for the disk each: seconds for a few hundred on a hard drive.)
-    pub(crate) fn for_each(&self, sql: &str, names: &[String]) {
-        let mut guard = self.conn.lock();
-        let Ok(tx) = guard.transaction() else { return };
-        for n in names {
-            let _ = tx.execute(sql, params![n]);
-        }
-        let _ = tx.commit();
-    }
-
-    /// Back from the Trash: not deleted after all.
-    pub fn removed_restored(&self, stored: &[String]) {
-        self.for_each("DELETE FROM removed WHERE stored = ?1", stored);
-    }
-
-    /// Gone from the Trash for good. The row stays; its Trash name is free again.
-    pub fn removed_purged(&self, stored: &[String]) {
-        self.for_each("UPDATE removed SET stored = NULL WHERE stored = ?1", stored);
-    }
-
-    // ── marks of files in the Trash ─────────────────────────────────────────
-
-    /// Keep what the catalog knew about files before `forget` drops it.
-    pub fn keep_trash_marks(&self, rows: &[(String, MediaMeta)]) -> rusqlite::Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        for (stored, m) in rows {
-            if let Ok(json) = serde_json::to_string(m) {
-                tx.execute("INSERT OR REPLACE INTO trash_marks(stored, marks) VALUES(?1, ?2)", params![stored, json])?;
-            }
-        }
-        tx.commit()
-    }
-
-    /// Files restored from the Trash, as (Trash name, where they are now): their
-    /// stars, colours, tags, events and cuts come back. The reject only when a
-    /// delete is undone: taking a file out of the Trash is the opposite of it.
-    pub fn return_trash_marks(&self, back: &[(String, String)], reject_too: bool) -> rusqlite::Result<()> {
-        let mut rows = Vec::new();
-        {
-            let conn = self.conn.lock();
-            for (stored, rel) in back {
-                let json: Option<String> =
-                    conn.query_row("SELECT marks FROM trash_marks WHERE stored = ?1", params![stored], |r| r.get(0)).optional()?;
-                if let Some(mut m) = json.and_then(|j| serde_json::from_str::<MediaMeta>(&j).ok()) {
-                    if let Some((_, _, flag)) = &mut m.decision {
-                        if !reject_too {
-                            *flag = None;
-                        }
-                    }
-                    rows.push((rel.clone(), m));
-                }
-            }
-        }
-        self.import_entries(&rows)?;
-        self.drop_trash_marks(&back.iter().map(|b| b.0.clone()).collect::<Vec<_>>());
-        Ok(())
-    }
-
-    pub fn drop_trash_marks(&self, stored: &[String]) {
-        self.for_each("DELETE FROM trash_marks WHERE stored = ?1", stored);
     }
 }
 
@@ -360,7 +326,7 @@ mod tests {
         let c = temp("apart");
         c.set_apart(&["a/1.NEF".into(), "a/1.JPG".into()], true).unwrap();
         c.move_media_entries(&[("a/1.NEF".into(), "b/1.NEF".into())]).unwrap();
-        c.forget(&["a/1.JPG".into()]);
+        c.forget(&["a/1.JPG".into()]).unwrap();
         assert_eq!(c.apart_all(), HashSet::from(["b/1.NEF".to_string()]));
         c.set_apart(&["b/1.NEF".into()], false).unwrap();
         assert!(c.apart_all().is_empty());
@@ -387,10 +353,10 @@ mod tests {
 
         // To another drive and back out of the catalog.
         let other = temp("cams2");
-        let metas = c.export_entries(&["Keep/a.jpg".into()]);
+        let metas = c.export_entries(&["Keep/a.jpg".into()]).unwrap();
         other.import_entries(&[("x/a.jpg".into(), metas[0].clone())]).unwrap();
         assert_eq!(other.cameras_under("x")["x/a.jpg"], cam("SM-S918B", Some(100)));
-        c.forget(&["Keep/a.jpg".into()]);
+        c.forget(&["Keep/a.jpg".into()]).unwrap();
         assert!(c.cameras_under("Keep").is_empty());
     }
 
@@ -414,13 +380,14 @@ mod tests {
         assert_eq!(c.removed_pending().len(), 1);
         assert_eq!(c.removed_known(&["a.jpg".into(), "zz".into()]).len(), 1);
 
-        c.removed_restored(&["b.jpg".into()]);
-        c.removed_purged(&["a.jpg".into()]);
+        let back = |n: &str| c.back(&[(n.to_string(), format!("Pics/{n}"))], false).unwrap();
+        back("b.jpg");
+        c.purged(&["a.jpg".into()]).unwrap();
         let left = c.list_removed();
         assert_eq!(left.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["a.jpg", "c.jpg"]);
         assert_eq!((left[0].stored.clone(), left[0].sha1.as_deref(), left[0].shot.taken), (None, Some("aaa"), Some(50)));
         // A new file given the same Trash name later is another file.
-        c.removed_restored(&["a.jpg".into()]);
+        back("a.jpg");
         assert_eq!(c.list_removed().len(), 2);
         assert_eq!((left[0].size, left[0].shape, left[0].sha1.as_deref()), (11, Some((4, 3)), Some("aaa")));
         // Noting the Trash's files again adds only the new one.
@@ -439,19 +406,31 @@ mod tests {
         c.add_tag_many(&["Pics/a.jpg".into()], "family").unwrap();
         let ev = c.create_event("Trip").unwrap();
         c.add_to_event(ev, &["Pics/a.jpg".into()]).unwrap();
-        let metas = c.export_entries(&["Pics/a.jpg".into()]);
-        c.keep_trash_marks(&[("a.jpg".into(), metas[0].clone())]).unwrap();
-        c.forget(&["Pics/a.jpg".into()]);
+        c.set_event_cover(ev, Some("Pics/a.jpg")).unwrap();
+        c.set_apart(&["Pics/a.jpg".into()], true).unwrap();
+        c.trashed(&[("a.jpg".into(), "Pics/a.jpg".into(), "a.jpg".into(), 7)]).unwrap();
+        assert_eq!(c.export_entries(&["Pics/a.jpg".into()]).unwrap()[0], MediaMeta::default());
+        assert_eq!((c.list_trash().len(), c.list_removed().len()), (1, 1));
         c.prune_empty_events();
-        assert_eq!(c.export_entries(&["Pics/a.jpg".into()])[0], MediaMeta::default());
 
         // Restored beside a file that took its name meanwhile.
-        c.return_trash_marks(&[("a.jpg".into(), "Pics/a (2).jpg".into())], false).unwrap();
-        let m = &c.export_entries(&["Pics/a (2).jpg".into()])[0];
+        c.back(&[("a.jpg".into(), "Pics/a (2).jpg".into())], false).unwrap();
+        assert_eq!((c.list_trash().len(), c.list_removed().len()), (0, 0));
+        let m = &c.export_entries(&["Pics/a (2).jpg".into()]).unwrap()[0];
         assert_eq!(m.decision, Some((4, None, None)));
         assert_eq!((m.tags.clone(), m.events.clone()), (vec!["family".to_string()], vec!["Trip".to_string()]));
+        assert_eq!((m.apart, m.covers.clone()), (true, vec!["Trip".to_string()]), "out of its stack, and on the cover");
+        // A clip goes on belonging to its video.
+        c.set_clip("Clips/x 1.mp4", "Trip/x.mp4", 3.0, 7.0).unwrap();
+        c.trashed(&[("x 1.mp4".into(), "Clips/x 1.mp4".into(), "x 1.mp4".into(), 8)]).unwrap();
+        assert!(c.clip_sources().is_empty());
+        c.back(&[("x 1.mp4".into(), "Clips/x 1.mp4".into())], true).unwrap();
+        assert_eq!(c.clip_sources(), [("Clips/x 1.mp4".to_string(), "Trip/x.mp4".to_string())]);
+        assert_eq!(c.export_entries(&["Clips/x 1.mp4".into()]).unwrap()[0].clip, Some(("Trip/x.mp4".into(), 3.0, 7.0)));
+        // What an earlier version kept has no such thing in it.
+        assert_eq!(serde_json::from_str::<MediaMeta>("{\"tags\":[\"a\"]}").unwrap().clip, None);
         // Once only, and nothing for a file it never kept marks of.
-        c.return_trash_marks(&[("a.jpg".into(), "Pics/b.jpg".into()), ("zz".into(), "Pics/c.jpg".into())], true).unwrap();
-        assert_eq!(c.export_entries(&["Pics/b.jpg".into()])[0], MediaMeta::default());
+        c.back(&[("a.jpg".into(), "Pics/b.jpg".into()), ("zz".into(), "Pics/c.jpg".into())], true).unwrap();
+        assert_eq!(c.export_entries(&["Pics/b.jpg".into()]).unwrap()[0], MediaMeta::default());
     }
 }

@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 
 use parking_lot::Mutex;
@@ -237,9 +237,29 @@ pub fn scratch_remove(p: &Path) {
     journal::remove(p);
 }
 
+/// Files are being moved or copied: from the first byte to the last mark, also
+/// between two files.
+static WORKING: AtomicUsize = AtomicUsize::new(0);
+
+pub struct Working;
+
+pub fn working() -> Working {
+    WORKING.fetch_add(1, Ordering::SeqCst);
+    Working
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Anything still running or half-written that somebody waits for (asked
 /// before quitting).
 pub fn busy() -> bool {
+    if WORKING.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
     // A clip being made playable starts over by itself the next time.
     RUNNING.lock().values().any(|e| !e.job.is_empty() && !e.job.starts_with("proxy:")) || !SCRATCH.lock().is_empty()
 }
@@ -427,21 +447,24 @@ pub fn kill_all_and_clean() {
         }
         e.proc.kill();
     }
-    // Give the kernel a moment to close the files before deleting them.
-    if !entries.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    for p in entries.into_iter().filter_map(|e| e.partial) {
-        let _ = std::fs::remove_file(&p);
-        if !p.exists() {
-            journal::remove(&p);
-        }
-    }
+    // Files that are getting their place and their marks right now get both.
+    crate::moves::last_one();
+    // The system closes the files of a killed program in its own time, on a busy
+    // disk longer than a moment: tried again until they go, all of them within
+    // 1.5 s. What still stays is in the journal, and the next start removes it.
+    let till = std::time::Instant::now() + std::time::Duration::from_millis(1500);
     let scratch: Vec<PathBuf> = SCRATCH.lock().drain().collect();
-    for p in scratch {
-        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-        if !p.exists() {
-            journal::remove(&p);
+    for p in entries.into_iter().filter_map(|e| e.partial).chain(scratch) {
+        loop {
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            if !p.exists() {
+                journal::remove(&p);
+                break;
+            }
+            if std::time::Instant::now() >= till {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 }

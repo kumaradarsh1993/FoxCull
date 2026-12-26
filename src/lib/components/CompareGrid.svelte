@@ -7,6 +7,7 @@
   import { api } from "$lib/api";
   import { display, LOUPE_HD, LOUPE_4K } from "$lib/display.svelte";
   import { bestGrid, type PlayerState } from "$lib/second-screen";
+  import type { CutStep } from "$lib/segments";
   import { loadVideoPosterHires } from "$lib/thumbnail-loader";
   import { LABEL_VAR, type MediaItem, type VideoSegment } from "$lib/types";
   import Loupe from "./Loupe.svelte";
@@ -17,7 +18,8 @@
     onpick,
     onstate,
     onranges,
-    onchanged,
+    oncuts,
+    onexport,
     onclose,
     player = $bindable(null),
   }: {
@@ -26,7 +28,8 @@
     onpick: (path: string) => void;
     onstate?: (s: PlayerState) => void;
     onranges?: (path: string, ranges: VideoSegment[]) => void;
-    onchanged?: (path?: string | null) => void;
+    oncuts?: (step: CutStep) => void;
+    onexport?: (path: string, only: VideoSegment | null) => void;
     /** Draws a way out in the corner (the library; the second screen has its
      *  own on the strip). */
     onclose?: () => void;
@@ -68,7 +71,7 @@
     <div class="pane" class:on class:reject={it.flag === "reject"} onclick={() => !on && onpick(it.path)}>
       <div class="pic">
         {#if it.kind === "video" && on && !it.missing}
-          <Loupe item={it} bind:this={player} {onstate} {onranges} {onchanged} />
+          <Loupe item={it} bind:this={player} {onstate} {onranges} {oncuts} {onexport} />
         {:else if src[it.path]}
           <img
             src={src[it.path]}

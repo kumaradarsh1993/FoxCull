@@ -11,6 +11,7 @@
 
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { OriginInfo } from "$lib/origins.svelte";
+import type { Cuts, CutStep } from "$lib/segments";
 import type { Develop, MediaItem, VideoSegment } from "$lib/types";
 
 /** Where the viewer window is (Rust `ViewerInfo`). */
@@ -32,6 +33,8 @@ export interface ViewerShow {
   showInfo: boolean;
   /** Its camera and, for a Google Photos copy, the original. */
   origin: OriginInfo | null;
+  /** The video Skim goes on to; null = this is the last. */
+  nextVideo: string | null;
   casting: boolean;
   castState: string | null;
   /** Two to four items side by side, or null for one at a time. */
@@ -51,9 +54,14 @@ export type ViewerCmd =
   | { cmd: "seekTo"; frac: number; final: boolean }
   | { cmd: "in" }
   | { cmd: "out" }
-  | { cmd: "glimpse" }
+  | { cmd: "skim"; slower: boolean }
+  | { cmd: "grab" }
+  | { cmd: "shorten" }
+  | { cmd: "part"; what: "stars" | "reject" | "clear"; stars?: number }
+  /** An undone or redone change to a clip's parts. */
+  | { cmd: "cuts"; path: string; cuts: Cuts }
   | { cmd: "nudge"; dir: -1 | 1; big: boolean }
-  | { cmd: "clearMark" };
+  | { cmd: "letGo" };
 
 /** Viewer → library: the player's state, for the strip and the keys. */
 export interface PlayerState {
@@ -65,7 +73,14 @@ export interface PlayerState {
   open: number | null;
   /** An in/out marker is picked: ←/→ nudge it instead of changing item. */
   picked: boolean;
+  /** A part's label is up: stars and X are for that part. */
+  part: boolean;
+  /** Skimming at this speed; 0 = not. */
+  skim: number;
 }
+
+/** Something is going on in that player that Esc ends first. */
+export const canLetGo = (s: PlayerState | null) => !!s && (s.picked || s.part || s.skim > 0);
 
 /** Viewer → library: a key pressed over there. */
 export interface ViewerKey {
@@ -91,7 +106,11 @@ interface Events {
   /** The info panel's "Show the original". */
   "viewer-show-other": string;
   "viewer-ranges": { path: string; ranges: VideoSegment[] };
-  "viewer-output": string | null;
+  /** Parts were changed over there: a step to undo. */
+  "viewer-cuts": CutStep;
+  "viewer-export": { path: string; only: VideoSegment | null };
+  /** Skim got to the end: on to this video. */
+  "viewer-next": { path: string; why?: string };
   "viewer-closed": null;
 }
 

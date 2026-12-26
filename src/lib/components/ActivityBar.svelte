@@ -116,7 +116,7 @@
     return !j.stopping && activity.stalledFor(j) > 0;
   }
   /** Pause where nothing is lost by it: work that goes on exactly where it was. */
-  const canPause = (j: Job) => j.state === "running" && !j.queued && !j.stopping && !stuck(j) && /^(merge$|(move|copy|export-photos)-|trash|subclips$|removed-list$)/.test(j.id);
+  const canPause = (j: Job) => j.state === "running" && !j.queued && !j.stopping && !stuck(j) && /^(merge$|(move|copy|export-photos|clips)-|trash|removed-list$)/.test(j.id);
   function left(j: Job): string {
     void activity.tick;
     const e = activity.eta(j.id);

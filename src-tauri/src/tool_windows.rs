@@ -162,6 +162,26 @@ pub fn work_in_progress() -> bool {
     (crate::procs::busy() || crate::jobs::waiting_for_us()) && !QUIT_OK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Marks or edits that are on their way to the catalog, as the library says.
+static UNSAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since when a close has been held for them.
+static HELD: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const HOLD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(12);
+
+#[tauri::command]
+pub fn unsaved(on: bool) {
+    UNSAVED.store(on, std::sync::atomic::Ordering::SeqCst);
+    *HELD.lock() = None; // the library is there and answers
+}
+
+/// Something isn't saved yet, so the window stays open until it is: the library
+/// saves it and quits, or asks after a few seconds. One that doesn't answer any more
+/// can't hold the window for longer than that.
+pub fn hold_for_saves() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    UNSAVED.load(SeqCst) && !QUIT_OK.load(SeqCst) && HELD.lock().get_or_insert_with(std::time::Instant::now).elapsed() < HOLD_AT_MOST
+}
+
 // A shared scratchpad between windows: "clips" is the library's ⌘C (pasted
 // into the Edit window with ⌘V), "drag" is the drag in progress (read on a
 // drop in another window when the browser didn't carry the drag's own data

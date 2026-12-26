@@ -71,8 +71,12 @@ pub fn finish(db: &Catalog, recycle: &Path, only: Option<&HashSet<String>>, tick
     if !recycle.is_dir() {
         return;
     }
-    let trash: Vec<_> = db.list_trash().into_iter().map(|t| (t.stored, t.orig, t.name, t.deleted_at)).collect();
-    let _ = db.note_trashed(&trash);
+    {
+        // Not in the middle of a restore: its files would be noted as deleted.
+        let _hold = crate::moves::files();
+        let trash: Vec<_> = db.list_trash().into_iter().map(|t| (t.stored, t.orig, t.name, t.deleted_at)).collect();
+        let _ = db.note_trashed(&trash);
+    }
     let todo: Vec<(RemovedRow, u64)> = db
         .removed_pending()
         .into_iter()

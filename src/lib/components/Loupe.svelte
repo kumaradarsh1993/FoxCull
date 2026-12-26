@@ -1,6 +1,13 @@
 <script module lang="ts">
   /** An in point still waiting for its out, per clip, for this session. */
   const openIns = new Map<string, number>();
+
+  /** An undo of a clip that isn't open here. */
+  export function rememberOpen(path: string, open: number | null) {
+    if (open != null) openIns.set(path, open);
+    else openIns.delete(path);
+  }
+  export const openIn = (path: string) => openIns.get(path) ?? null;
 </script>
 
 <script lang="ts">
@@ -18,11 +25,19 @@
   import { settings } from "$lib/settings.svelte";
   import { display } from "$lib/display.svelte";
   import { ScrubEngine, paintFrame } from "$lib/scrub-engine";
+  import { Skimmer, nextSpeed } from "$lib/skim";
   import type { MediaItem, FilmstripInfo, MediaProbe, VideoSegment, ClipRef } from "$lib/types";
   import type { PlayerState } from "$lib/second-screen";
   import ContextMenu, { type MenuEntry } from "./ContextMenu.svelte";
   import {
     emptyMarks,
+    grab,
+    shorten,
+    rateSeg,
+    rejectSeg,
+    allRejected,
+    kept,
+    REACTION_S,
     markIn as ruleIn,
     markOut as ruleOut,
     moveEdge,
@@ -34,8 +49,12 @@
     snapFrame,
     totalLen,
     fmtT,
+    type Cuts,
+    type CutStep,
+    type MarkResult,
     type MarkState,
   } from "$lib/segments";
+  import PartLabel from "./PartLabel.svelte";
   import type { OriginInfo } from "$lib/origins.svelte";
   import PeopleHere from "./people/PeopleHere.svelte";
 
@@ -44,12 +63,15 @@
     showInfo = false,
     origin = null,
     onshow,
-    onchanged = () => {},
     ontransport = () => {},
     casting = false,
     castPlayerState = null,
     oncasttoggle = () => {},
     onranges = () => {},
+    oncuts = () => {},
+    onexport,
+    nextVideo,
+    onnext = () => {},
     onstate,
     covered = false,
     onshown = () => {},
@@ -67,7 +89,6 @@
     origin?: OriginInfo | null;
     /** Go to that other file. */
     onshow?: (path: string) => void;
-    onchanged?: (selectPath?: string | null) => void;
     /** Reports local player events. Cast mode ignores local play/pause and only
      *  forwards landed timeline seeks because the TV owns playback. */
     ontransport?: (state: { kind: "play" | "pause" | "seek"; paused: boolean; time: number }) => void;
@@ -77,6 +98,13 @@
     /** The clip's marked in/out ranges changed (the library's ✂ badge and
      *  what a drag to the Edit window carries). */
     onranges?: (path: string, ranges: VideoSegment[]) => void;
+    /** Parts were marked, moved, rated or removed: a step to undo. */
+    oncuts?: (step: CutStep) => void;
+    /** Export this clip's parts, or only that one. */
+    onexport?: (path: string, only: VideoSegment | null) => void;
+    /** Where Skim goes on after this clip. null: this is the last one. */
+    nextVideo?: string | null;
+    onnext?: (path: string, why?: string) => void;
     /** Where the video is, for a host that draws its own controls (the
      *  library's strip while this plays on the second screen). */
     onstate?: (s: PlayerState) => void;
@@ -172,9 +200,6 @@
   let markToast = $state<string | null>(null);
   let markToastTimer: ReturnType<typeof setTimeout> | undefined;
   let menu = $state<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
-  let exporting = $state(false);
-  let exportingSegments = $state(false);
-  let exportNote = $state<string | null>(null);
   let probe = $state<MediaProbe | null>(null);
   let clipToolsOpen = $state(false);
 
@@ -251,75 +276,137 @@
   function warmStage(e: ScrubEngine) {
     clearTimeout(warmTimer);
     warmTimer = setTimeout(() => {
-      if (engine !== e || canvasHold || scrubbing || glimpsing || !vid?.paused) return;
+      if (engine !== e || canvasHold || scrubbing || skim || !vid?.paused) return;
       e.request(cur, false, (f) => {
         if (engine === e && stageCanvas && !canvasHold) paintFrame(stageCanvas, f, stageW, stageH, e.index.rotation);
       });
     }, 350);
   }
 
-  // ── Glimpse: sweep the clip by its keyframes ──────────────────────────────
-  // The culling problem this solves: a long clip's cover frame tells you almost
-  // nothing, and dragging the playhead by hand to find out is work. Glimpse
-  // flips through the clip's own keyframes fast enough to be quick and slow
-  // enough to read — the way an editor thumbs through footage. It costs nothing
-  // extra: the keyframes are already indexed and the decoder is already hot.
-  let glimpsing = $state(false);
-  let glimpseTimer: ReturnType<typeof setTimeout> | undefined;
-  /// ~9 steps/sec. Faster reads as a smear; slower stops feeling like a sweep.
-  const GLIMPSE_TICK_MS = 110;
+  // ── Skim: run through the clip at 2x, 5x or 10x ($lib/skim.ts) ─────────────
+  // One key, pressed again for the next speed. It goes on into the next video,
+  // so a card full of long clips is one pass with a hand on two keys.
+  /** The speed; 0 = not skimming. Kept from clip to clip. */
+  let skim = $state(0);
+  let skimmer: Skimmer | null = null;
+  let playerWatch: ReturnType<typeof setInterval> | undefined;
+  /** How the last one went, for looking at from outside. */
+  export const skimStats = () => ({ skim, by: skimmer ? "frames" : skim ? "player" : null, ...(skimmer ?? lastSkim)?.stats });
+  let lastSkim: Skimmer | null = null;
+  if (import.meta.env.DEV) Object.assign(window, { __skim: skimStats });
 
-  function stopGlimpse(land = true) {
-    if (!glimpsing) return;
-    glimpsing = false;
-    clearTimeout(glimpseTimer);
-    // Land properly: the exact frame, then hand back to <video> — same
-    // treatment as releasing a drag, so stopping never leaves a rough frame up.
-    if (land && vid && engineReady) {
+  /** Ends what is moving, without saying what comes next. */
+  function endSkimmer() {
+    clearInterval(playerWatch);
+    if (skimmer) lastSkim = skimmer;
+    skimmer?.close();
+    skimmer = null;
+  }
+  function stopSkim(land = true) {
+    if (!skim) return;
+    const drawn = !!skimmer;
+    skim = 0;
+    endSkimmer();
+    ScrubEngine.dropEarly();
+    if (vid) {
+      vid.playbackRate = 1;
+      if (!drawn) vid.pause();
+    }
+    // Land properly: the exact frame, then back to <video>, as after a drag.
+    if (land && drawn && vid && engineReady) {
       paintStage(cur, true);
       vid.currentTime = cur;
       releaseHoldSoon();
     }
   }
 
-  export function toggleGlimpse() {
-    if (glimpsing) {
-      stopGlimpse();
-      return;
-    }
-    const e = engine;
-    const total = dur || e?.index.durationS || 0;
-    if (!e || !engineReady || total <= 0) return;
-    vid?.pause();
-    glimpsing = true;
-    // CONSTANT speed — a plain multiple of realtime, exactly like a player's
-    // 2x/5x. 5x means a 20-second clip takes 4 seconds and a 10-minute clip
-    // takes 2 minutes; the rate you see never depends on how long the clip is.
-    //
-    // It used to compress every clip into a fixed-length sweep instead (a
-    // 4-second floor, so short and long clips ran at wildly different apparent
-    // speeds). That is unlearnable — you could never build an instinct for what
-    // you were watching. The owner asked for the player-style multiplier and he
-    // is right.
-    //
-    // The picture still comes from keyframes, so at low multiples a tick can
-    // land inside the keyframe already on screen and simply repeat it. That is
-    // the honest trade: the CLOCK advances at exactly Nx, and the picture
-    // refreshes as often as the clip's own keyframes allow.
-    const perTick = settings.s.glimpseSpeed * (GLIMPSE_TICK_MS / 1000);
-    const step = () => {
-      if (!glimpsing) return;
-      const next = cur + perTick;
-      if (next >= total) {
-        cur = total;
-        stopGlimpse();
-        return;
+  /** The key: faster with each press, then from the first speed again. */
+  export function toggleSkim(slower = false) {
+    if (casting || !item || item.kind !== "video" || videoErr) return;
+    const to = nextSpeed(skim, settings.s.skimStart, slower);
+    if (!to) return stopSkim();
+    selMark = null;
+    runSkim(to);
+  }
+  /** Run at `speed` from where the clip is. Called again when it becomes able to. */
+  function runSkim(speed: number) {
+    skim = speed;
+    const e = engineReady ? engine : null;
+    if (speed <= 2 || (!e && !enginePending)) {
+      if (!vid || !dur) return; // it starts when the clip is open
+      if (skimmer) vid.currentTime = cur;
+      endSkimmer();
+      playerSkim(vid, speed);
+    } else if (e) framesSkim(e);
+    // else: the decoder is still opening the clip, and starts it.
+  }
+  function playerSkim(v: HTMLVideoElement, speed: number) {
+    if (cur >= dur - 0.05) v.currentTime = 0;
+    v.playbackRate = speed;
+    v.play().catch(() => {});
+    // Not every machine plays every clip at twice its speed.
+    let [t, at] = [v.currentTime, performance.now()];
+    clearInterval(playerWatch);
+    playerWatch = setInterval(() => {
+      const [t1, at1] = [v.currentTime, performance.now()];
+      const real = (at1 - at) / 1000;
+      if (v.paused || v.seeking) [t, at] = [t1, at1];
+      else if (real > 1.5) {
+        if (engineReady && engine && t1 - t < real * speed * 0.7) framesSkim(engine);
+        [t, at] = [t1, at1];
       }
-      cur = next;
-      paintStage(cur, false);
-      glimpseTimer = setTimeout(step, GLIMPSE_TICK_MS);
-    };
-    step();
+    }, 500);
+  }
+  const atEnd = (t: number) => t >= (dur || engine?.index.durationS || Infinity) - 0.05;
+  function framesSkim(e: ScrubEngine) {
+    const from = atEnd(cur) ? 0 : cur;
+    endSkimmer();
+    const mine = new Skimmer(item!.path, e.index, skim, from, {
+      box: () => ({ w: stageW, h: stageH }),
+      show: (c, t) => {
+        if (!stageCanvas || skimmer !== mine) return;
+        // The player goes on until there is something to put over it.
+        if (vid && !vid.paused) vid.pause();
+        if (stageCanvas.width !== c.width) stageCanvas.width = c.width;
+        if (stageCanvas.height !== c.height) stageCanvas.height = c.height;
+        stageCanvas.style.width = c.style.width;
+        stageCanvas.style.height = c.style.height;
+        stageCanvas.getContext("2d")?.drawImage(c, 0, 0);
+        canvasHold = true;
+        cur = t;
+        prepareNext();
+      },
+      end: () => {
+        if (skimmer === mine) skimEnded();
+      },
+      failed: () => {
+        if (skimmer !== mine) return;
+        endSkimmer();
+        api.logNote(`skim: the decoder gave up on ${item?.ext}`);
+        if (vid && dur) {
+          vid.currentTime = cur;
+          releaseHoldSoon();
+          playerSkim(vid, skim);
+        }
+      },
+    });
+    skimmer = mine;
+  }
+  /** The next clip is opened a few seconds early, so that it starts at once. */
+  function prepareNext() {
+    if (nextVideo && skim && settings.s.liveDecodeScrub && (dur - cur) / skim < 3) ScrubEngine.prepare(nextVideo);
+  }
+  function skimEnded(why?: string) {
+    const said = skim;
+    endSkimmer();
+    if (vid) vid.playbackRate = 1;
+    if (nextVideo && nextVideo !== item?.path) return onnext(nextVideo, why);
+    stopSkim(false);
+    if (vid && canvasHold) {
+      vid.currentTime = cur;
+      releaseHoldSoon();
+    }
+    if (said && nextVideo === null) toast("That was the last video");
   }
 
   function releaseHoldSoon() {
@@ -327,7 +414,7 @@
     holdTimer = setTimeout(releaseHold, 1500);
   }
   function onSeeked() {
-    releaseHold();
+    if (!skimmer) releaseHold();
     // A landed seek — the page throttles these before they reach the TV, so a
     // held shuttle trigger doesn't become a SEEK storm on the Chromecast.
     if (vid) ontransport({ kind: "seek", paused: vid.paused, time: vid.currentTime || 0 });
@@ -403,9 +490,12 @@
   // instead of a permanent thick bar eating vertical space. Turn the setting off
   // to pin the bar open like a classic player.
   let bottomHover = $state(false);
+  /** The part the stars and X mean now: its label is on the picture. It goes by
+   *  itself, so that a minute later 1-5 mean the video again. */
+  let partUp = $state<number | null>(null);
   let minimalBar = $derived(settings.s.minimalVideoBar);
   let showTransport = $derived(
-    !minimalBar || bottomHover || scrubbing || clipToolsOpen,
+    !minimalBar || bottomHover || scrubbing || clipToolsOpen || partUp != null,
   );
   function onStagePointerMove(e: PointerEvent) {
     const el = stageEl;
@@ -461,9 +551,9 @@
     cur = 0;
     marks = emptyMarks();
     selMark = null;
+    showPart(null);
     markToast = null;
     menu = null;
-    exportNote = null;
     probe = null;
     clipToolsOpen = false;
     // Reset the live-decode flags unconditionally, not just in the video
@@ -473,8 +563,8 @@
     engineReady = false;
     enginePending = false;
     releaseHold();
-    glimpsing = false;
-    clearTimeout(glimpseTimer);
+    endSkimmer();
+    if (it?.kind !== "video" || it.missing) skim = 0;
     strip = null;
     preview = null;
     scrubbing = false;
@@ -533,7 +623,7 @@
       if (settings.s.liveDecodeScrub) {
         enginePending = true;
         const openedAt = performance.now();
-        ScrubEngine.open(it.path, () => my !== epoch)
+        ScrubEngine.take(it.path, () => my !== epoch)
           .then((e) => {
             if (my !== epoch) {
               e.close();
@@ -543,6 +633,7 @@
             engineReady = true;
             enginePending = false;
             warmStage(e);
+            skimOn();
             // One line per clip, so any machine's log says plainly whether the
             // hardware decoder took it. This is the only way to answer "does
             // live scrub work on that other laptop" without being sat at it —
@@ -561,6 +652,7 @@
             enginePending = false;
             api.logNote(`scrub-engine FALLBACK ${it.ext} — ${err?.message ?? err}`);
             if (settings.s.liveScrub) ensureFilmstrip();
+            skimOn();
           });
       }
       api.videoScrubstripCached(it.path).then((s) => {
@@ -587,8 +679,7 @@
         engine = null;
         engineReady = false;
         releaseHold();
-        glimpsing = false;
-        clearTimeout(glimpseTimer);
+        endSkimmer();
       };
     }
     if (it.kind === "other") {
@@ -708,7 +799,13 @@
     if (vid.videoWidth === 0) {
       vid.pause();
       cannotPlay();
-    }
+    } else skimOn();
+  }
+  /** Skimming on into this clip, now that it's open or its decoder is there (or
+   *  never will be). Playing or not: with 5x asked for in the meantime, it is the
+   *  player that runs, at 2x. */
+  function skimOn() {
+    if (skim && !skimmer) runSkim(skim);
   }
 
   /** The original can't be shown. A converted preview cached earlier takes its
@@ -726,6 +823,7 @@
         vsrc = api.fileSrc(cached);
       } else {
         videoErr = true;
+        if (skim) skimEnded(`${item?.name} can't be played here, so it was skipped`);
       }
     });
   }
@@ -737,12 +835,8 @@
       return;
     }
     if (!vid) return;
-    // Play/pause always wins over a sweep in progress — pressing Space to stop
-    // a Glimpse and start watching is the obvious expectation.
-    if (glimpsing) {
-      stopGlimpse();
-      return;
-    }
+    // Space while skimming stops on the picture you see.
+    if (skim) return stopSkim();
     if (vid.paused) vid.play().catch(() => {});
     else vid.pause();
   }
@@ -767,6 +861,8 @@
     if (t < 0) t = 0;
     if (t > max) t = max;
     cur = t;
+    // And on from there: at the end, that is the next video.
+    if (skimmer && engine) return atEnd(t) ? skimEnded() : framesSkim(engine);
     seekTo(t / max);
     clearTimeout(seekIdleTimer);
     seekIdleTimer = setTimeout(() => seekTo(t / max, true), 240);
@@ -776,7 +872,7 @@
   export function seekToFrac(frac: number, final = true) {
     if (!vid) return;
     if (!scrubbing) {
-      stopGlimpse(false);
+      stopSkim(false);
       selMark = null;
       scrubbing = true;
       resumeAfterScrub = !vid.paused;
@@ -798,6 +894,8 @@
       segments: marks.segments.map((x) => ({ ...x })),
       open: marks.open,
       picked: !!selMark,
+      part: partUp != null,
+      skim,
     };
     untrack(() => onstate?.(s));
   });
@@ -806,6 +904,81 @@
   }
   export function setOutPoint() {
     markOutHere();
+  }
+
+  // ── parts grabbed in passing, and their stars (rules: $lib/segments.ts) ────
+  let partTimer: ReturnType<typeof setTimeout> | undefined;
+  let onLabel = $state(false);
+  /** Which part lights up, and how often it did (to light up again). */
+  let lit = $state({ part: -1, n: 0 });
+  const PART_MS = 6000;
+  function partStays() {
+    return onLabel || !!markDrag;
+  }
+  function showPart(i: number | null, stay = false) {
+    clearTimeout(partTimer);
+    partUp = i;
+    if (i == null) onLabel = false;
+    else if (!stay) partTimer = setTimeout(leavePart, PART_MS);
+  }
+  function leavePart() {
+    if (partStays()) partTimer = setTimeout(leavePart, 1500);
+    else showPart(null);
+  }
+  /** Take over what a rule answered, save it, and show the part it was about. */
+  function change(r: MarkResult, label: string) {
+    if (cutsRead !== "yes") return persistMarks(); // says why not
+    marks = r.state;
+    const at = r.state.last;
+    if (!r.changed) {
+      toast(r.note);
+      if (at != null) showPart(at);
+      return;
+    }
+    selMark = null;
+    if (at != null) {
+      showPart(at);
+      lit = { part: at, n: lit.n + 1 };
+    }
+    persistMarks(label);
+  }
+  /** M: the seconds around what is on screen; in a part already, more of it. */
+  export function grabHere() {
+    if (!item || item.kind !== "video" || !(dur > 0)) return;
+    const running = skim || (vid && !vid.paused ? 1 : 0);
+    const t = Math.max(0, cur - running * REACTION_S);
+    change(grab(marks, t, settings.s.grabSeconds, dur, frameRate()), "Grab");
+  }
+  /** Shift+M: a second off the end of the one just grabbed. */
+  export function shortenPart() {
+    if (item?.kind === "video") change(shorten(marks, partUp ?? marks.last ?? -1), "Shorten a part");
+  }
+  /** Stars, X and U while a part's label is up. False: they mean the video. */
+  export function ratePart(stars: number): boolean {
+    if (partUp == null) return false;
+    change(rateSeg(marks, partUp, stars), "Stars on a part");
+    return true;
+  }
+  export function rejectPart(on?: boolean): boolean {
+    if (partUp == null) return false;
+    change(rejectSeg(marks, partUp, on), "Reject a part");
+    return true;
+  }
+  export function clearPart(): boolean {
+    if (partUp == null) return false;
+    const i = partUp;
+    const none = rejectSeg(rateSeg(marks, i, 0).state, i, false).state;
+    change({ state: none, note: `Part ${i + 1} has no marks`, changed: JSON.stringify(none.segments) !== JSON.stringify(marks.segments) }, "Clear a part");
+    return true;
+  }
+  /** An undo or redo, saved by the library: show it if it's this clip. */
+  export function showCuts(path: string, c: Cuts) {
+    rememberOpen(path, c.open);
+    if (item?.path !== path) return;
+    cuts = c.segments.map((x) => ({ ...x }));
+    marks = { segments: c.segments.map((x) => ({ ...x })), open: c.open, last: null };
+    selMark = null;
+    showPart(null);
   }
   /** ←/→ while a marker is picked: move it one frame (Shift: ten). Returns
    *  whether it took the key (else the page moves to the next item). */
@@ -826,14 +999,16 @@
     marks = moveEdge(marks, m.seg, m.edge, t, dur);
     const now = marks.segments[m.seg];
     showFrame(m.edge === "in" ? now.in_s : now.out_s);
-    persistMarks();
+    persistMarks("Move a marker", `${m.seg}${m.edge}`);
     return true;
   }
-  /** Esc: let go of a picked marker first. */
-  export function clearMarkSelection(): boolean {
-    if (!selMark && !menu) return false;
-    selMark = null;
-    menu = null;
+  /** Esc: first out of what is going on here, one thing at a time. */
+  export function letGo(): boolean {
+    if (menu) menu = null;
+    else if (skim) stopSkim();
+    else if (partUp != null) showPart(null);
+    else if (selMark) selMark = null;
+    else return false;
     return true;
   }
 
@@ -929,8 +1104,9 @@
       .catch(() => {});
   }
   function onTrackDown(e: PointerEvent) {
-    stopGlimpse(false); // taking the playhead by hand supersedes the sweep
+    stopSkim(false); // taking the playhead by hand ends it
     selMark = null; // and lets go of a picked in/out marker
+    if (!partStays()) showPart(null);
     ensureFilmstrip();
     scrubbing = true;
     resumeAfterScrub = !!vid && !vid.paused;
@@ -985,15 +1161,16 @@
     };
   }
   function onTime() {
-    if (!vid) return;
+    if (!vid || skimmer) return;
     cur = vid.currentTime || 0;
     // Invariant, enforced rather than assumed: a PLAYING video is never sitting
     // under the scrub still. Every deliberate hold happens with the element
-    // paused (drag, Glimpse) or lasts only until `seeked`, so if we are here
+    // paused (drag, Skim) or lasts only until `seeked`, so if we are here
     // with the video running and no gesture in progress, the hold is stale.
     // `timeupdate` fires ~4x/second, so any path that leaks a hold self-heals
     // in ~250 ms instead of freezing the picture until the clip is changed.
-    if (canvasHold && !scrubbing && !glimpsing && !vid.paused) releaseHold();
+    if (canvasHold && !scrubbing && !vid.paused) releaseHold();
+    if (skim) prepareNext();
   }
   // ── in/out segments ([ and ], markers, menus) ─────────────────────────────
   function frameRate(): number {
@@ -1017,13 +1194,15 @@
         cuts = s.value as VideoSegment[];
         marks = { segments: cuts.map((x) => ({ ...x })), open: null, last: null };
         selMark = null;
+        showPart(null);
         openIns.delete(s.path);
         reportRanges();
       }
     });
     return () => saves.on("segments", null);
   });
-  function persistMarks() {
+  /** Save what was marked. `label`: what Ctrl+Z calls it. */
+  function persistMarks(label = "Mark a part", run?: string) {
     if (!item) return;
     const path = item.path;
     if (cutsRead !== "yes") {
@@ -1031,11 +1210,19 @@
       marks = { segments: [], open: null, last: null };
       return toast(cutsRead === "reading" ? "One moment, this clip is still opening" : "This clip's in and out points can't be read right now. Open it again");
     }
+    if (saves.opening()) {
+      marks = { segments: cuts.map((x) => ({ ...x })), open: openIns.get(path) ?? null, last: null };
+      return toast("One moment, the folder is still opening");
+    }
     const [was, want] = [cuts, marks.segments.map((x) => ({ ...x }))];
+    const before: Cuts = { segments: was, open: openIns.get(path) ?? null };
+    const moved = JSON.stringify(was) !== JSON.stringify(want);
+    if (!moved && before.open === marks.open) return;
     cuts = want;
-    void saves.put("segments", [path], [want], [was], () => api.setVideoSegments(path, want));
-    if (marks.open != null) openIns.set(path, marks.open);
-    else openIns.delete(path);
+    rememberOpen(path, marks.open);
+    // First the step, then the save: one that can't be saved takes it back again.
+    oncuts({ path, label, before, after: { segments: want, open: marks.open }, run });
+    if (moved) void saves.put("segments", [path], [want], [was], () => api.setVideoSegments(path, want));
     reportRanges();
   }
   function markInHere() {
@@ -1044,6 +1231,7 @@
     toast(r.note);
     if (!r.changed) return;
     marks = r.state;
+    showPart(null);
     selMark = r.state.open != null ? { seg: -1, edge: "in" } : r.state.last != null ? { seg: r.state.last, edge: "in" } : null;
     persistMarks();
   }
@@ -1053,6 +1241,7 @@
     toast(r.note);
     if (!r.changed) return;
     marks = r.state;
+    showPart(null);
     selMark = r.state.last != null ? { seg: r.state.last, edge: "out" } : null;
     persistMarks();
   }
@@ -1068,7 +1257,10 @@
   function jumpToSegment(i: number) {
     const s2 = marks.segments[i];
     if (!s2) return;
+    stopSkim(false);
     selMark = null;
+    marks.last = i;
+    showPart(i);
     showFrame(s2.in_s);
   }
   // Play the marked parts one after another (Clip tools → Play segments).
@@ -1116,6 +1308,7 @@
     e.stopPropagation();
     e.preventDefault();
     if (e.button !== 0) return;
+    stopSkim(false);
     selMark = { seg, edge };
     vid?.pause();
     markDrag = { seg, edge, id: e.pointerId };
@@ -1141,8 +1334,9 @@
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {}
+    if (markDrag.seg >= 0) showPart(markDrag.seg); // corrected, and now its stars
     markDrag = null;
-    persistMarks();
+    persistMarks("Move a marker");
   }
 
   function openMarkMenu(e: MouseEvent, seg: number, edge: "in" | "out" | null) {
@@ -1150,77 +1344,48 @@
     e.stopPropagation();
     const sg = marks.segments[seg];
     const entries: MenuEntry[] = [];
+    const gone = (n: string) => {
+      selMark = null;
+      showPart(null);
+      persistMarks(n);
+    };
     if (seg < 0) {
-      entries.push({ label: "Remove this in point", icon: "⌫", action: () => { marks = { ...marks, open: null }; selMark = null; persistMarks(); } });
+      entries.push({ label: "Remove this in point", icon: "⌫", action: () => { marks = { ...marks, open: null }; gone("Remove an in point"); } });
     } else if (sg) {
       if (edge === "in") {
-        entries.push({ label: seg > 0 ? `Remove in point (start where segment ${seg} ends)` : "Remove in point (start at the beginning)", icon: "⌫", action: () => { marks = removeIn(marks, seg); persistMarks(); } });
+        entries.push({ label: seg > 0 ? `Remove in point (start where segment ${seg} ends)` : "Remove in point (start at the beginning)", icon: "⌫", action: () => { marks = removeIn(marks, seg); gone("Remove an in point"); } });
       } else if (edge === "out") {
-        entries.push({ label: marks.open == null ? "Remove out point (press ] to set a new one)" : "Remove out point (run to the next segment)", icon: "⌫", action: () => { marks = removeOut(marks, seg, dur); selMark = null; persistMarks(); } });
+        entries.push({ label: marks.open == null ? "Remove out point (press ] to set a new one)" : "Remove out point (run to the next segment)", icon: "⌫", action: () => { marks = removeOut(marks, seg, dur); gone("Remove an out point"); } });
       }
       entries.push(
         { label: "Play this segment", icon: "▶", action: () => { jumpToSegment(seg); vid?.play().catch(() => {}); } },
-        { label: "Save this segment as a clip", icon: "⤓", action: () => void saveSegment(seg) },
         { separator: true },
-        { label: `Remove segment ${seg + 1}`, icon: "✕", danger: true, action: () => { marks = removeSeg(marks, seg); selMark = null; persistMarks(); } },
+        ...[5, 4, 3].map((n): MenuEntry => ({ label: `${"★".repeat(n)} for this part`, icon: "★", on: sg.stars === n, action: () => change(rateSeg(marks, seg, n), "Stars on a part") })),
+        { label: sg.reject ? "Keep this part after all" : "Reject this part (the video stays)", icon: sg.reject ? "✓" : "✕", action: () => change(rejectSeg(marks, seg), "Reject a part") },
+        { separator: true },
+        ...(onexport ? [{ label: "Export this part…", icon: "⤓", action: () => item && onexport?.(item.path, { ...marks.segments[seg] }) } as MenuEntry] : []),
+        { label: `Remove part ${seg + 1}`, icon: "✕", danger: true, action: () => { marks = removeSeg(marks, seg); gone("Remove a part"); } },
       );
     }
     if (marks.segments.length > 1 || (marks.segments.length && marks.open != null)) {
-      entries.push({ label: "Remove all segments", icon: "✕", danger: true, action: () => { marks = emptyMarks(); selMark = null; persistMarks(); } });
+      entries.push({ label: "Remove all parts", icon: "✕", danger: true, action: () => { marks = emptyMarks(); gone("Remove all parts"); } });
     }
     menu = { x: e.clientX, y: e.clientY, entries };
-  }
-
-  async function saveSegment(i: number) {
-    const sg = marks.segments[i];
-    if (!item || !sg || exporting) return;
-    exporting = true;
-    exportNote = `Saving segment ${i + 1}…`;
-    try {
-      const out = await api.trimVideo(item.path, sg.in_s, sg.out_s);
-      exportNote = `Saved ${out.split(/[\\/]/).pop()}`;
-      api.reveal(out);
-      onchanged(out);
-    } catch (e) {
-      exportNote = `Couldn't save it (${e})`;
-    } finally {
-      exporting = false;
-    }
   }
 
   // Drag to the Edit window: the grip takes the clip with all its segments;
   // a segment's span takes just that segment.
   function dragClip(e: DragEvent, only: number | null) {
     if (!item || !e.dataTransfer) return;
-    const ranges = only == null ? marks.segments.map((x) => ({ ...x })) : marks.segments[only] ? [{ ...marks.segments[only] }] : [];
+    // The rejected ones go along, marked: without them, a clip with nothing but
+    // rejected parts would look like one without parts. One taken by itself is
+    // wanted, rejected or not.
+    const ranges = (only == null ? marks.segments : marks.segments.slice(only, only + 1)).map((x) => ({ ...x, reject: only == null && x.reject }));
     const ref: ClipRef = { path: item.path, name: item.name, kind: item.kind, ext: item.ext, mtime: item.mtime, size: item.size, ranges };
     e.dataTransfer.effectAllowed = "copy";
     e.dataTransfer.setData("application/x-foxcull-clips", JSON.stringify([ref]));
     e.dataTransfer.setData("text/plain", item.path);
     void api.stashSet("drag", [ref]);
-  }
-
-  async function exportSegments() {
-    if (!item || exportingSegments || !segments.length) return;
-    const sortedSegments = () => marks.segments.map((x) => ({ ...x }));
-    exportingSegments = true;
-    exportNote = "Exporting subclips...";
-    try {
-      const r = await api.exportVideoSegments(item.path, sortedSegments());
-      if (r.exported.length) {
-        exportNote = r.failed.length
-          ? `Saved ${r.exported.length}; ${r.failed.length} failed${r.errors[0] ? ` (${r.errors[0]})` : ""}`
-          : `Saved ${r.exported.length} subclip${r.exported.length === 1 ? "" : "s"}`;
-        api.reveal(r.exported[0]);
-        onchanged(r.exported[0]);
-      } else {
-        exportNote = `No subclips saved${r.errors[0] ? `: ${r.errors[0]}` : ""}`;
-      }
-    } catch (e) {
-      exportNote = `Couldn't export subclips (${e})`;
-    } finally {
-      exportingSegments = false;
-    }
   }
 
   function fmt(s: number): string {
@@ -1237,7 +1402,7 @@
   }
   /** The position is reported four times a second; the playhead glides between
    *  the reports instead of jumping (30 px at a time on a short clip in 4K). */
-  let gliding = $derived(!displayPaused && !casting && !scrubbing && !glimpsing);
+  let gliding = $derived((!displayPaused || skim > 0) && !casting && !scrubbing);
   let pct = (s: number) => (dur > 0 ? (s / dur) * 100 : 0);
   /** The face pointed at in the info panel, in parts of the picture. */
   let faceBox = $state<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -1303,7 +1468,7 @@
           bind:this={vid}
           src={vsrc}
           poster={posterSrc ?? undefined}
-          autoplay={settings.s.videoAutoplay && !casting}
+          autoplay={settings.s.videoAutoplay && !casting && !skim}
           muted={casting}
           preload="auto"
           playsinline
@@ -1311,6 +1476,7 @@
           onloadedmetadata={onMeta}
           ontimeupdate={onTime}
           onseeked={onSeeked}
+          onended={() => skim && skimEnded()}
           onplay={() => {
             paused = false;
             ontransport({ kind: "play", paused: false, time: vid?.currentTime ?? cur });
@@ -1343,11 +1509,11 @@
         </div>
         <!-- Paused state, YouTube-style: a scrim plus one big play button, so a
              stopped clip reads as "paused video" rather than "a slightly odd
-             photo". Hidden while scrubbing or glimpsing — during those the user
+             photo". Hidden while scrubbing or skimming — during those the user
              is watching frames go by and a button over the middle is in the way.
              It is a real button, not decoration: the whole picture already
              toggles play on click, and this gives that affordance a target. -->
-        {#if displayPaused && !scrubbing && !glimpsing}
+        {#if displayPaused && !scrubbing && !skim}
           <button class="playOverlay" onclick={togglePlay} title="Play (Space)" aria-label="Play">
             <span class="poIcon">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6L19 12z" /></svg>
@@ -1372,6 +1538,17 @@
         {#if usingProxy}
           <span class="proxytag" title="The original couldn't decode in-app; you're watching the cached H.264 conversion. Trim still cuts the original.">converted preview</span>
         {/if}
+        {#if skim}<div class="skimBadge" aria-live="polite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l8 6-8 6zM12.5 6l8 6-8 6z" /></svg>{skim}×</div>{/if}
+        {#if partUp != null && segments[partUp]}
+          <PartLabel
+            n={partUp + 1}
+            seg={segments[partUp]}
+            bind:hover={onLabel}
+            onstars={(k) => ratePart(k)}
+            onreject={() => rejectPart()}
+            onclose={() => showPart(null)}
+          />
+        {/if}
         {#if markToast}<div class="marktoast" aria-live="polite">{markToast}</div>{/if}
         {#if stripJob}
           <span class="stripbuild" title="Extracting preview frames so scrubbing this clip is instant. Playback is unaffected.">
@@ -1382,7 +1559,7 @@
              so you sense position/length without any bar eating the picture. -->
         {#if minimalBar && !showTransport}
           <div class="thinline">
-            {#each segments as sg, i (i)}<div class="thinseg" style="left:{pct(sg.in_s)}%; width:{Math.max(0.4, pct(sg.out_s) - pct(sg.in_s))}%"></div>{/each}
+            {#each segments as sg, i (i)}<div class="thinseg" class:reject={sg.reject} style="left:{pct(sg.in_s)}%; width:{Math.max(0.4, pct(sg.out_s) - pct(sg.in_s))}%"></div>{/each}
             <div class="thinfill" class:glide={gliding} style="transform:scaleX({pct(cur) / 100})"></div>
           </div>
         {/if}
@@ -1396,14 +1573,12 @@
               {displayPaused ? "▶" : "⏸"}
             </button>
             <button
-              class="pp glimpse"
-              class:on={glimpsing}
-              onclick={toggleGlimpse}
-              disabled={!engineReady}
-              title={engineReady
-                ? (glimpsing ? "Stop Glimpse (Ctrl+Space)" : "Glimpse — sweep the clip's keyframes to see what's in it (Ctrl+Space)")
-                : "Glimpse needs the live decoder, which this clip doesn't support"}
-            >{glimpsing ? "⏹" : "⏩"}</button>
+              class="pp skim"
+              class:on={skim > 0}
+              onclick={() => toggleSkim()}
+              title={skim ? "Faster (N). Space stops" : "Skim: run through this video, then the next (N)"}
+              aria-label="Skim"
+            >{#if skim}{skim}×{:else}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l8 6-8 6zM12.5 6l8 6-8 6z" /></svg>{/if}</button>
             <span class="time"><b>{fmt(cur)}</b><span class="sep">/</span>{fmt(dur)}</span>
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
@@ -1425,15 +1600,18 @@
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <div
                   class="seg"
-                  class:last={marks.last === i}
+                  class:last={partUp != null ? partUp === i : marks.last === i}
+                  class:reject={sg.reject}
+                  class:litA={lit.part === i && lit.n % 2 === 1}
+                  class:litB={lit.part === i && lit.n > 0 && lit.n % 2 === 0}
                   style="left:{pct(sg.in_s)}%; width:{Math.max(0.6, pct(sg.out_s) - pct(sg.in_s))}%"
-                  title={`Segment ${i + 1}: ${fmtT(sg.in_s)}–${fmtT(sg.out_s)} · click to jump · drag to Edit · right-click for options`}
+                  title={`Part ${i + 1}: ${fmtT(sg.in_s)}–${fmtT(sg.out_s)}${sg.stars ? ` · ${"★".repeat(sg.stars)}` : ""}${sg.reject ? " · rejected" : ""} · click to go there · drag to Edit · right-click for more`}
                   draggable="true"
                   ondragstart={(e) => dragClip(e, i)}
                   onpointerdown={(e) => e.stopPropagation()}
                   onclick={(e) => { e.stopPropagation(); jumpToSegment(i); }}
                   oncontextmenu={(e) => openMarkMenu(e, i, null)}
-                ><span class="segno">{i + 1}</span></div>
+                ><span class="segno">{i + 1}{#if sg.stars}<span class="segstars">★{sg.stars}</span>{/if}</span></div>
                 {#each ["in", "out"] as const as edge (edge)}
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
                   <div
@@ -1491,14 +1669,14 @@
               tabindex="-1"
               draggable="true"
               ondragstart={(e) => dragClip(e, null)}
-              title={segments.length ? `Drag to the Edit window: its ${segments.length} segment${segments.length === 1 ? "" : "s"}` : "Drag to the Edit window (the whole clip)"}
+              title={kept(segments).length ? `Drag to the Edit window: its ${kept(segments).length} part${kept(segments).length === 1 ? "" : "s"}` : allRejected(segments) ? "All its parts are rejected, so Edit would leave it out" : "Drag to the Edit window (the whole clip)"}
             >⠿ To Edit</span>
             <button class="miniToggle" class:on={infoVisible} onclick={() => (infoVisible = !infoVisible)} title="Show file information overlay">Info</button>
             <button
               class="miniToggle"
               class:on={clipToolsOpen}
               onclick={() => (clipToolsOpen = !clipToolsOpen)}
-              title="Trim, mark ranges, and export subclips"
+              title="Mark parts, and export them"
             >Clip tools{#if !clipToolsOpen && (segments.length || marks.open != null)}<span class="ctdot"></span>{/if}</button>
           </div>
           {#if clipToolsOpen}
@@ -1512,30 +1690,28 @@
               <div class="ctrls">
                 <button onclick={markInHere} title="Mark an in point here ([). Again moves it.">[ In</button>
                 <button onclick={markOutHere} title="Mark the out point here (]). Again moves it.">Out ]</button>
+                <button onclick={grabHere} title={`Grab ${settings.s.grabSeconds} s around here (M). Shift+M makes it a second shorter`}>Grab {settings.s.grabSeconds} s</button>
                 {#each segments as sg, i (i)}
-                  <span class="segmentPill">
-                    <button class="segLabel" onclick={() => jumpToSegment(i)} oncontextmenu={(e) => openMarkMenu(e, i, null)} title={`Segment ${i + 1}: ${fmtT(sg.in_s)}–${fmtT(sg.out_s)} · click to jump`}>
+                  <span class="segmentPill" class:reject={sg.reject}>
+                    <button class="segLabel" onclick={() => jumpToSegment(i)} oncontextmenu={(e) => openMarkMenu(e, i, null)} title={`Part ${i + 1}: ${fmtT(sg.in_s)}–${fmtT(sg.out_s)} · click to go there`}>
                       <strong>{i + 1}</strong>
-                      <span>{fmtT(sg.in_s)}–{fmtT(sg.out_s)}</span>
+                      <span>{fmtT(sg.in_s)}–{fmtT(sg.out_s)}{sg.stars ? ` ★${sg.stars}` : ""}</span>
                     </button>
-                    <button class="segRemove" onclick={() => { marks = removeSeg(marks, i); selMark = null; persistMarks(); }} title="Remove this segment">×</button>
+                    <button class="segRemove" onclick={() => { marks = removeSeg(marks, i); selMark = null; showPart(null); persistMarks("Remove a part"); }} title="Remove this part" aria-label="Remove this part">×</button>
                   </span>
                 {/each}
                 {#if marks.open != null}<span class="len">in at {fmt(marks.open)}, press ] to close it</span>{/if}
-                {#if segments.length}<span class="len">{segments.length} segment{segments.length === 1 ? "" : "s"} · {fmt(totalLen(segments))}</span>{/if}
+                {#if segments.length}<span class="len">{segments.length} part{segments.length === 1 ? "" : "s"} · {fmt(totalLen(segments))}</span>{/if}
                 <span class="spacer"></span>
                 {#if segments.length}
-                  <button onclick={playSegments} title="Play just the marked parts, one after another">▶ Play segments</button>
-                  <button class="reset" onclick={() => { marks = emptyMarks(); selMark = null; persistMarks(); }}>Clear all</button>
+                  <button onclick={playSegments} title="Play just the marked parts, one after another">▶ Play the parts</button>
+                  <button class="reset" onclick={() => { marks = emptyMarks(); selMark = null; showPart(null); persistMarks("Remove all parts"); }}>Clear all</button>
                 {/if}
-                <button class="exp secondary" onclick={exportSegments} disabled={!segments.length || exportingSegments} title="Save each segment as its own file next to the clip (no re-encode)">
-                  {exportingSegments ? "Saving..." : `Save ${segments.length || ""} as clips`}
-                </button>
+                {#if onexport}<button class="exp secondary" onclick={() => item && onexport?.(item.path, null)} title="Save them as files of their own, as filmed or in another shape">Export clips…</button>{/if}
               </div>
-              <p class="cthint">[ marks an in, ] the out; pressing again moves it. Then [ starts the next segment. Drag a marker to adjust it frame by frame (or pick it and use ←/→). Right-click a segment to remove it.</p>
+              <p class="cthint">M grabs {settings.s.grabSeconds} s around what you see, also while it plays or skims. [ marks an in, ] the out; pressing again moves it. Drag a marker to adjust it frame by frame, or pick it and use ←/→. Right-click a part for its stars.</p>
             </div>
           {/if}
-          {#if exportNote}<div class="note">{exportNote}</div>{/if}
         </div>
         </div>
       </div>
@@ -1807,16 +1983,33 @@
   .playrow .pp:hover {
     background: var(--bg-hover);
   }
-  /* Glimpse sits beside play and reads as a secondary action until it's
-     running, when it takes the accent so the sweep is obviously live. */
-  .playrow .pp.glimpse {
-    color: var(--text-dim);
+  /* Skim sits beside play and reads as a secondary action until it runs. */
+  .playrow .pp.skim {
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: rgba(255, 255, 255, 0.78);
+    font-variant-numeric: tabular-nums;
   }
-  .playrow .pp.glimpse:disabled {
-    opacity: 0.4;
-    cursor: default;
+  .pp.skim svg, .skimBadge svg { width: 15px; height: 15px; fill: currentColor; }
+  .skimBadge {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 11px 4px 9px;
+    border-radius: 999px;
+    background: rgba(10, 12, 16, 0.72);
+    color: #fff;
+    font-size: var(--fs-lg);
+    font-weight: var(--fw-semibold);
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
   }
-  .playrow .pp.glimpse.on {
+  .playrow .pp.skim.on {
     background: var(--accent);
     border-color: var(--accent);
     color: #fff;
@@ -1895,6 +2088,15 @@
   /* No room for the number: leave it off instead of cutting it in half. */
   @container (max-width: 15px) { .segno { display: none; } }
   .seg.last { background: color-mix(in srgb, var(--pick) 78%, transparent); }
+  .seg.reject, .thinseg.reject { background: repeating-linear-gradient(115deg, rgba(255, 255, 255, 0.34) 0 3px, rgba(255, 255, 255, 0.12) 3px 7px); }
+  .seg.reject .segno { color: rgba(255, 255, 255, 0.85); }
+  .segstars { margin-left: 4px; }
+  /* Just grabbed, rated or made longer. */
+  .seg.litA { animation: litA 900ms ease-out; }
+  .seg.litB { animation: litB 900ms ease-out; }
+  @keyframes litA { 0%, 35% { background: #fff; box-shadow: 0 0 0 2px #fff, 0 0 18px 4px var(--pick); } }
+  @keyframes litB { 0%, 35% { background: #fff; box-shadow: 0 0 0 2px #fff, 0 0 18px 4px var(--pick); } }
+  @container (max-width: 34px) { .segstars { display: none; } }
   /* An open in, running to the playhead until ] closes it. */
   .seg.pending {
     background: repeating-linear-gradient(90deg, color-mix(in srgb, var(--pick) 45%, transparent) 0 6px, transparent 6px 10px);
@@ -2090,6 +2292,7 @@
     font-size: var(--fs-sm);
     white-space: nowrap;
   }
+  .segmentPill.reject .segLabel span { text-decoration: line-through; opacity: 0.7; }
   .segLabel strong {
     color: var(--pick);
   }
@@ -2109,11 +2312,6 @@
   }
   .segRemove:hover {
     background: color-mix(in srgb, var(--reject) 18%, transparent);
-  }
-  .note {
-    margin-top: 6px;
-    font-size: var(--fs-sm);
-    color: var(--text-dim);
   }
   .infoOverlay {
     position: absolute;

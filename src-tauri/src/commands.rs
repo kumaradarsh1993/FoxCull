@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::catalog::{Catalog, VideoSegment};
+use crate::drives;
+use crate::library::Drive;
 use crate::media::{self, Kind};
+use crate::moves::{Item, Load, There};
 use crate::{thumbs, video};
 
 /// Long edge (px) of the Focus preview for a window that needs `want` pixels.
@@ -48,7 +51,7 @@ fn warm_threads() -> usize {
 
 /// Dedicated, size-bounded rayon pool for warming (NOT the global pool, which
 /// would grab every core).
-fn warm_pool() -> &'static rayon::ThreadPool {
+pub(crate) fn warm_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
@@ -114,68 +117,19 @@ const LIB_DIRNAME: &str = "_FoxCull";
 /// no longer strand ~19 GB of media with no record of where it belongs.
 pub const TRASH_DIRNAME: &str = "FoxCull Trash";
 
-/// Sidecar that survives the catalog: `stored filename -> original rel-path`.
-const TRASH_INDEX: &str = "_trash-index.json";
-
 pub(crate) fn is_trash_dirname(name: &str) -> bool {
     name.eq_ignore_ascii_case(TRASH_DIRNAME)
 }
 
-/// Rewrite `_trash-index.json` from the catalog's current rows. Cheap (one small
-/// file), and always a full rewrite so it can never drift into a half-truth.
-fn write_trash_index(recycle: &Path, catalog: &Catalog) {
-    if !recycle.is_dir() {
-        return;
-    }
-    let rows = catalog.list_trash();
-    let map: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|r| {
-            serde_json::json!({ "stored": r.stored, "orig": r.orig, "name": r.name, "deleted_at": r.deleted_at })
-        })
-        .collect();
-    let body = serde_json::json!({
-        "note": "Where each file in this folder came from. FoxCull rebuilds this automatically; it exists so the files can be restored even if the catalog is lost. Safe to leave alone.",
-        "entries": map,
-    });
-    if let Ok(s) = serde_json::to_string_pretty(&body) {
-        let _ = std::fs::write(recycle.join(TRASH_INDEX), s);
-    }
-}
-
-/// Read the sidecar back: `lowercased stored filename -> (orig, deleted_at)`.
-fn read_trash_index(recycle: &Path) -> HashMap<String, (String, i64)> {
-    let mut out = HashMap::new();
-    let Ok(s) = std::fs::read_to_string(recycle.join(TRASH_INDEX)) else {
-        return out;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else {
-        return out;
-    };
-    if let Some(arr) = v.get("entries").and_then(|e| e.as_array()) {
-        for e in arr {
-            let (Some(stored), Some(orig)) = (
-                e.get("stored").and_then(|x| x.as_str()),
-                e.get("orig").and_then(|x| x.as_str()),
-            ) else {
-                continue;
-            };
-            let at = e.get("deleted_at").and_then(|x| x.as_i64()).unwrap_or(0);
-            out.insert(stored.to_lowercase(), (orig.to_string(), at));
-        }
-    }
-    out
-}
-
-struct Library {
-    dir: PathBuf,
-    catalog: PathBuf,
-    cache: PathBuf,
-    recycle: PathBuf,
-    on_drive: bool,
+pub(crate) struct Library {
+    pub dir: PathBuf,
+    pub catalog: PathBuf,
+    pub cache: PathBuf,
+    pub recycle: PathBuf,
+    pub on_drive: bool,
     /// The drive's own catalog, when the drive can't be written to: a copy of it
     /// is opened to look at.
-    look: Option<PathBuf>,
+    pub look: Option<PathBuf>,
 }
 
 /// Can we create files directly in `dir`? Decides on-drive vs app-data fallback.
@@ -206,11 +160,16 @@ pub(crate) fn drive_id(root: &Path) -> String {
     }
 }
 
+/// Where this computer keeps the marks of a card it can't write to.
+pub(crate) fn kept_here(data_root: &Path, root: &Path) -> PathBuf {
+    drives::kept_here(data_root, root, &drive_id(root), drives::number(root).as_deref())
+}
+
 /// Resolve the library for a drive: on the drive itself (`<drive>/_FoxCull`) when
 /// writable, else a per-drive folder under app-data (read-only mounts — e.g. NTFS
 /// on a Mac without Paragon — so rating/culling still works there). A read-only
 /// drive that has a catalog shows that one, and takes no marks (`away.rs`).
-fn resolve_library(data_root: &Path, root: &Path) -> Library {
+pub(crate) fn resolve_library(data_root: &Path, root: &Path) -> Library {
     // The catalog decides, not only the top of the drive: on a drive where that
     // takes an administrator, the folders below can be written to all the same.
     let own = root.join(LIB_DIRNAME).join("catalog.sqlite");
@@ -218,7 +177,7 @@ fn resolve_library(data_root: &Path, root: &Path) -> Library {
     let (dir, on_drive) = if is_writable(root) || own_works() {
         (root.join(LIB_DIRNAME), true)
     } else {
-        (data_root.join("libraries").join(drive_id(root)), false)
+        (kept_here(data_root, root), false)
     };
     let look = (!on_drive && own.is_file()).then_some(own);
     // The Trash sits beside the user's folders, not inside our hidden library —
@@ -244,71 +203,8 @@ fn resolve_library(data_root: &Path, root: &Path) -> Library {
 /// has no catalog for stays untouched.
 pub(crate) fn catalog_names(data_root: &Path, root: &Path, names: &[String]) -> Vec<(usize, String)> {
     let on_drive = root.join(LIB_DIRNAME).join("catalog.sqlite");
-    let here = data_root.join("libraries").join(drive_id(root)).join("catalog.sqlite");
+    let here = kept_here(data_root, root).join("catalog.sqlite");
     [on_drive, here].iter().filter(|p| p.is_file()).flat_map(|p| crate::catalog::names_in(p, names)).collect()
-}
-
-/// One-time move of an existing hidden `_FoxCull\recycle` into the visible
-/// `<drive>\FoxCull Trash`, flattening the mirrored folder tree.
-///
-/// Same volume, so each file is a metadata-only rename — an 18 GB clip moves
-/// instantly. Catalog rows are re-keyed to the new flat `stored` name, and files
-/// the catalog never knew about are adopted on the way (that is how the owner's
-/// orphans get their record back). Nothing is deleted, ever.
-fn migrate_recycle(old: &Path, new: &Path, catalog: &Catalog) {
-    if !old.is_dir() || old == new {
-        return;
-    }
-    let mut found: Vec<(PathBuf, i64, u64)> = Vec::new();
-    collect(old, true, &mut found);
-    if found.is_empty() {
-        let _ = std::fs::remove_dir_all(old);
-        return;
-    }
-    if std::fs::create_dir_all(new).is_err() {
-        return;
-    }
-    let known: HashMap<String, crate::catalog::TrashRow> = catalog
-        .list_trash()
-        .into_iter()
-        .map(|r| (r.stored.to_lowercase(), r))
-        .collect();
-    let mut rows: Vec<(String, String, String, i64)> = Vec::new();
-    let mut drop_old: Vec<String> = Vec::new();
-    let mut left = false;
-    for (path, mtime, _) in found {
-        let rel = rel_under(old, &path);
-        let name = rel_name(&rel).to_string();
-        let target = uniquify(new.join(&name));
-        if std::fs::rename(&path, &target).is_err() {
-            left = true;
-            continue;
-        }
-        let stored = rel_under(new, &target);
-        let prev = known.get(&rel.to_lowercase());
-        // An orphan has no row to inherit from; its position under the old
-        // mirrored tree IS where it came from, which is exactly why the old
-        // layout could be reconstructed and the new flat one needs the sidecar.
-        let orig = prev.map(|r| r.orig.clone()).unwrap_or_else(|| rel.clone());
-        let at = prev.map(|r| r.deleted_at).unwrap_or(mtime);
-        rows.push((stored, orig, name, at));
-        drop_old.push(rel);
-    }
-    if !rows.is_empty() {
-        let _ = catalog.add_trash_many(&rows);
-        catalog.remove_trash(&drop_old);
-        crate::log::line(&format!(
-            "TRASH migrated {} file(s) from {} to {}",
-            rows.len(),
-            old.display(),
-            new.display()
-        ));
-    }
-    write_trash_index(new, catalog);
-    // One that couldn't be moved (in use) stays where it is, for the next time.
-    if !left {
-        let _ = std::fs::remove_dir_all(old);
-    }
 }
 
 // ── background-activity reporting (the job centre, bottom of the sidebar) ────
@@ -428,30 +324,11 @@ pub(crate) fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// If `path` is taken, append " (2)", " (3)", … before the extension — used so a
-/// recycle move or a restore never clobbers an existing file.
+/// If `path` is taken, append " (2)", " (3)", … before the extension. For a file
+/// that is made there right away; one that is moved there goes through `place::put`,
+/// which can't replace what came in between.
 pub(crate) fn uniquify(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
-    let mut n = 2;
-    loop {
-        let name = match &ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        let cand = parent.join(name);
-        if !cand.exists() {
-            return cand;
-        }
-        n += 1;
-    }
+    crate::place::free_name(path, &|p| p.exists())
 }
 
 #[derive(Serialize)]
@@ -461,7 +338,7 @@ pub struct TreeDir {
     pub has_children: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct MediaItem {
     pub name: String,
     pub path: String,
@@ -488,6 +365,9 @@ pub struct MediaItem {
     /// Taken out of its stack for good (`library::set_apart`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub apart: bool,
+    /// A clip exported from a video in the same list: that video (`clips.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_of: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -646,7 +526,7 @@ pub(crate) fn rel_under(root: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
 }
 
-fn safe_recycle_child(recycle: &Path, stored: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_recycle_child(recycle: &Path, stored: &str) -> Result<PathBuf, String> {
     let rel = Path::new(stored);
     if rel.is_absolute() || has_unsafe_components(rel) {
         return Err("invalid trash entry".into());
@@ -678,7 +558,7 @@ fn restore_target(drive: &Path, orig: &str) -> Result<PathBuf, String> {
             return Err("restore target escapes the active drive".into());
         }
     }
-    Ok(uniquify(target))
+    Ok(target)
 }
 
 #[derive(Serialize)]
@@ -717,11 +597,11 @@ fn marks_go(on_drive: bool, catalog: &Path) -> &'static str {
 /// the drive + cache + recycle to the asset-protocol scope so originals and
 /// cached previews can be served to the webview.
 ///
-/// Migration is **data-loss-safe**: a fresh per-drive catalog is seeded by COPYING
-/// (never moving) the current catalog or adopting a legacy `<drive>/fox-cull.catalog`,
-/// and the legacy source is only removed AFTER the new catalog is open — so a
-/// disconnect mid-operation can never lose ratings.
-#[tauri::command]
+/// A drive that has only a legacy `<drive>/fox-cull.catalog` starts from what is
+/// in that one; the file itself is kept. NOTHING seeds a drive's catalog from
+/// ANOTHER drive's: keys are paths relative to the drive's root, so every row
+/// would describe a file that isn't here (E: once claimed a film of F: missing).
+#[tauri::command(async)]
 pub fn set_library_root(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -732,11 +612,21 @@ pub fn set_library_root(
     if !p.is_dir() {
         return Err("it isn't connected".into());
     }
-    let drive = drive_root(&root);
+    let drive = drives::root_of(&root).ok_or("FoxCull can't tell which drive it is on")?;
+    // From here on until the drive is open, no job begins.
+    let _switch = drives::SWITCH.write();
     let lib = resolve_library(&state.data_root, &drive);
+    let number = drives::number(&drive);
 
     let current = state.catalog_path.lock().clone();
-    if current != lib.catalog {
+    // The same path can be another card by now.
+    let swapped = current == lib.catalog && drives::swapped(number.as_deref());
+    if current != lib.catalog || swapped {
+        if swapped {
+            crate::log::line(&format!("CATALOG another card is at {} now", drive.display()));
+            crate::faces::cmds::drive_gone();
+            catalog.let_go();
+        }
         std::fs::create_dir_all(&lib.dir).map_err(|e| e.to_string())?;
         if let Some(own) = &lib.look {
             crate::away::copy_to_look(own, &lib.catalog).map_err(|e| format!("its catalog can't be read: {e}"))?;
@@ -744,38 +634,27 @@ pub fn set_library_root(
         } else {
             std::fs::create_dir_all(&lib.recycle).ok();
         }
-        // Seed/adopt a fresh per-drive catalog without ever destroying the source.
-        let mut legacy_to_remove: Option<PathBuf> = None;
         if !lib.catalog.exists() {
             let legacy = drive.join("fox-cull.catalog");
             if lib.on_drive && legacy.is_file() {
-                catalog.checkpoint(); // fold WAL into the file before copying
-                if std::fs::copy(&legacy, &lib.catalog).is_ok() {
-                    legacy_to_remove = Some(legacy);
-                    // Adopt the legacy `<drive>/thumbs` cache too, if present.
-                    let legacy_thumbs = drive.join("thumbs");
-                    if legacy_thumbs.is_dir() && !lib.cache.exists() {
-                        let _ = std::fs::rename(&legacy_thumbs, &lib.cache);
+                if let Err(e) = crate::trash_can::adopt_catalog(&legacy, &lib.catalog) {
+                    crate::log::line(&format!("CATALOG {} can't be taken over: {e}", legacy.display()));
+                    // Not one of ours, or broken: it stays where it is and a new
+                    // one begins. Anything else (in use, no room) may pass.
+                    if !(e.contains("not a database") || e.contains("malformed")) {
+                        return Err(format!("its catalog from an earlier version can't be read: {e}"));
                     }
                 }
+                // Adopt the legacy `<drive>/thumbs` cache too, if present.
+                let legacy_thumbs = drive.join("thumbs");
+                if legacy_thumbs.is_dir() && lib.catalog.is_file() && !lib.cache.exists() {
+                    let _ = std::fs::rename(&legacy_thumbs, &lib.cache);
+                }
+                let mut cfg = crate::config::load(&state.data_root);
+                if cfg.catalog_path.take().is_some() {
+                    crate::config::save(&state.data_root, &cfg);
+                }
             }
-            // NOTHING seeds a new drive's catalog from ANOTHER drive's catalog.
-            //
-            // This used to fall through to `copy(current -> lib.catalog)`, which
-            // meant the first visit to a new drive cloned whatever drive you had
-            // open before. Catalog keys are paths RELATIVE TO THE DRIVE ROOT, so
-            // every cloned row then described a file that does not exist here —
-            // and the integrity scan dutifully reported them as missing.
-            //
-            // That is exactly what happened on this machine: F:'s single trim row
-            // for `Movies _ Final Exports_bak/Chaos Day 1 Drone shots.mp4` was
-            // cloned onto D: and E:, so both drives permanently claimed "1 file
-            // could not be found" for a file that had never been on them. All
-            // three also carried an identical 7,254-row capture cache, which is
-            // the same clone showing through.
-            //
-            // A drive that FoxCull has not seen before starts empty. The only
-            // legitimate adoption is the same drive's own legacy catalog, above.
         }
         std::fs::create_dir_all(&lib.cache).ok();
 
@@ -786,30 +665,24 @@ pub fn set_library_root(
         *state.cache_dir.lock() = lib.cache.clone();
         *state.lib_dir.lock() = lib.dir.clone();
         *state.recycle_dir.lock() = lib.recycle.clone();
-        // Relocate a pre-existing hidden recycle folder into the visible Trash.
-        // Same volume, so even an 18 GB clip is an instant rename.
+        *state.root.lock() = Some(drive.clone());
+        drives::opened(number.clone());
         if lib.look.is_none() {
-            migrate_recycle(&lib.dir.join("recycle"), &lib.recycle, &catalog);
+            if !lib.on_drive {
+                drives::claim(&catalog, &lib.catalog, &drive, number.as_deref());
+            }
+            // What was under way when FoxCull ended last time. Before the folder
+            // is listed, so that its marks are where the files are.
+            crate::library::finish_moves(&app, &state.data_root, &drive, &lib, number);
+            // Relocate a pre-existing hidden recycle folder into the visible Trash.
+            // Same volume, so even an 18 GB clip is an instant rename.
+            crate::trash_can::take_over(&lib.dir.join("recycle"), &lib.recycle, &catalog);
         }
         // Marks that this computer kept while the drive couldn't be written to.
-        let kept = state.data_root.join("libraries").join(drive_id(&drive)).join("catalog.sqlite");
+        let kept = kept_here(&state.data_root, &drive).join("catalog.sqlite");
         crate::away::drive_takes_marks(&app, lib.on_drive.then_some(kept.as_path()), &drive, &catalog);
         let _ = app.asset_protocol_scope().allow_directory(&lib.cache, true);
         let _ = app.asset_protocol_scope().allow_directory(&lib.recycle, true);
-
-        // The new catalog is open (old connection closed) → the legacy file is
-        // unlocked and safe to remove. Clear any stale config override too.
-        if let Some(legacy) = legacy_to_remove {
-            let ls = legacy.to_string_lossy().to_string();
-            let _ = std::fs::remove_file(&legacy);
-            let _ = std::fs::remove_file(format!("{ls}-wal"));
-            let _ = std::fs::remove_file(format!("{ls}-shm"));
-            let mut cfg = crate::config::load(&state.data_root);
-            if cfg.catalog_path.is_some() {
-                cfg.catalog_path = None;
-                crate::config::save(&state.data_root, &cfg);
-            }
-        }
     }
 
     *state.root.lock() = Some(drive.clone());
@@ -1416,7 +1289,7 @@ pub(crate) fn collect_cancellable(
 }
 
 /// Uncancellable convenience wrapper for callers with a bounded walk.
-fn collect(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, i64, u64)>) {
+pub(crate) fn collect(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, i64, u64)>) {
     collect_cancellable(dir, recursive, out, &|_| false);
 }
 
@@ -1612,6 +1485,13 @@ pub async fn list_folder_media(
     // this walk notices and abandons itself.
     let my_gen = state.scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let root = state.root.lock().clone();
+    // As the disk spells them: opened under an old name ("trip" is "Trip" now),
+    // every file in them would be looked up under that.
+    if let Some(root) = &root {
+        for d in &mut dirs {
+            *d = drives::spelled(root, Path::new(d.as_str())).to_string_lossy().to_string();
+        }
+    }
 
     let t0 = Instant::now();
     let walk_dirs = crate::folders::to_walk(&dirs.iter().map(PathBuf::from).collect::<Vec<_>>(), recursive);
@@ -1703,6 +1583,7 @@ pub async fn list_folder_media(
                 missing: false,
                 ranges: Vec::new(),
                 apart: false,
+                clip_of: None,
             }
         })
         .collect();
@@ -1713,6 +1594,14 @@ pub async fn list_folder_media(
     // One query for the whole subtree, then attach.
     let rels: Vec<String> = dirs.iter().map(|d| rel_of(&root, d)).collect();
     let prefix = crate::folders::common(&rels);
+    // Marks that are under another spelling of these files' names.
+    {
+        let listed: HashSet<&str> = items.iter().map(|i| i.rel.as_str()).collect();
+        let tracked = catalog.tracked_rels();
+        if tracked.iter().any(|t| !listed.contains(t.as_str()) && drives::same_letters(t.get(..prefix.len()).unwrap_or(""), &prefix)) {
+            crate::respell::on_opening(&app, &tracked, &listed);
+        }
+    }
     crate::faces::cmds::listed(&prefix, recursive && dirs.len() == 1, &items);
     let decisions = catalog.get_under(&prefix);
     let map: HashMap<&str, _> = decisions.iter().map(|d| (d.rel.as_str(), d)).collect();
@@ -1784,8 +1673,12 @@ pub async fn list_folder_media(
                 missing: true,
                 ranges: Vec::new(),
                 apart: false,
+                clip_of: None,
             });
         }
+    }
+    if let Some(root) = &root {
+        crate::clips::link(root, &catalog, &mut items);
     }
     crate::log::line(&format!(
         "SCAN dir={:?} folders={} recursive={} files={} walk={}ms total={}ms",
@@ -1811,7 +1704,7 @@ fn parse_duration_token(token: &str) -> Option<f64> {
     (secs > 0.0).then_some(secs)
 }
 
-fn parse_banner_duration(err: &str) -> f64 {
+pub(crate) fn parse_banner_duration(err: &str) -> f64 {
     err.find("Duration:")
         .and_then(|idx| {
             err[idx + "Duration:".len()..]
@@ -1855,7 +1748,7 @@ fn parse_banner_creation(err: &str) -> Option<i64> {
     None
 }
 
-fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
+pub(crate) fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 0.0f64;
@@ -1903,7 +1796,7 @@ fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
 /// Is the video stored on its side, to be turned a quarter when shown? Phones
 /// record an upright clip as 1920×1080 plus "rotate by -90". ffmpeg turns it
 /// while decoding, so every size we reason about has to be the turned one.
-fn stored_sideways(err: &str) -> bool {
+pub(crate) fn stored_sideways(err: &str) -> bool {
     err.lines()
         .find_map(|l| l.split("rotation of").nth(1))
         .and_then(|v| v.split_whitespace().next())
@@ -2655,7 +2548,7 @@ pub(crate) fn file_stamp(p: &Path) -> (i64, i64) {
 }
 
 /// ffmpeg's `-i` banner (stderr) for one file, or None if ffmpeg won't run.
-fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
+pub(crate) fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-i")
@@ -3934,7 +3827,7 @@ fn merge_convert(ffmpeg: &Path, items: &[MergeItem], conv: &MergeConvert, dest: 
 }
 
 /// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ`.
-fn iso_utc(ts: i64) -> String {
+pub(crate) fn iso_utc(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
     // Civil-from-days (Howard Hinnant's algorithm).
@@ -3953,9 +3846,8 @@ fn iso_utc(ts: i64) -> String {
 
 #[cfg(test)]
 mod transfer_tests {
-    use super::{copy_file_progress, TRANSFER_CANCELLED};
+    use super::{copy_file_progress, transfer_files, Destination, Drive, TransferPlan, TRANSFER_CANCELLED};
     use std::sync::atomic::{AtomicBool, Ordering};
-
 
     /// One test drive: a root folder with media files and its own catalog.
     fn drive(tag: &str) -> std::path::PathBuf {
@@ -3966,6 +3858,24 @@ mod transfer_tests {
     }
 
     #[cfg(windows)]
+    /// A mark for a file on another drive has no place in this catalog.
+    #[test]
+    fn marks_only_for_files_of_the_open_drive() {
+        let key = |root: &str, p: &str| super::key_to_mark(Some(std::path::Path::new(root)), p);
+        if cfg!(windows) {
+            assert_eq!(key("E:\\", "E:\\Trip\\a.jpg"), Ok("Trip/a.jpg".into()));
+            assert_eq!(key("E:\\", "\\\\?\\E:\\Trip\\a.jpg"), Ok("Trip/a.jpg".into()));
+            assert!(key("E:\\", "F:\\Trip\\a.jpg").is_err());
+        } else {
+            assert_eq!(key("/", "/Users/me/a.jpg"), Ok("Users/me/a.jpg".into()));
+            assert_eq!(key("/Volumes/Card", "/Volumes/Card/Trip/a.jpg"), Ok("Trip/a.jpg".into()));
+        }
+        if cfg!(target_os = "macos") {
+            assert!(key("/", "/Volumes/Card/Trip/a.jpg").is_err());
+        }
+        assert!(super::key_to_mark(None, "/a.jpg").is_err());
+    }
+
     #[test]
     fn a_drive_is_the_same_in_the_long_form() {
         for p in [r"\\?\P:\Trip\a.jpg", r"P:\Trip", "P:/Trip"] {
@@ -3987,56 +3897,122 @@ mod transfer_tests {
             .collect()
     }
 
+    fn as_drive(d: &std::path::Path) -> Drive {
+        std::fs::create_dir_all(d.join("_FoxCull")).unwrap();
+        Drive::for_tests(crate::catalog::Catalog::open(&d.join("_FoxCull/catalog.sqlite")).unwrap(), d, &std::fs::canonicalize(d).unwrap())
+    }
+    fn plan(src_root: &std::path::Path, dest_root: &std::path::Path, copy_mode: bool) -> TransferPlan {
+        let dest_dir = dest_root.join("Picks");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        TransferPlan {
+            from: as_drive(src_root),
+            lib: None,
+            dest_dir: std::fs::canonicalize(&dest_dir).unwrap(),
+            dest_key: "Picks".into(),
+            to: if src_root == dest_root { Destination::SameDrive } else { Destination::Drive(as_drive(dest_root)) },
+            copy_mode,
+            names: Default::default(),
+        }
+    }
+
     /// Moves files from `src_root` to `dest_root/Picks` and checks every
     /// promise a move makes: bytes, times, originals gone, marks carried.
     fn run_move(src_root: &std::path::Path, dest_root: &std::path::Path, copy: bool) {
-        use super::{transfer_catalog, transfer_files, TransferPlan};
-        use crate::catalog::Catalog;
-        let src_cat = Catalog::open(&src_root.join("catalog.sqlite")).unwrap();
         let originals = files(src_root);
+        let plan = plan(src_root, dest_root, copy);
         for (name, _) in &originals {
-            src_cat.set_rating(&format!("Trip/{name}"), 4).unwrap();
+            plan.from.db.set_rating(&format!("Trip/{name}"), 4).unwrap();
         }
-        let dest_dir = dest_root.join("Picks");
-        std::fs::create_dir_all(&dest_dir).unwrap();
-        let root = std::fs::canonicalize(src_root).unwrap();
-        let droot = std::fs::canonicalize(dest_root).unwrap();
-        let plan = TransferPlan {
-            root: root.clone(),
-            lib: None,
-            cache_dir: root.join("no-cache"),
-            dest_dir: std::fs::canonicalize(&dest_dir).unwrap(),
-            dest_root: droot.clone(),
-            copy_mode: copy,
-            cross_drive: root != droot,
-        };
-        let paths: Vec<String> = originals.iter().map(|(n, _)| root.join("Trip").join(n).to_string_lossy().to_string()).collect();
+        let paths: Vec<String> = originals.iter().map(|(n, _)| src_root.join("Trip").join(n).to_string_lossy().to_string()).collect();
         let never = AtomicBool::new(false);
         let seen = std::cell::Cell::new(0u64);
-        let (out, pairs) = transfer_files(&plan, paths, &never, &|a| seen.set(seen.get().max(a.done)));
-        assert_eq!(out.moved, 3, "{:?}", out.errors);
-        assert!(out.failed.is_empty());
-        let data_root = std::env::temp_dir().join(format!("foxcull-xfer-data-{}", std::process::id()));
-        transfer_catalog(&src_cat, &data_root, &plan, &pairs).unwrap();
+        let out = transfer_files(&plan, paths.clone(), &never, &|a| seen.set(seen.get().max(a.done)));
+        assert_eq!(out.moved, 3, "{:?} {:?}", out.errors, out.stopped_by);
+        assert!(out.failed.is_empty() && out.stopped_by.is_none());
+        assert_eq!(out.files.iter().map(|f| f.from.clone()).collect::<Vec<_>>(), paths, "as the library writes them");
         for (i, (name, data)) in originals.iter().enumerate() {
             let at = plan.dest_dir.join(name);
             assert_eq!(&std::fs::read(&at).unwrap(), data, "bytes of {name}");
             let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000 + i as u64);
             assert_eq!(std::fs::metadata(&at).unwrap().modified().unwrap(), t, "mtime of {name}");
-            assert_eq!(root.join("Trip").join(name).exists(), copy, "original of {name}");
+            assert_eq!(src_root.join("Trip").join(name).exists(), copy, "original of {name}");
         }
-        // The marks are where the files are now.
-        let dest_cat = if plan.cross_drive { Catalog::open(&super::resolve_library(&data_root, &droot).catalog).unwrap() } else { Catalog::open(&src_root.join("catalog.sqlite")).unwrap() };
+        // The marks are where the files are now, and nothing is under way.
+        let there = if let Destination::Drive(d) = &plan.to { &d.db } else { &plan.from.db };
         for (name, _) in &originals {
-            let got = dest_cat.export_entries(&[format!("Picks/{name}")]);
+            let got = there.export_entries(&[format!("Picks/{name}")]).unwrap();
             assert_eq!(got[0].decision.as_ref().map(|d| d.0), Some(4), "mark on moved {name}");
-            let left = src_cat.export_entries(&[format!("Trip/{name}")]);
+            let left = plan.from.db.export_entries(&[format!("Trip/{name}")]).unwrap();
             assert_eq!(left[0].decision.is_some(), copy, "mark left on the original {name}");
         }
-        if plan.cross_drive || copy {
+        assert!(there.under_way().unwrap().is_empty() && plan.from.db.under_way().unwrap().is_empty());
+        let parts = std::fs::read_dir(&plan.dest_dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("foxcull-part")).count();
+        assert_eq!(parts, 0);
+        if copy {
             assert!(seen.get() > 0, "a copy reports its bytes");
         }
-        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    /// A clip stays with its video on another drive, also when there are more files
+    /// than one batch between them; without its video it is just a film there.
+    #[test]
+    fn a_clip_finds_its_video_on_the_other_drive() {
+        for copy in [false, true] {
+            let (a, b) = (drive("clip-a"), drive("clip-b"));
+            let plan = plan(&a, &b, copy);
+            let mut names = vec!["x 1.mp4".to_string(), "alone 1.mp4".to_string()];
+            names.extend((0..crate::moves::TOGETHER * 2).map(|i| format!("{i:03}.jpg")));
+            names.push("x.mp4".to_string());
+            names.iter().for_each(|n| std::fs::write(a.join("Trip").join(n), n).unwrap());
+            plan.from.db.set_clip("Trip/x 1.mp4", "Trip/x.mp4", 1.0, 2.0).unwrap();
+            plan.from.db.set_clip("Trip/alone 1.mp4", "Trip/alone.mp4", 1.0, 2.0).unwrap();
+            let paths = names.iter().map(|n| a.join("Trip").join(n).to_string_lossy().to_string()).collect();
+            let out = transfer_files(&plan, paths, &AtomicBool::new(false), &|_| {});
+            assert_eq!(out.moved, names.len(), "{:?}", out.errors);
+            let Destination::Drive(there) = &plan.to else { unreachable!() };
+            assert_eq!(there.db.clip_sources(), [("Picks/x 1.mp4".to_string(), "Picks/x.mp4".to_string())], "copy: {copy}");
+            drop(plan);
+            let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+        }
+    }
+
+    /// Two photos of one name in one go, one of them as somebody asked for it.
+    #[test]
+    fn names_that_are_asked_for_or_taken() {
+        let d = drive("names");
+        std::fs::create_dir_all(d.join("Day 2")).unwrap();
+        std::fs::write(d.join("Trip/a.jpg"), b"one").unwrap();
+        std::fs::write(d.join("Day 2/a.jpg"), b"two").unwrap();
+        std::fs::write(d.join("Trip/b (2).jpg"), b"three").unwrap();
+        let mut plan = plan(&d, &d, false);
+        plan.names.insert(std::fs::canonicalize(d.join("Trip/b (2).jpg")).unwrap().to_string_lossy().to_string(), "b.jpg".into());
+        let paths = ["Trip/a.jpg", "Day 2/a.jpg", "Trip/b (2).jpg"].iter().map(|p| d.join(p).to_string_lossy().to_string()).collect();
+        let out = transfer_files(&plan, paths, &AtomicBool::new(false), &|_| {});
+        assert_eq!(out.moved, 3, "{:?}", out.errors);
+        for (n, b) in [("a.jpg", "one"), ("a (2).jpg", "two"), ("b.jpg", "three")] {
+            assert_eq!(std::fs::read_to_string(d.join("Picks").join(n)).unwrap(), b);
+        }
+        drop(plan);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Stop, just as the first file's bytes are there: what is whole gets its
+    /// place and its marks, the rest isn't touched, and nothing is left lying.
+    #[test]
+    fn a_stop_leaves_whole_files_or_none() {
+        let (a, b) = (drive("stop-a"), drive("stop-b"));
+        let originals = files(&a);
+        let mut plan = plan(&a, &b, true);
+        plan.copy_mode = true;
+        let stop = AtomicBool::new(false);
+        let paths: Vec<String> = originals.iter().map(|(n, _)| a.join("Trip").join(n).to_string_lossy().to_string()).collect();
+        let first = originals[0].1.len() as u64;
+        let out = transfer_files(&plan, paths, &stop, &|x| stop.store(x.done >= first, Ordering::Relaxed));
+        assert!(out.cancelled);
+        assert_eq!((out.moved, out.failed.len()), (1, 0));
+        assert_eq!(std::fs::read_dir(&plan.dest_dir).unwrap().count(), 1);
+        drop(plan);
+        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
     }
 
     #[test]
@@ -4057,6 +4033,16 @@ mod transfer_tests {
     /// different volume (an exFAT disk image works) and run with --ignored.
     /// The move then copies across devices, flushes, verifies, deletes, and
     /// the marks go into that drive's own `_FoxCull/catalog.sqlite`.
+    /// Each catalog its own, on one disk here: a rename across.
+    #[test]
+    fn a_move_to_another_drive_takes_the_marks_into_its_catalog() {
+        for copy in [false, true] {
+            let (a, b) = (drive("across-a"), drive("across-b"));
+            run_move(&a, &b, copy);
+            let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+        }
+    }
+
     #[test]
     #[ignore]
     fn real_cross_drive_move() {
@@ -4354,81 +4340,87 @@ mod merge_tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_rating(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     rating: i64,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_rating(&rel, rating).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_rating(&rels[0], rating))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_label(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     label: Option<String>,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_label(&rel, label).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_label(&rels[0], label))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_flag(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     flag: Option<String>,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_flag(&rel, flag).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_flag(&rels[0], flag))
 }
 
-fn rels_for(state: &State<'_, AppState>, paths: &[String]) -> Vec<String> {
+/// The key of a file that gets marks. One on another drive than the open one has
+/// none: it used to be saved under its whole path, where nobody looks for it.
+fn key_to_mark(root: Option<&Path>, path: &str) -> Result<String, String> {
+    let root = root.ok_or("open a folder first")?;
+    if drives::root_of(path).as_deref() != Some(root) {
+        return Err("this file is on another drive than the one that is open".into());
+    }
+    let plain = path.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC")).unwrap_or(path);
+    Ok(rel_of(&Some(root.to_path_buf()), plain))
+}
+
+/// Save marks of these files. The drive can't be changed for another in between:
+/// their keys and the catalog are of the same one.
+pub(crate) fn marking<T>(state: &AppState, paths: &[String], save: impl FnOnce(&[String]) -> rusqlite::Result<T>) -> Result<T, String> {
+    let _whole = drives::SWITCH.read();
     let root = state.root.lock().clone();
-    paths.iter().map(|p| rel_of(&root, p)).collect()
+    let rels = paths.iter().map(|p| key_to_mark(root.as_deref(), p)).collect::<Result<Vec<_>, _>>()?;
+    save(&rels).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_rating_many(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     rating: i64,
 ) -> Result<(), String> {
-    catalog
-        .set_rating_many(&rels_for(&state, &paths), rating)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.set_rating_many(rels, rating))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_label_many(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     label: Option<String>,
 ) -> Result<(), String> {
-    catalog
-        .set_label_many(&rels_for(&state, &paths), label)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.set_label_many(rels, label))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_flag_many(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     flag: Option<String>,
 ) -> Result<(), String> {
-    catalog
-        .set_flag_many(&rels_for(&state, &paths), flag)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.set_flag_many(rels, flag))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_tag(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
@@ -4439,21 +4431,17 @@ pub fn add_tag(
     if tag.is_empty() {
         return Ok(());
     }
-    catalog
-        .add_tag_many(&rels_for(&state, &paths), &tag)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.add_tag_many(rels, &tag))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_tag(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     tag: String,
 ) -> Result<(), String> {
-    catalog
-        .remove_tag_many(&rels_for(&state, &paths), &tag)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.remove_tag_many(rels, &tag))
 }
 
 /// Distinct tags with usage counts, for the filter UI.
@@ -4474,7 +4462,7 @@ pub fn get_trim(
     catalog.get_trim(&rel)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_trim(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
@@ -4482,65 +4470,20 @@ pub fn set_trim(
     in_s: f64,
     out_s: f64,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_trim(&rel, in_s, out_s).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_trim(&rels[0], in_s, out_s))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_trim(state: State<'_, AppState>, catalog: State<'_, Catalog>, path: String) {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.clear_trim(&rel);
-}
-
-/// Export a lossless cut of `path` between in/out (seconds) next to the original
-/// as `<name>_cut.<ext>` (uniquified). No re-encode. Returns the new file path.
-#[tauri::command]
-pub async fn trim_video(
-    state: State<'_, AppState>,
-    path: String,
-    in_s: f64,
-    out_s: f64,
-) -> Result<String, String> {
-    let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
-    }
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".into());
-    let ext = src
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-    // Pick a non-colliding destination in the same folder.
-    let mut dest = src.with_file_name(format!("{stem}_cut.{ext}"));
-    let mut n = 2;
-    while dest.exists() {
-        dest = src.with_file_name(format!("{stem}_cut{n}.{ext}"));
-        n += 1;
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        video::trim(&ffmpeg, &src, in_s, out_s, &dest)
-            .map(|_| dest.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let _ = marking(&state, &[path], |rels| {
+        catalog.clear_trim(&rels[0]);
+        Ok(())
+    });
 }
 
 /// Already-built H.264 proxy for a clip, if one is cached — lets the player
 /// fall back to it instantly on a decode failure without asking the user again.
 // ── quick editor export (timeline/crop/music) ───────────────────────────────
-
-#[derive(Serialize)]
-pub struct SegmentExportOutcome {
-    pub exported: Vec<String>,
-    pub failed: Vec<String>,
-    pub errors: Vec<String>,
-}
 
 fn clean_segments(segments: Vec<VideoSegment>) -> Vec<VideoSegment> {
     let mut out: Vec<VideoSegment> = segments
@@ -4549,22 +4492,11 @@ fn clean_segments(segments: Vec<VideoSegment>) -> Vec<VideoSegment> {
         .map(|s| VideoSegment {
             in_s: s.in_s.max(0.0),
             out_s: s.out_s.max(0.0),
+            more: s.more,
         })
         .collect();
     out.sort_by(|a, b| a.in_s.partial_cmp(&b.in_s).unwrap_or(std::cmp::Ordering::Equal));
     out
-}
-
-fn subclip_output_path(src: &Path, idx: usize) -> PathBuf {
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".into());
-    let ext = src
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-    uniquify(src.with_file_name(format!("{stem}_sub{idx:02}.{ext}")))
 }
 
 #[tauri::command]
@@ -4581,6 +4513,8 @@ pub fn get_video_segments(
 /// the catalog of the drive the clip is on, whichever drive the library is
 /// showing now. For the Merge and Reel windows, which outlive the library's
 /// folder: "nothing marked" must mean nothing is marked, not "another drive".
+/// With the rejected parts, marked as such: a video that has only those is not a
+/// video without any.
 #[tauri::command]
 pub fn video_ranges(
     state: State<'_, AppState>,
@@ -4618,95 +4552,17 @@ pub fn video_ranges(
     out
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_video_segments(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     segments: Vec<VideoSegment>,
 ) -> Result<(), String> {
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
+    if !matches!(media::classify(Path::new(&path)), Kind::Video) {
         return Err("not a video file".into());
     }
-    let rel = rel_under(&root, &src);
-    catalog
-        .set_video_segments(&rel, &clean_segments(segments))
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn export_video_segments(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    path: String,
-    segments: Vec<VideoSegment>,
-) -> Result<SegmentExportOutcome, String> {
-    let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
-    }
-    let segments = clean_segments(segments);
-    if segments.is_empty() {
-        return Err("no marked subclips to export".into());
-    }
-    let rel = rel_under(&root, &src);
-    catalog
-        .set_video_segments(&rel, &segments)
-        .map_err(|e| e.to_string())?;
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let total = segments.len() as u64;
-        let label = format!("Exporting {total} subclip{}", if total == 1 { "" } else { "s" });
-        let tell = |done: u64, state: &str, detail: Option<String>| {
-            emit_job(&app, Activity { id: "subclips".into(), label: label.clone(), done, total, state: state.into(), detail, cancellable: state == "running", ..Default::default() });
-        };
-        let stop = job_token("subclips");
-        tell(0, "running", None);
-        let mut out = SegmentExportOutcome {
-            exported: Vec::new(),
-            failed: Vec::new(),
-            errors: Vec::new(),
-        };
-        for (i, segment) in segments.iter().enumerate() {
-            crate::procs::hold("subclips", &stop);
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let dest = subclip_output_path(&src, i + 1);
-            let part = crate::exports::part_path(&dest);
-            crate::procs::scratch_add(&part);
-            let made = video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &part).and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| e.to_string()));
-            if made.is_err() {
-                let _ = std::fs::remove_file(&part);
-            }
-            crate::procs::scratch_remove(&part);
-            match made {
-                Ok(()) => out.exported.push(dest.to_string_lossy().to_string()),
-                Err(e) => {
-                    out.failed.push(src.to_string_lossy().to_string());
-                    out.errors.push(e);
-                }
-            }
-            tell(i as u64 + 1, "running", None);
-        }
-        job_finished("subclips", &stop);
-        crate::procs::set_paused("subclips", false);
-        match (stop.load(Ordering::SeqCst), out.errors.first()) {
-            (true, _) => tell(0, "cancelled", Some(format!("{} of {total} were saved before that", out.exported.len()))),
-            (_, Some(e)) => emit_job(&app, Activity { id: "subclips".into(), label: format!("{} of {total} subclips couldn't be saved", out.failed.len()), done: total, total, state: "error".into(), detail: Some(e.clone()), ..Default::default() }),
-            _ => emit_job(&app, Activity { id: "subclips".into(), label: format!("Saved {total} subclip{}", if total == 1 { "" } else { "s" }), done: total, total, state: "done".into(), ..Default::default() }),
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    marking(&state, &[path], |rels| catalog.set_video_segments(&rels[0], &clean_segments(segments)))
 }
 
 #[derive(Clone, Deserialize)]
@@ -5026,26 +4882,26 @@ pub const EXPORT_CANCELLED: &str = "export cancelled";
 
 /// Progress + cancellation context for a watched export run.
 #[derive(Clone)]
-struct ExportWatch {
-    app: AppHandle,
+pub(crate) struct ExportWatch {
+    pub(crate) app: AppHandle,
     /// Activity id the run reports under: "edit-export" or "merge".
-    job: &'static str,
+    pub(crate) job: &'static str,
     /// This run's own Stop.
-    flag: Option<Arc<AtomicBool>>,
-    label: String,
+    pub(crate) flag: Option<Arc<AtomicBool>>,
+    pub(crate) label: String,
     /// Second line in the job centre ("Converting clip 3 of 12").
-    detail: Option<String>,
+    pub(crate) detail: Option<String>,
     /// Total output seconds (sum of clip durations) — drives the percentage.
-    total_s: f64,
+    pub(crate) total_s: f64,
     /// The slice of the whole job's 0-100 this run covers: a convert-merge
     /// runs one ffmpeg per clip and each reports only its own share.
-    base_pct: f64,
-    span_pct: f64,
+    pub(crate) base_pct: f64,
+    pub(crate) span_pct: f64,
     /// Size the finished file should come to (a lossless merge: the clips'
     /// sizes), so the job centre can say "12.4 of 44.1 GB · 410 MB/s".
     /// 0 = don't show sizes.
-    expect_bytes: u64,
-    started: Instant,
+    pub(crate) expect_bytes: u64,
+    pub(crate) started: Instant,
 }
 
 impl ExportWatch {
@@ -5053,7 +4909,7 @@ impl ExportWatch {
         self.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
             || crate::procs::quitting()
     }
-    fn emit(&self, pct: u64, state: &str) {
+    pub(crate) fn emit(&self, pct: u64, state: &str) {
         self.emit_with(pct as f64, state, 0);
     }
     /// `at`: percent of the whole job. `written`: bytes ffmpeg has written so far
@@ -5109,7 +4965,7 @@ fn file_label(p: &str) -> String {
 }
 
 /// "830 MB", "12.4 GB" — decimal units, as Finder and Explorer's drive sizes.
-fn fmt_bytes(b: u64) -> String {
+pub(crate) fn fmt_bytes(b: u64) -> String {
     let b = b as f64;
     if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)
@@ -5124,7 +4980,7 @@ fn fmt_bytes(b: u64) -> String {
 /// args before the output path), emits percentage events, and kills the child +
 /// deletes the partial `dest` when the run is stopped.
 /// stderr is drained on a side thread so a chatty ffmpeg can't deadlock the pipe.
-fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
+pub(crate) fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
     let Some(w) = watch else {
         return run_ffmpeg(cmd);
     };
@@ -5912,7 +5768,7 @@ fn export_why(e: &str, req: &EditExportRequest, dest: &Path) -> Option<String> {
 /// Run a re-encode, honouring the encoder choice (auto = NVENC then x264 on
 /// failure). Returns the mode string. `tonemap` controls whether HDR clips are
 /// tone-mapped this attempt.
-fn reencode_pick_encoder(
+pub(crate) fn reencode_pick_encoder(
     ffmpeg: &Path,
     req: &EditExportRequest,
     dest: &Path,
@@ -6525,6 +6381,11 @@ fn copy_file_progress(
             out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             on_bytes(n as u64);
         }
+        // Before the times are set: this changes them. A move deletes the
+        // original, so what can't come along keeps it where it is.
+        if let (Err(what), true) = (crate::place::carry_extras(src, dst), durable) {
+            return Err(format!("it has something attached that the other drive can't keep ({what}), so it stayed where it is"));
+        }
         if durable {
             out.sync_all().map_err(|e| e.to_string())?;
         }
@@ -6616,26 +6477,56 @@ fn hidden_dest_component(dest: &Path) -> Option<String> {
 /// Where a move/copy goes and how. Built by `move_media_files`; kept apart
 /// from Tauri so the transfer itself can be tested against real volumes.
 struct TransferPlan {
-    /// The active drive (where the sources are, and whose catalog has them).
-    root: PathBuf,
+    /// The drive the files are on, as it was when the job began.
+    from: Drive,
+    /// FoxCull's own folder there: nothing in it is ever moved.
     lib: Option<PathBuf>,
-    cache_dir: PathBuf,
     dest_dir: PathBuf,
+    /// That folder in the catalog of its drive.
+    dest_key: String,
     /// The destination's drive: its catalog takes the records.
-    dest_root: PathBuf,
+    to: Destination,
     copy_mode: bool,
-    cross_drive: bool,
+    /// The name each file gets there, by its path; missing = the one it has.
+    names: HashMap<String, String>,
+}
+
+enum Destination {
+    SameDrive,
+    Drive(Drive),
+    /// Its catalog can't be opened or written to (root, why): only files without
+    /// marks can go there.
+    Closed(PathBuf, String),
+}
+
+impl TransferPlan {
+    fn there(&self) -> There<'_> {
+        match &self.to {
+            Destination::SameDrive => There::Same,
+            Destination::Drive(d) => There::Other(d),
+            Destination::Closed(_, why) => There::Shut(why),
+        }
+    }
+    fn dest_root(&self) -> &Path {
+        match &self.to {
+            Destination::SameDrive => &self.from.root,
+            Destination::Drive(d) => &d.root,
+            Destination::Closed(root, _) => root,
+        }
+    }
 }
 
 /// Move or copy the files of a plan, reporting progress through `emit` (the
-/// caller fills in the job id). Returns the outcome and the
-/// (from rel, to rel) pairs for the catalog.
-fn transfer_files(
-    plan: &TransferPlan,
-    paths: Vec<String>,
-    cancel: &AtomicBool,
-    emit: &dyn Fn(Activity),
-) -> (MoveOutcome, Vec<(String, String)>) {
+/// caller fills in the job id). The bytes are copied to hidden files first; names,
+/// marks and originals follow in batches (`moves.rs`).
+fn transfer_files(plan: &TransferPlan, paths: Vec<String>, cancel: &AtomicBool, emit: &dyn Fn(Activity)) -> MoveOutcome {
+    struct Src {
+        path: PathBuf,
+        key: String,
+        /// A rename didn't do: its bytes have to be copied.
+        copy: bool,
+    }
+    let d = &plan.from;
     let mut out = MoveOutcome {
         moved: 0,
         dest: plan.dest_dir.to_string_lossy().to_string(),
@@ -6643,38 +6534,40 @@ fn transfer_files(
         failed: Vec::new(),
         errors: Vec::new(),
         copied: plan.copy_mode,
-        cross_drive: plan.cross_drive,
+        cross_drive: !matches!(plan.to, Destination::SameDrive),
         cancelled: false,
         stopped_by: None,
     };
-    // (from rel under the active root, to rel under the dest's root)
-    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut seen = HashSet::new();
-    let mut srcs: Vec<PathBuf> = Vec::new();
+    let mut queue: std::collections::VecDeque<Src> = std::collections::VecDeque::new();
     for p in paths {
-        if !seen.insert(p.clone()) {
-            continue;
-        }
-        match validate_active_media_file(&plan.root, plan.lib.as_ref(), &p) {
+        match validate_active_media_file(&d.real, plan.lib.as_ref(), &p) {
+            Ok(src) if !seen.insert(src.clone()) => {}
             Ok(src) if src.parent() == Some(plan.dest_dir.as_path()) && !plan.copy_mode => {
-                out.failed.push(src.to_string_lossy().to_string());
+                out.failed.push(p);
                 out.errors.push("already in that folder".into());
             }
-            Ok(src) => srcs.push(src),
+            Ok(src) => queue.push_back(Src { key: drives::key_seen(&d.root, &d.real, Path::new(&p), Some(&src)), path: src, copy: plan.copy_mode }),
             Err(e) => {
                 out.failed.push(p);
                 out.errors.push(e);
             }
         }
     }
+    // Videos before the clips that were made of them, so that these can be linked
+    // to them where they go, in whichever batch that is.
+    let clip_of: HashMap<String, String> = d.db.clip_sources().into_iter().collect();
+    let sources: HashSet<&String> = clip_of.values().collect();
+    let mut went: Vec<(String, String)> = Vec::new();
+    if !clip_of.is_empty() {
+        let depth = |key: &String| std::iter::successors(clip_of.get(key), |k| clip_of.get(*k)).take(9).count();
+        queue.make_contiguous().sort_by_cached_key(|s| depth(&s.key));
+    }
     // A move within one volume is a rename; everything else copies bytes.
-    let renames = !plan.copy_mode && srcs.first().is_some_and(|s| same_volume(s, &plan.dest_dir));
-    let mut total: u64 = if renames {
-        0
-    } else {
-        srcs.iter().map(|s| std::fs::metadata(s).map(|m| m.len()).unwrap_or(0)).sum()
-    };
-    let n = srcs.len();
+    let renames = !plan.copy_mode && queue.front().is_some_and(|s| same_volume(&s.path, &plan.dest_dir));
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut total: u64 = if renames { 0 } else { queue.iter().map(|s| size(&s.path)).sum() };
+    let n = queue.len();
     let mut done: u64 = 0;
     let mut last_emit = Instant::now() - std::time::Duration::from_secs(1);
     let report = |done: u64, total: u64, i: usize, name: &str, force: bool, last: &mut Instant| {
@@ -6688,127 +6581,129 @@ fn transfer_files(
             done,
             total,
             state: "running".into(),
-            detail: Some(format!("{} of {n} · {name}", i + 1)),
+            detail: Some(format!("{} of {n} · {name}", (i + 1).min(n))),
             unit: (total > 0).then_some("bytes"),
             cancellable: true,
             ..Default::default()
         });
     };
-    for (i, src) in srcs.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            out.cancelled = true;
-            break;
-        }
-        let Some(name) = src.file_name() else {
-            out.failed.push(src.to_string_lossy().to_string());
-            out.errors.push("file has no filename".into());
-            continue;
-        };
-        let shown = name.to_string_lossy().to_string();
-        report(done, total, i, &shown, true, &mut last_emit);
-        let target = uniquify(plan.dest_dir.join(name));
-        let caches = if plan.copy_mode { Vec::new() } else { cache_files_for(&plan.cache_dir, &src.to_string_lossy()) };
-        let mut result: Result<(), String> = Err(String::new());
-        if renames {
-            result = std::fs::rename(src, &target).map_err(|e| e.to_string());
-            if result.is_err() {
-                // Not the volume we thought (a mount point inside a folder):
-                // count its bytes and fall through to a copy.
-                total += std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-            }
-        }
-        if result.is_err() {
-            let mut on_bytes = |b: u64| {
-                done += b;
-                report(done, total, i, &shown, false, &mut last_emit);
-            };
-            // Copied under a hidden name and renamed into place only when
-            // it's complete and checked, so a quit or crash mid-copy can't
-            // leave a truncated file that looks like the real one.
-            let part = target.with_file_name(format!(".{}.foxcull-part", target.file_name().unwrap_or_default().to_string_lossy()));
-            crate::procs::scratch_add(&part);
-            result = copy_file_progress(src, &part, !plan.copy_mode, cancel, &mut on_bytes);
-            if result.is_ok() {
-                if let Err(e) = std::fs::rename(&part, &target) {
-                    let _ = std::fs::remove_file(&part);
-                    result = Err(format!("couldn't finish the copy: {e}"));
+    let shown = |root: &Path, key: &str| drives::shown(root, key).to_string_lossy().to_string();
+    // Files whose bytes are there (or needn't be copied), with their previews'
+    // files, waiting for the rest of their batch.
+    let mut ready: Vec<(Load, Vec<PathBuf>)> = Vec::new();
+    let mut since = Instant::now();
+    let mut i = 0usize;
+    loop {
+        let next = if out.stopped_by.is_some() || out.cancelled { None } else { queue.pop_front() };
+        let full = ready.len() >= crate::moves::TOGETHER || (!ready.is_empty() && since.elapsed().as_secs() >= 2);
+        if next.is_none() || full {
+            // Their place, their marks, and then the originals. Those that are
+            // here get it whatever happened to the others.
+            let some = std::mem::take(&mut ready);
+            let batch = |by_name: bool| some.iter().filter(|(l, _)| (l.ready == l.src) == by_name).map(|(l, _)| l.clone()).collect::<Vec<_>>();
+            let (by_name, by_copy) = (batch(true), batch(false));
+            let caches: HashMap<PathBuf, Vec<PathBuf>> = some.into_iter().map(|(l, c)| (l.src, c)).collect();
+            let mut each: Vec<(Load, std::io::Result<crate::moves::Done>)> = Vec::new();
+            for loads in [by_name, by_copy] {
+                let there = plan.there();
+                let res = if matches!(there, There::Same) && loads.iter().all(|l| l.ready == l.src) {
+                    let items: Vec<Item> = loads.iter().map(|l| Item { src: l.src.clone(), key: l.key.clone(), dir: l.dir.clone(), dir_key: l.dir_key.clone(), name: l.name.clone() }).collect();
+                    crate::moves::rename_batch(d, crate::moves::Kind::Move, false, &items, &crate::place::rename_new)
+                } else {
+                    crate::moves::carry_batch(d, &there, plan.copy_mode, &loads, &went).map(|c| {
+                        if let Some(why) = c.note {
+                            out.errors.push(format!("their stars, picks and tags couldn't go along: {why}"));
+                        }
+                        c.each
+                    })
+                };
+                match res {
+                    Ok(r) => each.extend(loads.iter().cloned().zip(r)),
+                    Err(why) => {
+                        crate::log::line(&format!("MOVE gave up with {} files at hand: {why}", loads.len()));
+                        out.stopped_by.get_or_insert(format!("{why}."));
+                    }
+                }
+                for l in loads.iter().filter(|l| l.ready != l.src) {
+                    // One that has got its name isn't there any more.
+                    let _ = std::fs::remove_file(&l.ready);
+                    crate::procs::scratch_remove(&l.ready);
                 }
             }
-            crate::procs::scratch_remove(&part);
-            if result.is_ok() && !plan.copy_mode {
-                // Copied and on the disk: now the original can go. If it
-                // won't, the "move" must not leave a duplicate behind.
-                if let Err(e) = std::fs::remove_file(src) {
-                    let _ = std::fs::remove_file(&target);
-                    result = Err(format!("couldn't remove the original: {e}"));
+            for (l, r) in each {
+                match r {
+                    Ok(at) => {
+                        if sources.contains(&l.key) {
+                            went.push((l.key.clone(), at.key.clone()));
+                        }
+                        for c in caches.get(&l.src).into_iter().flatten() {
+                            remove_cache_path(c);
+                        }
+                        out.moved += 1;
+                        out.files.push(MoveRecord { from: shown(&d.root, &l.key), to: shown(plan.dest_root(), &at.key) });
+                    }
+                    // Not the volume we thought (a mount point inside a folder).
+                    Err(e) if l.ready == l.src && crate::place::other_drive(&e) => {
+                        total += size(&l.src);
+                        queue.push_back(Src { path: l.src, key: l.key, copy: true });
+                    }
+                    Err(e) => {
+                        out.failed.push(shown(&d.root, &l.key));
+                        out.errors.push(if crate::place::in_use(&e) { in_use(&l.name, "move") } else { e.to_string() });
+                    }
                 }
             }
-        }
-        match result {
-            Ok(()) => {
-                for c in caches {
-                    remove_cache_path(&c);
-                }
-                pairs.push((rel_under(&plan.root, src), rel_under(&plan.dest_root, &target)));
-                out.moved += 1;
-                out.files.push(MoveRecord {
-                    from: src.to_string_lossy().to_string(),
-                    to: target.to_string_lossy().to_string(),
-                });
-            }
-            Err(e) if e == TRANSFER_CANCELLED => {
-                out.cancelled = true;
+            if next.is_none() && (queue.is_empty() || out.stopped_by.is_some() || out.cancelled) {
                 break;
             }
-            Err(e) => {
-                // Not this file but its drive: the others would fail alike.
-                out.stopped_by = crate::jobs::drive_fault(&e, src, &plan.dest_dir);
-                if out.stopped_by.is_some() {
-                    crate::log::line(&format!("MOVE gave up at {src:?}: {e}"));
-                    break;
+        }
+        let Some(s) = next else { continue };
+        if cancel.load(Ordering::Relaxed) {
+            out.cancelled = true;
+            continue;
+        }
+        let Some(name) = s.path.file_name() else { continue };
+        let shown_name = name.to_string_lossy().to_string();
+        report(done, total, i, &shown_name, true, &mut last_emit);
+        let name = plan.names.get(&*s.path.to_string_lossy()).cloned().unwrap_or(shown_name.clone());
+        let caches = if plan.copy_mode { Vec::new() } else { cache_files_for(&d.cache, &s.path.to_string_lossy()) };
+        let mut load = Load { ready: s.path.clone(), src: s.path, key: s.key, dir: plan.dest_dir.clone(), dir_key: plan.dest_key.clone(), name };
+        if ready.is_empty() {
+            since = Instant::now();
+        }
+        if !renames || s.copy {
+            // Copied under a hidden name and renamed into place only when it's
+            // complete and checked, so a quit or crash mid-copy can't leave a
+            // truncated file that looks like the real one.
+            let part = plan.dest_dir.join(format!(".{}.{i}.foxcull-part", load.name));
+            crate::procs::scratch_add(&part);
+            let mut on_bytes = |b: u64| {
+                done += b;
+                report(done, total, i, &shown_name, false, &mut last_emit);
+            };
+            if let Err(e) = copy_file_progress(&load.src, &part, !plan.copy_mode, cancel, &mut on_bytes) {
+                crate::procs::scratch_remove(&part);
+                if e == TRANSFER_CANCELLED {
+                    out.cancelled = true;
+                    continue;
                 }
-                out.failed.push(src.to_string_lossy().to_string());
-                out.errors.push(e);
+                // Not this file but its drive: the others would fail alike.
+                out.stopped_by = crate::jobs::drive_fault(&e, &load.src, &plan.dest_dir);
+                if out.stopped_by.is_some() {
+                    crate::log::line(&format!("MOVE gave up at {:?}: {e}", load.src));
+                } else {
+                    out.failed.push(shown(&d.root, &load.key));
+                    out.errors.push(e);
+                }
+                i += 1;
+                continue;
             }
+            load.ready = part;
         }
+        i += 1;
+        ready.push((load, caches));
     }
-    (out, pairs)
-}
-
-/// Carry the catalog records of transferred files: within one catalog a
-/// re-key of the rows (or a copy of them); across drives an export here, an
-/// import into the destination drive's own catalog, then (for a move) a
-/// forget here. The import comes first, so a failure leaves the records where
-/// they were rather than nowhere.
-fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pairs: &[(String, String)]) -> Result<(), String> {
-    if pairs.is_empty() {
-        return Ok(());
-    }
-    if !plan.cross_drive {
-        let res = if plan.copy_mode { catalog.copy_media_entries(pairs) } else { catalog.move_media_entries(pairs) };
-        if !plan.copy_mode {
-            crate::faces::cmds::moved(pairs);
-        }
-        return res.map_err(|e| e.to_string());
-    }
-    let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
-    crate::faces::cmds::carried(&resolve_library(data_root, &plan.dest_root).dir, &plan.dest_root, pairs);
-    let metas = catalog.export_entries(&froms);
-    let dest_lib = resolve_library(data_root, &plan.dest_root);
-    if dest_lib.look.is_some() {
-        return Err(format!("the catalog of {} can't be written to", crate::away::drive_name(&plan.dest_root)));
-    }
-    let _ = std::fs::create_dir_all(&dest_lib.dir);
-    let rows: Vec<(String, crate::catalog::MediaMeta)> = pairs.iter().map(|(_, to)| to.clone()).zip(metas).collect();
-    Catalog::open(&dest_lib.catalog)
-        .and_then(|c| c.import_entries(&rows))
-        .map_err(|e| e.to_string())?;
-    if !plan.copy_mode {
-        catalog.forget(&froms);
-        crate::faces::cmds::forgotten(&froms);
-        catalog.clear_counts();
-    }
-    Ok(())
+    out
 }
 
 /// Move (or, with `copy`, copy) media into `dest`, like dragging in Finder or
@@ -6818,109 +6713,103 @@ fn transfer_catalog(catalog: &Catalog, data_root: &Path, plan: &TransferPlan, pa
 /// - Another drive (or `copy`): the bytes are copied in chunks with progress
 ///   in the job centre (`job` is its activity id), each copy is flushed and
 ///   size-checked, and only then is the original removed. The marks, tags,
-///   trims and events go into the destination drive's own catalog.
+///   trims and events go into the destination drive's own catalog, before that.
 /// - The job centre's Stop ends it between chunks: the file in flight is
 ///   removed from the destination and everything before it stays done.
+/// - The drive it began on is the one it works for, whichever is open meanwhile.
 ///
 /// `async` + a blocking worker, so a thousand files never wedge the window.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub async fn move_media_files(
     app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
     paths: Vec<String>,
     dest: String,
     copy: Option<bool>,
     job: Option<String>,
+    // The name each of `paths` gets there: taking a move back gives a file that
+    // had to be called "a (2).jpg" its own name again.
+    names: Option<Vec<String>>,
 ) -> Result<MoveOutcome, String> {
-    let copy_mode = copy.unwrap_or(false);
-    let job = job.unwrap_or_else(|| "move".into());
-    let fail_all = |paths: Vec<String>, dest: String, e: String| MoveOutcome {
-        moved: 0,
-        dest,
-        files: Vec::new(),
-        failed: paths,
-        errors: vec![e],
-        copied: copy_mode,
-        cross_drive: false,
-        cancelled: false,
-        stopped_by: None,
-    };
-    let root_state = state.root.lock().clone();
-    let root = match canonical_active_root(&root_state) {
-        Ok(r) => r,
-        Err(e) => return Ok(fail_all(paths, dest, e)),
-    };
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let dest_dir = match canonical_dir(Path::new(&dest)) {
-        Ok(d) => d,
-        Err(e) => return Ok(fail_all(paths, dest, e)),
-    };
-    if let Some(l) = &lib {
-        if within(&dest_dir, l) {
-            return Ok(fail_all(paths, dest, "refusing to use the app library folder as a destination".into()));
-        }
-    }
-    if let Err(e) = transfer_dest_allowed(&state, &dest_dir) {
-        return Ok(fail_all(paths, dest, e));
-    }
-    // Which catalog the destination belongs to. On a Mac the boot volume's
-    // catalog covers everything under `/` except `/Volumes/*`, so this — not
-    // `within(dest, root)` — is the test: `/Volumes/SSD` IS under `/`.
-    let dest_root = if cfg!(windows) && within(&dest_dir, &root) {
-        root.clone()
-    } else {
-        canonical_dir(&drive_root(&dest_dir.to_string_lossy())).unwrap_or_else(|_| root.clone())
-    };
-    let cross_drive = dest_root != root;
-    let cache_dir = state.cache_dir.lock().clone();
-    let cancel = job_token(&job);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _work = crate::procs::working();
+        let copy = copy.unwrap_or(false);
+        plan_transfer(&app, &paths, &dest, copy, names).map_or_else(
+            |e| MoveOutcome {
+                moved: 0,
+                dest: dest.clone(),
+                files: Vec::new(),
+                failed: paths.clone(),
+                errors: vec![e],
+                copied: copy,
+                cross_drive: false,
+                cancelled: false,
+                stopped_by: None,
+            },
+            |plan| transfer(&app, &plan, paths.clone(), job.unwrap_or_else(|| "move".into())),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
 
-    let plan = TransferPlan {
-        root: root.clone(),
-        lib,
-        cache_dir,
-        dest_dir,
-        dest_root,
-        copy_mode,
-        cross_drive,
+fn plan_transfer(app: &AppHandle, paths: &[String], dest: &str, copy_mode: bool, names: Option<Vec<String>>) -> Result<TransferPlan, String> {
+    let state = app.state::<AppState>();
+    let from = crate::library::drive(app)?;
+    let lib = canonical_lib_dir(&from.lib);
+    let dest_dir = canonical_dir(Path::new(dest))?;
+    if lib.as_ref().is_some_and(|l| within(&dest_dir, l)) {
+        return Err("refusing to use the app library folder as a destination".into());
+    }
+    transfer_dest_allowed(&state, &dest_dir)?;
+    // Which catalog the destination belongs to: that of the drive it was chosen
+    // on. On a Mac the boot volume's catalog covers everything under `/` except
+    // `/Volumes/*`, so this — not "is it below the root" — is the test.
+    let root = drives::root_of(dest).ok_or("that folder isn't on a drive FoxCull knows")?;
+    let real = canonical_dir(&root)?;
+    let dest_key = drives::key_seen(&root, &real, Path::new(dest), Some(&dest_dir));
+    let to = if root == from.root {
+        Destination::SameDrive
+    } else {
+        match crate::library::drive_at(&state.data_root, &root) {
+            Ok(d) => Destination::Drive(d),
+            Err(why) => Destination::Closed(root, why),
+        }
     };
-    let (plan, (mut out, pairs)) = {
-        let app = app.clone();
-        let job = job.clone();
-        let cancel = cancel.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            // Called every 8 MB, and before each file: the place to wait when paused.
-            let emit = |a: Activity| {
-                emit_job(&app, Activity { id: job.clone(), ..a });
-                crate::procs::hold(&job, &cancel);
-            };
-            let res = transfer_files(&plan, paths, &cancel, &emit);
-            (plan, res)
-        })
-        .await
-        .map_err(|e| e.to_string())?
+    let plain = |n: &str| !n.is_empty() && !n.contains(['/', '\\', ':']) && media::is_media(Path::new(n));
+    let names = paths
+        .iter()
+        .zip(names.unwrap_or_default())
+        .filter(|(_, n)| plain(n))
+        .filter_map(|(p, n)| Some((canonical_file(Path::new(p)).ok()?.to_string_lossy().to_string(), n)))
+        .collect();
+    Ok(TransferPlan { from, lib, dest_dir, dest_key, to, copy_mode, names })
+}
+
+fn transfer(app: &AppHandle, plan: &TransferPlan, paths: Vec<String>, job: String) -> MoveOutcome {
+    let cancel = job_token(&job);
+    // Called every 8 MB, and before each file: the place to wait when paused.
+    let emit = |a: Activity| {
+        emit_job(app, Activity { id: job.clone(), ..a });
+        crate::procs::hold(&job, &cancel);
     };
+    let out = transfer_files(plan, paths, &cancel, &emit);
     job_finished(&job, &cancel);
     crate::procs::set_paused(&job, false);
-
-    if let Err(e) = transfer_catalog(&catalog, &state.data_root, &plan, &pairs) {
-        crate::log::line(&format!("MOVE marks not taken along: {e}"));
-        out.errors.push(format!("their stars, picks and tags couldn't go along: {e}"));
-    }
+    crate::library::reread_catalog(app);
     crate::log::line(&format!(
-        "MOVE {} n={} failed={} cross_drive={cross_drive} cancelled={} dest={:?}",
-        if copy_mode { "copy" } else { "move" },
+        "MOVE {} n={} failed={} cross_drive={} cancelled={} dest={:?}{}",
+        if plan.copy_mode { "copy" } else { "move" },
         out.moved,
         out.failed.len(),
+        out.cross_drive,
         out.cancelled,
-        out.dest
+        out.dest,
+        out.stopped_by.as_ref().map(|w| format!(" stopped: {w}")).unwrap_or_default()
     ));
-    if !copy_mode {
-        crate::films::moved(&app, out.files.iter().map(|f| (f.from.clone(), f.to.clone())).collect());
+    if !plan.copy_mode {
+        crate::films::moved(app, out.files.iter().map(|f| (f.from.clone(), f.to.clone())).collect());
     }
-    Ok(out)
+    out
 }
 
 // ── folder management (Lightroom-style: the app owns the moves) ─────────────
@@ -6973,11 +6862,8 @@ pub struct ScanReport {
     /// needed because nothing was missing — the fast, common path).
     pub scanned_files: usize,
     pub elapsed_ms: u64,
-}
-
-/// Directory part of a rel-path ("" for a file at the library root).
-fn rel_parent(rel: &str) -> &str {
-    rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+    /// Those it resolved: old path, new path, as the library shows them.
+    pub moved: Vec<(String, String)>,
 }
 
 fn rel_name(rel: &str) -> &str {
@@ -6985,205 +6871,11 @@ fn rel_name(rel: &str) -> &str {
 }
 
 /// Verify every metadata-carrying catalog entry still points at a real file and,
-/// when it doesn't, try to find where the file went — the guarantee that makes
-/// moving photos outside FoxCull survivable.
-///
-/// Two passes, cheapest first:
-/// 1. **Existence check** over the tracked rel-paths. If nothing is missing the
-///    command returns without ever walking the drive, which is why a normal
-///    launch costs a few hundred stats rather than a full scan.
-/// 2. **Relink hunt** (only if something IS missing): walk the library once,
-///    then match by *folder cohort* before individual filenames. A whole folder
-///    that moved is recognised as one move because most of its filenames turn up
-///    together under a single new directory; leftovers fall back to a unique
-///    filename match. Metadata is NEVER deleted here — anything unresolved is
-///    flagged so the UI can show a "?" and let the user point at the file.
+/// when it doesn't, try to find where the file went (`relink::scan`) — the
+/// guarantee that makes moving photos outside FoxCull survivable.
 #[tauri::command]
-pub async fn catalog_scan(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    relink: bool,
-) -> Result<ScanReport, String> {
-    let t0 = Instant::now();
-    let root_state = state.root.lock().clone();
-    let root = canonical_active_root(&root_state)?;
-
-    let tracked = catalog.tracked_rels();
-    let tracked_count = tracked.len();
-
-    let stop = job_token("catalog-scan");
-    let app_for_scan = app.clone();
-    let tell = move |detail: String| {
-        emit_job(&app_for_scan, Activity { id: "catalog-scan".into(), label: "Looking for moved files".into(), state: "running".into(), detail: Some(detail), cancellable: true, ..Default::default() });
-    };
-    let gone = |root: &Path| format!("{} isn't connected any more", crate::away::drive_name(root));
-
-    let root_for_stat = root.clone();
-    let tracked_for_stat = tracked.clone();
-    let (mut missing, present): (Vec<String>, Vec<String>) =
-        tauri::async_runtime::spawn_blocking(move || {
-            warm_pool().install(|| {
-                tracked_for_stat
-                    .into_par_iter()
-                    .partition(|rel| !root_for_stat.join(rel).exists())
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // A drive that went meanwhile has no files at all; that is not "missing".
-    if !missing.is_empty() && !root.is_dir() {
-        job_finished("catalog-scan", &stop);
-        return Err(gone(&root));
-    }
-    let missing_before = missing.len();
-    let mut relinked: Vec<(String, String)> = Vec::new();
-    let mut scanned_files = 0usize;
-
-    if !missing.is_empty() && relink {
-        let root_for_walk = root.clone();
-        let (stop_walk, many) = (stop.clone(), missing_before);
-        let disk: Vec<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
-            let mut paths: Vec<(PathBuf, i64, u64)> = Vec::new();
-            let last = std::cell::Cell::new(Instant::now());
-            collect_cancellable(&root_for_walk, true, &mut paths, &|n| {
-                if last.get().elapsed().as_millis() >= 400 {
-                    last.set(Instant::now());
-                    tell(format!("{many} to find; {n} files looked at"));
-                }
-                stop_walk.load(Ordering::SeqCst)
-            });
-            paths.into_iter().map(|(p, _, _)| p).collect()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        if stop.load(Ordering::SeqCst) || !root.is_dir() {
-            job_finished("catalog-scan", &stop);
-            return Err(if root.is_dir() { crate::library::STOPPED.into() } else { gone(&root) });
-        }
-        scanned_files = disk.len();
-
-        // Files that already carry metadata are off-limits as relink targets —
-        // adopting one would overwrite a second photo's marks to "fix" the first.
-        let owned: HashSet<String> = present.iter().map(|r| r.to_lowercase()).collect();
-        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-        for p in &disk {
-            let rel = rel_under(&root, p);
-            if owned.contains(&rel.to_lowercase()) {
-                continue;
-            }
-            by_name
-                .entry(rel_name(&rel).to_lowercase())
-                .or_default()
-                .push(rel);
-        }
-
-        // Pass 2a — folder cohorts. Group the absent entries by their old folder
-        // and ask which single directory now holds most of those filenames.
-        let mut cohorts: HashMap<&str, Vec<&String>> = HashMap::new();
-        for rel in &missing {
-            cohorts.entry(rel_parent(rel)).or_default().push(rel);
-        }
-        let mut claimed: HashSet<String> = HashSet::new();
-        for (old_dir, members) in &cohorts {
-            let mut votes: HashMap<&str, usize> = HashMap::new();
-            for m in members {
-                if let Some(cands) = by_name.get(&rel_name(m).to_lowercase()) {
-                    for c in cands {
-                        *votes.entry(rel_parent(c)).or_insert(0) += 1;
-                    }
-                }
-            }
-            let Some((best_dir, score)) = votes.into_iter().max_by_key(|(_, n)| *n) else {
-                continue;
-            };
-            // A cohort move needs real agreement: at least half the folder's
-            // entries, and never a "match" back onto the folder we came from.
-            if best_dir.eq_ignore_ascii_case(old_dir) || score * 2 < members.len().max(1) {
-                continue;
-            }
-            let best_dir = best_dir.to_string();
-            for m in members {
-                let want = if best_dir.is_empty() {
-                    rel_name(m).to_string()
-                } else {
-                    format!("{best_dir}/{}", rel_name(m))
-                };
-                let found = by_name
-                    .get(&rel_name(m).to_lowercase())
-                    .and_then(|c| c.iter().find(|r| r.eq_ignore_ascii_case(&want)))
-                    .cloned();
-                if let Some(to) = found {
-                    if claimed.insert(to.to_lowercase()) {
-                        relinked.push(((*m).clone(), to));
-                    }
-                }
-            }
-        }
-
-        // Pass 2b — leftovers. A single unambiguous filename match anywhere in
-        // the library is safe to adopt; two or more candidates is not, and stays
-        // a "?" for the user to resolve.
-        let done: HashSet<String> = relinked.iter().map(|(f, _)| f.to_lowercase()).collect();
-        for m in &missing {
-            if done.contains(&m.to_lowercase()) {
-                continue;
-            }
-            let Some(cands) = by_name.get(&rel_name(m).to_lowercase()) else {
-                continue;
-            };
-            let free: Vec<&String> = cands
-                .iter()
-                .filter(|c| !claimed.contains(&c.to_lowercase()))
-                .collect();
-            if free.len() == 1 {
-                let to = free[0].clone();
-                claimed.insert(to.to_lowercase());
-                relinked.push((m.clone(), to));
-            }
-        }
-
-        if !relinked.is_empty() {
-            catalog
-                .move_media_entries(&relinked)
-                .map_err(|e| format!("relink failed: {e}"))?;
-            crate::faces::cmds::moved(&relinked);
-            crate::films::moved(&app, abs_pairs(&root, &relinked));
-            let resolved: HashSet<String> = relinked.iter().map(|(f, _)| f.clone()).collect();
-            missing.retain(|m| !resolved.contains(m));
-        }
-    }
-
-    job_finished("catalog-scan", &stop);
-    catalog
-        .set_missing(&missing)
-        .map_err(|e| format!("could not record missing files: {e}"))?;
-
-    let report = ScanReport {
-        tracked: tracked_count,
-        missing: missing_before,
-        relinked: relinked.len(),
-        still_missing: missing.len(),
-        scanned_files,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    };
-    crate::log::line(&format!(
-        "CATALOG-SCAN tracked={} missing={} relinked={} unresolved={} walked={} {}ms",
-        report.tracked,
-        report.missing,
-        report.relinked,
-        report.still_missing,
-        report.scanned_files,
-        report.elapsed_ms
-    ));
-    Ok(report)
-}
-
-/// Catalog paths as the full paths films use.
-fn abs_pairs(root: &Path, rels: &[(String, String)]) -> Vec<(String, String)> {
-    let abs = |rel: &str| root.join(rel).to_string_lossy().to_string();
-    rels.iter().map(|(a, b)| (abs(a), abs(b))).collect()
+pub async fn catalog_scan(app: AppHandle, relink: bool) -> Result<ScanReport, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::relink::scan(&app, relink)).await.map_err(|e| e.to_string())?
 }
 
 /// Every unresolved "?" entry, so the UI can offer a relink list.
@@ -7192,29 +6884,15 @@ pub fn list_missing(catalog: State<'_, Catalog>) -> Vec<String> {
     catalog.missing_under("")
 }
 
-/// Point one missing catalog entry at the file the user picked.
-#[tauri::command]
-pub fn relink_missing(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    rel: String,
-    path: String,
-) -> Result<String, String> {
-    let root_state = state.root.lock().clone();
-    let root = canonical_active_root(&root_state)?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let target = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    let to = rel_under(&root, &target);
-    if to.eq_ignore_ascii_case(&rel) {
-        catalog.clear_missing(std::slice::from_ref(&rel));
-        return Ok(to);
-    }
-    catalog
-        .move_media_entries(&[(rel.clone(), to.clone())])
-        .map_err(|e| format!("relink failed: {e}"))?;
-    crate::faces::cmds::moved(&[(rel.clone(), to.clone())]);
-    crate::films::moved(&app, abs_pairs(&root, &[(rel, to.clone())]));
+/// Point one missing catalog entry at the file the user picked. Refused when that
+/// one has marks of its own.
+#[tauri::command(async)]
+pub fn relink_missing(app: AppHandle, rel: String, path: String) -> Result<String, String> {
+    let d = crate::library::drive(&app)?;
+    let lib = canonical_lib_dir(&d.lib);
+    let target = validate_active_media_file(&d.real, lib.as_ref(), &path)?;
+    let to = drives::key_seen(&d.root, &d.real, Path::new(&path), Some(&target));
+    crate::relink::one(&app, &d, &rel, &to)?;
     Ok(to)
 }
 
@@ -7222,74 +6900,46 @@ pub fn relink_missing(
 pub struct RelinkOutcome {
     pub relinked: usize,
     pub unresolved: Vec<String>,
+    /// Old path, new path.
+    pub moved: Vec<(String, String)>,
 }
 
 /// Relink every missing entry that used to live under `rel_dir` by looking for
 /// each one inside `new_dir` — the "I know where that folder went" action. The
 /// sub-path below `rel_dir` is preserved first (a whole tree that moved), with a
 /// flat filename match in `new_dir` as the fallback.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn relink_folder(
     app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
     // Invoked from JS as `relDir` / `newDir` — Tauri 2 camelCases argument
     // lookup (see the note in src/lib/api.ts).
     rel_dir: String,
     new_dir: String,
 ) -> Result<RelinkOutcome, String> {
-    let root_state = state.root.lock().clone();
-    let root = canonical_active_root(&root_state)?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let dest = validate_active_dir(&root, lib.as_ref(), &new_dir)?;
-    let dest_rel = rel_under(&root, &dest);
-
-    let prefix = rel_dir.trim_end_matches('/').to_string();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut unresolved: Vec<String> = Vec::new();
-    for rel in catalog.missing_under(&prefix) {
-        let sub = rel
-            .strip_prefix(&format!("{prefix}/"))
-            .unwrap_or(rel_name(&rel));
-        let nested = dest.join(sub);
-        let flat = dest.join(rel_name(&rel));
-        let hit = if nested.is_file() {
-            Some(nested)
-        } else if flat.is_file() {
-            Some(flat)
-        } else {
-            None
-        };
-        match hit {
-            Some(p) => pairs.push((rel, rel_under(&root, &p))),
-            None => unresolved.push(rel),
-        }
-    }
-    if !pairs.is_empty() {
-        catalog
-            .move_media_entries(&pairs)
-            .map_err(|e| format!("relink failed: {e}"))?;
-        crate::faces::cmds::moved(&pairs);
-        crate::films::moved(&app, abs_pairs(&root, &pairs));
-    }
-    crate::log::line(&format!(
-        "RELINK-FOLDER from={prefix} to={dest_rel} relinked={} unresolved={}",
-        pairs.len(),
-        unresolved.len()
-    ));
-    Ok(RelinkOutcome {
-        relinked: pairs.len(),
-        unresolved,
-    })
+    let d = crate::library::drive(&app)?;
+    let lib = canonical_lib_dir(&d.lib);
+    let dest = validate_active_dir(&d.real, lib.as_ref(), &new_dir)?;
+    let dest_rel = drives::key_seen(&d.root, &d.real, Path::new(&new_dir), Some(&dest));
+    let (done, unresolved) = crate::relink::folder(&app, &d, &rel_dir, &dest, &dest_rel)?;
+    Ok(RelinkOutcome { relinked: done.len(), unresolved, moved: crate::relink::shown_pairs(&d, &done) })
 }
 
 /// Drop the metadata for entries the user confirms are gone for good. This is
-/// the ONLY path that deletes marks for a missing file — a scan never does.
-#[tauri::command]
-pub fn forget_missing(catalog: State<'_, Catalog>, rels: Vec<String>) -> usize {
-    catalog.forget(&rels);
-    crate::faces::cmds::forgotten(&rels);
-    rels.len()
+/// the ONLY path that deletes marks for a missing file — a scan never does. How
+/// many were: a file that is there again keeps its marks.
+#[tauri::command(async)]
+pub fn forget_missing(app: AppHandle, rels: Vec<String>) -> Result<usize, String> {
+    let d = crate::library::drive(&app)?;
+    let gone = {
+        let _hold = crate::moves::files();
+        d.same_as_before()?;
+        crate::relink::forget_gone(&d.db, &d.real, &rels)?
+    };
+    if crate::faces::cmds::on(&d.root) {
+        crate::faces::cmds::forgotten(&gone);
+    }
+    crate::library::reread_catalog(&app);
+    Ok(gone.len())
 }
 
 // ── events (virtual collections spanning folders) ───────────────────────────
@@ -7302,7 +6952,7 @@ pub fn list_events(catalog: State<'_, Catalog>) -> Vec<crate::catalog::EventInfo
     catalog.list_events()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_event(catalog: State<'_, Catalog>, name: String) -> Result<i64, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -7311,7 +6961,7 @@ pub fn create_event(catalog: State<'_, Catalog>, name: String) -> Result<i64, St
     catalog.create_event(&name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_event(catalog: State<'_, Catalog>, id: i64, name: String) -> Result<(), String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -7322,51 +6972,41 @@ pub fn rename_event(catalog: State<'_, Catalog>, id: i64, name: String) -> Resul
 
 /// Delete the event itself. Member files are untouched — an event is metadata
 /// about photos, never a container that owns them.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_event(catalog: State<'_, Catalog>, id: i64) {
     catalog.delete_event(id);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_to_event(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     id: i64,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    let root = state.root.lock().clone();
-    let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
-    catalog.add_to_event(id, &rels).map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.add_to_event(id, rels))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_from_event(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     id: i64,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    let root = state.root.lock().clone();
-    let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
-    catalog
-        .remove_from_event(id, &rels)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.remove_from_event(id, rels))
 }
 
 /// Choose the shot that fronts an event's block in the grid ("album art").
 /// `path = None` reverts to "let the grid pick the first member".
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_event_cover(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     id: i64,
     path: Option<String>,
 ) -> Result<(), String> {
-    let root = state.root.lock().clone();
-    let rel = path.map(|p| rel_of(&root, &p));
-    catalog
-        .set_event_cover(id, rel.as_deref())
-        .map_err(|e| e.to_string())
+    marking(&state, &path.into_iter().collect::<Vec<_>>(), |rels| catalog.set_event_cover(id, rels.first().map(String::as_str)))
 }
 
 /// Absolute paths of every file currently flagged `reject`, across the whole
@@ -7432,80 +7072,29 @@ fn remove_cache_path(p: &Path) {
 /// (or `/`) on macOS/Linux. Also the library root for catalog keys, and the base
 /// the recycle folder mirrors structure from
 /// (`C:\…\alpha\beta\x.jpg` → `<recycle>\alpha\beta\x.jpg`).
+///
+/// For showing and comparing. Whatever writes to a catalog asks
+/// `drives::root_of`, which says so when it doesn't know.
 fn drive_root(path: &str) -> PathBuf {
-    #[cfg(windows)]
-    {
-        // `canonicalize` writes `\\?\P:\…`: the same drive.
-        let b = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
-        if b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
-            return PathBuf::from(format!("{}:\\", b[0] as char));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(rest) = path.strip_prefix("/Volumes/") {
-            if let Some(name) = rest.split('/').next() {
-                if !name.is_empty() {
-                    return PathBuf::from(format!("/Volumes/{name}"));
-                }
-            }
-        }
-    }
-    PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })
+    drives::root_of(path).unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
 }
 
-/// Move one file into the visible per-drive Trash, FLAT. Returns
-/// `(stored, orig)` — the filename within the Trash folder, and the original
-/// drive-relative path (for Restore). Never clobbers an existing file.
-fn move_into_recycle(root: &Path, recycle: &Path, src: &Path) -> Result<(String, String), String> {
-    let rel = src
-        .strip_prefix(root)
-        .map(|r| r.to_path_buf())
-        .unwrap_or_else(|_| PathBuf::from(src.file_name().unwrap_or_default()));
-    let orig = rel.to_string_lossy().replace('\\', "/");
-    // FLAT. The Trash is somewhere the user actually browses now, and a mirrored
-    // twenty-deep folder tree is hostile to that — you would be clicking through
-    // `2026 > S23 Ultra > Munnar trip` to reach three rejects. Collisions are
-    // handled by `uniquify`, and provenance moves to the catalog + sidecar.
-    let name = PathBuf::from(src.file_name().unwrap_or_default());
-    let target = uniquify(recycle.join(&name));
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    // The Trash folder is ALWAYS on the same volume as the source (it lives at
-    // `<drive-root>/FoxCull Trash`, and `src` is validated to sit under that
-    // same drive root). So `rename` is a metadata-only move that's instant even
-    // for a 17 GB clip — and a failure here means the file is *locked* (a preview
-    // or playback still holds it open) or permission-denied, NOT a cross-device
-    // move. The old code fell back to `copy` + `remove_file`, which on a huge
-    // locked file copied gigabytes and then failed the remove anyway — the exact
-    // path that made deleting a big in-use HEVC clip hang the app ("not
-    // responding"). Surface a clear, retryable error instead of copying.
-    if let Err(e) = std::fs::rename(src, &target) {
+/// How a file gets into the Trash. The Trash folder is ALWAYS on the same volume
+/// as the file (it lives at `<drive-root>/FoxCull Trash`), so this is a
+/// metadata-only move that's instant even for a 17 GB clip — and a failure means
+/// the file is *locked* (a preview or playback still holds it open) or
+/// permission-denied. An old version then fell back to a copy, which on a huge
+/// locked file copied gigabytes and failed the remove anyway, the exact path
+/// that made deleting a big in-use HEVC clip hang the app.
+fn into_the_trash(src: &Path, to: &Path) -> std::io::Result<()> {
+    crate::place::rename_new(src, to).or_else(|e| {
         // A read-only attribute denies the move exactly like an ACL does, but is
         // ours to clear — do that once and retry before blaming the user.
         if is_permission_denied(&e) && clear_readonly(src) {
-            if std::fs::rename(src, &target).is_ok() {
-                return finish_move(recycle, &rel, &target, orig);
-            }
+            return crate::place::rename_new(src, to);
         }
-        return Err(describe_move_failure(src, &e));
-    }
-    finish_move(recycle, &rel, &target, orig)
-}
-
-fn finish_move(
-    recycle: &Path,
-    rel: &Path,
-    target: &Path,
-    orig: String,
-) -> Result<(String, String), String> {
-    let stored = target
-        .strip_prefix(recycle)
-        .unwrap_or(rel)
-        .to_string_lossy()
-        .replace('\\', "/");
-    Ok((stored, orig))
+        Err(e)
+    })
 }
 
 fn is_permission_denied(e: &std::io::Error) -> bool {
@@ -7514,7 +7103,7 @@ fn is_permission_denied(e: &std::io::Error) -> bool {
 
 /// Drop the read-only attribute so a retry can proceed. Returns whether anything
 /// changed (false = it wasn't read-only, so the denial is a real ACL problem).
-fn clear_readonly(src: &Path) -> bool {
+pub(crate) fn clear_readonly(src: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(src) else {
         return false;
     };
@@ -7542,18 +7131,8 @@ fn describe_move_failure(src: &Path, e: &std::io::Error) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        match e.raw_os_error() {
-            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION) => {
-                return format!(
-                    "{name}: another program still has this file open — close whatever is playing or reading it, then delete again"
-                )
-            }
-            _ => {}
-        }
+    if crate::place::in_use(e) {
+        return in_use(&name, "delete");
     }
     if is_permission_denied(e) {
         return format!(
@@ -7581,14 +7160,11 @@ pub async fn dispose_rejected(app: AppHandle, paths: Vec<String>, mode: String) 
 }
 
 fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
-    let state = app.state::<AppState>();
-    let drive = crate::library::drive(app);
-    let (drive, root_canon) = match drive.and_then(|d| Ok((canonical_active_root(&Some(d.root.clone()))?, d))) {
-        Ok((canon, d)) => (d, canon),
+    let drive = match crate::library::drive(app) {
+        Ok(d) => d,
         Err(e) => return TrashOutcome { deleted: 0, failed: paths, errors: vec![e], trashed: Vec::new(), cancelled: false },
     };
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let cache_dir = state.cache_dir.lock().clone();
+    let lib = canonical_lib_dir(&drive.lib);
     let folder = mode == "folder";
     let at = now();
     let many = format!("{} file{}", paths.len(), if paths.len() == 1 { "" } else { "s" });
@@ -7601,72 +7177,108 @@ fn dispose(app: &AppHandle, paths: Vec<String>, mode: &str) -> TrashOutcome {
     let progress = crate::library::Progress::new(app, "trash-delete", format!("Deleting {many}"), if folder { None } else { Some("bytes") }, 500).stoppable();
     let mut done = 0u64;
     let mut out = TrashOutcome { deleted: 0, failed: Vec::new(), errors: Vec::new(), trashed: Vec::new(), cancelled: false };
-    let mut batch: Vec<(String, String, String, i64)> = Vec::new();
-    for (i, p) in paths.iter().enumerate() {
-        if progress.stopped() {
-            out.cancelled = true;
-            break;
-        }
-        let src = match validate_active_media_file(&root_canon, lib.as_ref(), p) {
-            Ok(src) => src,
-            Err(e) => {
-                out.failed.push(p.clone());
-                out.errors.push(e);
+    // The Trash is made when the first file goes there.
+    if folder {
+        let _ = std::fs::create_dir_all(&drive.recycle);
+    }
+    // Little by little, each with a note of where it was: whatever happens to the
+    // app or the drive, no file is in the Trash that nobody knows about.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut at_hand = 0usize; // the first of `paths` in this batch
+    'all: for some in paths.chunks(crate::moves::TOGETHER) {
+        let next = at_hand + some.len();
+        let mut batch: Vec<(&String, Item, Vec<PathBuf>)> = Vec::new();
+        for (i, p) in some.iter().enumerate() {
+            if progress.stopped() {
+                out.cancelled = true;
+                break;
+            }
+            let src = match validate_active_media_file(&drive.real, lib.as_ref(), p) {
+                Ok(src) => src,
+                Err(e) => {
+                    out.failed.push(p.clone());
+                    out.errors.push(e);
+                    continue;
+                }
+            };
+            if !seen.insert(src.clone()) {
                 continue;
             }
-        };
-        let src_s = src.to_string_lossy().to_string();
-        // Compute the cache files NOW, while the original still exists (the keys
-        // hash its metadata) — we remove them only after a successful dispose.
-        let caches = cache_files_for(&cache_dir, &src_s);
-        let result = if folder {
-            done += 1;
-            progress.at(done, total);
-            move_into_recycle(&root_canon, &drive.recycle, &src).map(|(stored, orig)| {
+            let key = drives::key_seen(&drive.root, &drive.real, Path::new(p), Some(&src));
+            // Compute the cache files NOW, while the original still exists (the keys
+            // hash its metadata) — we remove them only after a successful dispose.
+            let caches = cache_files_for(&drive.cache, &src.to_string_lossy());
+            if folder {
+                done += 1;
+                progress.at(done, total);
+                // FLAT: the Trash is somewhere the user browses, and where each
+                // file came from is in the catalog and in the index beside them.
                 let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                out.trashed.push(stored.clone());
-                batch.push((stored, orig, name, at));
-            })
-        } else {
-            let rel = rel_under(&root_canon, &src);
-            let row = crate::removed::note(&src, rel.clone(), at, &mut |n| {
+                batch.push((p, Item { src, key, dir: drive.recycle.clone(), dir_key: String::new(), name }, caches));
+                continue;
+            }
+            let row = crate::removed::note(&src, key.clone(), at, &mut |n| {
                 done += n;
                 progress.at(done, total);
             });
-            trash::delete(&src).map_err(|e| e.to_string()).map(|_| {
-                let _ = drive.db.add_removed(&[row]);
-                drive.db.forget(&[rel.clone()]);
-                crate::faces::cmds::forgotten(&[rel]);
-            })
-        };
-        match result {
-            Ok(()) => {
-                out.deleted += 1;
-                for c in caches {
-                    remove_cache_path(&c);
+            let gone = {
+                let _hold = crate::moves::files();
+                drive.same_as_before().and_then(|_| trash::delete(&src).map_err(|e| e.to_string())).map(|_| {
+                    let _ = drive.db.add_removed(&[row]);
+                    let _ = drive.db.forget(&[key.clone()]);
+                    if crate::faces::cmds::on(&drive.root) {
+                        crate::faces::cmds::forgotten(&[key]);
+                    }
+                })
+            };
+            match gone {
+                Ok(()) => {
+                    out.deleted += 1;
+                    caches.iter().for_each(|c| remove_cache_path(c));
+                }
+                Err(e) => {
+                    out.failed.push(p.clone());
+                    if let Some(why) = crate::jobs::drive_fault(&e, &src, &drive.recycle) {
+                        // The rest wasn't touched: say so, or they'd leave the grid.
+                        out.failed.extend(paths[at_hand + i + 1..].iter().cloned());
+                        out.errors = vec![why];
+                        break 'all;
+                    }
+                    out.errors.push(e);
                 }
             }
-            Err(e) => {
-                let gone = crate::jobs::drive_fault(&e, &src, &drive.recycle);
-                out.failed.push(p.clone());
-                if let Some(why) = gone {
-                    // The rest wasn't touched: say so, or they'd leave the grid.
-                    out.failed.extend(paths[i + 1..].iter().cloned());
-                    out.errors = vec![why];
-                    break;
+        }
+        let items: Vec<Item> = batch.iter().map(|b| b.1.clone()).collect();
+        match crate::moves::rename_batch(&drive, crate::moves::Kind::Trash, false, &items, &into_the_trash) {
+            Ok(each) => {
+                for ((p, item, caches), r) in batch.into_iter().zip(each) {
+                    match r {
+                        Ok(to) => {
+                            out.deleted += 1;
+                            out.trashed.push(to.key);
+                            caches.iter().for_each(|c| remove_cache_path(c));
+                        }
+                        Err(e) => {
+                            out.failed.push(p.clone());
+                            out.errors.push(crate::jobs::drive_fault(&e.to_string(), &item.src, &drive.recycle).unwrap_or_else(|| describe_move_failure(&item.src, &e)));
+                        }
+                    }
                 }
-                out.errors.push(e);
+            }
+            Err(why) => {
+                out.failed.extend(batch.iter().map(|b| b.0.clone()));
+                out.failed.extend(paths[next..].iter().cloned());
+                out.errors = vec![format!("{why}. These files are where they were.")];
+                break;
             }
         }
-        // Little by little, so that whatever happens to the app or the drive, at
-        // most a few files are in the Trash without a note of where they were.
-        if batch.len() == 25 {
-            crate::library::note_trashed(&drive.db, &std::mem::take(&mut batch));
+        if out.cancelled {
+            break;
         }
+        at_hand = next;
     }
-    crate::library::note_trashed(&drive.db, &batch);
     if !out.trashed.is_empty() {
-        write_trash_index(&drive.recycle, &drive.db);
+        crate::trash_can::write_index(&drive.recycle, &drive.db);
     }
     crate::library::reread_catalog(app);
     let n = out.deleted;
@@ -7694,113 +7306,41 @@ pub struct TrashItem {
     pub deleted_at: i64,
 }
 
-/// Everything in the active drive's Trash, most recently rejected first. Prunes
-/// rows whose file has vanished (e.g. emptied outside the app).
+/// Everything in the active drive's Trash, most recently rejected first. Files
+/// that got there with no row are taken in, so nothing sits there unseen (that is
+/// how an 18 GB merged clip went unaccounted for once), and rows whose file has
+/// vanished (emptied outside the app) are dropped (`trash_can.rs`).
 #[tauri::command]
-pub async fn list_trash(
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-) -> Result<Vec<TrashItem>, String> {
-    let recycle = state.recycle_dir.lock().clone();
-
-    // ── adopt orphans before listing ────────────────────────────────────────
-    // Files can end up in the per-drive recycle folder with no `trash` row —
-    // a catalog reset or a lost write is enough. The consequence is severe and
-    // silent: the Trash panel shows nothing, Restore can't reach them, and the
-    // files sit there consuming disk forever while the user is told the Trash
-    // is empty. That is how an 18 GB merged clip and a gigabyte of drone
-    // footage went unaccounted for on this machine.
-    //
-    // The recycle layout mirrors the original rel-path (`stored == orig` for
-    // every row FoxCull writes), so an orphan can be reconstructed exactly:
-    // its position under `recycle/` IS where it came from. Adopting it makes it
-    // visible and restorable — never deleted, just accounted for.
-    let recycle_for_scan = recycle.clone();
-    let known: HashSet<String> = catalog
-        .list_trash()
-        .into_iter()
-        .map(|r| r.stored.to_lowercase())
-        .collect();
-    let adopted: Vec<(String, String, String, i64)> =
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut found: Vec<(PathBuf, i64, u64)> = Vec::new();
-            collect(&recycle_for_scan, true, &mut found);
-            // The sidecar is the reason a flat Trash is safe: it remembers
-            // where each file came from independently of the catalog, so a
-            // catalog that is reset or lost no longer strands the files with no
-            // record of their home.
-            let sidecar = read_trash_index(&recycle_for_scan);
-            found
-                .into_iter()
-                .filter_map(|(path, mtime, _)| {
-                    let rel = rel_under(&recycle_for_scan, &path);
-                    if rel.is_empty() || known.contains(&rel.to_lowercase()) {
-                        return None;
-                    }
-                    let name = rel_name(&rel).to_string();
-                    let (orig, at) = sidecar
-                        .get(&rel.to_lowercase())
-                        .cloned()
-                        .unwrap_or_else(|| (rel.clone(), mtime));
-                    Some((rel, orig, name, at))
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    if !adopted.is_empty() {
-        crate::log::line(&format!(
-            "TRASH adopted {} orphaned file(s) from the recycle folder",
-            adopted.len()
-        ));
-        let _ = catalog.add_trash_many(&adopted);
-        write_trash_index(&recycle, &catalog);
-    }
-
-    let mut stale: Vec<String> = Vec::new();
-    let items: Vec<TrashItem> = catalog
-        .list_trash()
-        .into_iter()
-        .filter_map(|r| {
-            let path = match safe_recycle_child(&recycle, &r.stored) {
-                Ok(path) => path,
-                Err(_) => {
-                    stale.push(r.stored);
-                    return None;
-                }
-            };
-            if !path.exists() {
-                stale.push(r.stored);
-                return None;
-            }
-            Some(TrashItem {
-                kind: media::classify(&path).as_str().to_string(),
-                ext: media::ext_lower(&path),
-                path: path.to_string_lossy().to_string(),
-                stored: r.stored,
-                orig: r.orig,
-                name: r.name,
-                deleted_at: r.deleted_at,
-            })
-        })
-        .collect();
-    if !stale.is_empty() {
-        catalog.remove_trash(&stale);
-        crate::library::trash_lost(&catalog, &stale);
-    }
-    Ok(items)
+pub async fn list_trash(app: AppHandle) -> Result<Vec<TrashItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let d = crate::library::drive(&app)?;
+        let item = |(r, path): (crate::catalog::TrashRow, PathBuf)| TrashItem {
+            kind: media::classify(&path).as_str().to_string(),
+            ext: media::ext_lower(&path),
+            path: path.to_string_lossy().to_string(),
+            stored: r.stored,
+            orig: r.orig,
+            name: r.name,
+            deleted_at: r.deleted_at,
+        };
+        Ok(crate::trash_can::list(&d.db, &d.recycle).into_iter().map(item).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
 pub struct RestoreOutcome {
     pub restored: usize,
     pub failed: Vec<String>,
+    /// Why the first of them couldn't be.
+    pub why: Option<String>,
     /// Stopped half way: the rest is still in the Trash.
     pub cancelled: bool,
 }
 
-/// Move trashed files back to their original location on the drive. Uniquifies
-/// if something now occupies the original path. Removes restored trash rows.
+/// Move trashed files back to their original location on the drive, under the
+/// next free name if something now occupies it. Removes restored trash rows.
 ///
 /// Their stars, tags, events and cuts come back with them; the reject only with
 /// `undo` (Ctrl+Z after a delete), which puts everything back as it was.
@@ -7810,81 +7350,108 @@ pub async fn restore_trash(app: AppHandle, stored: Vec<String>, undo: Option<boo
 }
 
 fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
-    let Ok(crate::library::Drive { db: catalog, root: drive, recycle }) = crate::library::drive(app) else {
-        return RestoreOutcome { restored: 0, failed: stored, cancelled: false };
+    let mut out = RestoreOutcome { restored: 0, failed: Vec::new(), why: None, cancelled: false };
+    let d = match crate::library::drive(app) {
+        Ok(d) => d,
+        Err(why) => return RestoreOutcome { failed: stored, why: Some(why), ..out },
     };
-    let orig_of: HashMap<String, String> = catalog
-        .list_trash()
-        .into_iter()
-        .map(|r| (r.stored, r.orig))
-        .collect();
+    let orig_of: HashMap<String, String> = match d.db.trash_rows() {
+        Ok(rows) => rows.into_iter().map(|r| (r.stored, r.orig)).collect(),
+        Err(e) => return RestoreOutcome { failed: stored, why: Some(crate::away::said(&d.root, &e.to_string())), ..out },
+    };
     let progress = crate::library::Progress::new(app, "trash-restore", format!("Restoring {} file{}", stored.len(), if stored.len() == 1 { "" } else { "s" }), None, 500).stoppable();
-    let mut cancelled = false;
-    let mut restored = 0usize;
-    let mut failed = Vec::new();
-    let mut done = Vec::new();
-    let mut back = Vec::new();
-    for (i, s) in stored.iter().enumerate() {
-        if progress.stopped() {
-            cancelled = true;
+    let mut asked = 0usize;
+    for some in stored.chunks(crate::moves::TOGETHER) {
+        let mut items: Vec<Item> = Vec::new();
+        for s in some {
+            if progress.stopped() {
+                out.cancelled = true;
+                break;
+            }
+            progress.at(asked as u64, stored.len() as u64);
+            asked += 1;
+            let item = || -> Result<Item, String> {
+                let orig = orig_of.get(s).ok_or("nobody knows where it was")?;
+                let src = safe_recycle_child(&d.recycle, s)?;
+                let to = restore_target(&d.real, orig)?;
+                let dir = to.parent().ok_or("invalid restore target")?.to_path_buf();
+                // Its folder may be spelled differently by now.
+                Ok(Item { src, key: s.clone(), dir_key: drives::key(&d.root, &d.real, &dir), dir, name: rel_name(orig).to_string() })
+            };
+            match item() {
+                Ok(item) => items.push(item),
+                Err(why) => {
+                    out.failed.push(s.clone());
+                    out.why.get_or_insert(why);
+                }
+            }
+        }
+        match crate::moves::rename_batch(&d, crate::moves::Kind::Back, undo, &items, &out_of_the_trash) {
+            Ok(each) => {
+                for (item, r) in items.into_iter().zip(each) {
+                    match r {
+                        Ok(_) => out.restored += 1,
+                        Err(e) => {
+                            let why = crate::jobs::drive_fault(&e.to_string(), &item.src, &item.dir).unwrap_or_else(|| restore_failure(&item.name, &e));
+                            out.failed.push(item.key);
+                            out.why.get_or_insert(why);
+                        }
+                    }
+                }
+            }
+            Err(why) => {
+                out.failed.extend(items.into_iter().map(|i| i.key));
+                out.failed.extend(stored[asked..].iter().cloned());
+                out.why = Some(format!("{why}."));
+                break;
+            }
+        }
+        if out.cancelled {
             break;
         }
-        progress.at(i as u64, stored.len() as u64);
-        let Some(orig) = orig_of.get(s) else {
-            failed.push(s.clone());
-            continue;
-        };
-        let from = match safe_recycle_child(&recycle, s).and_then(|p| {
-            if p.is_file() {
-                Ok(p)
-            } else {
-                Err("trash file is missing".into())
-            }
-        }) {
-            Ok(p) => p,
-            Err(_) => {
-                failed.push(s.clone());
-                continue;
-            }
-        };
-        let to = match restore_target(&drive, orig) {
-            Ok(p) => p,
-            Err(_) => {
-                failed.push(s.clone());
-                continue;
-            }
-        };
-        let ok = if std::fs::rename(&from, &to).is_ok() {
-            true
-        } else if std::fs::copy(&from, &to).is_ok() {
-            // Cross-volume fallback: only a removed source counts as restored. If
-            // the source can't be removed, delete the copy so the file isn't left
-            // duplicated (a later retry would otherwise uniquify a 2nd restore).
-            if std::fs::remove_file(&from).is_ok() {
-                true
-            } else {
-                let _ = std::fs::remove_file(&to);
-                false
-            }
-        } else {
-            false
-        };
-        if ok {
-            restored += 1;
-            done.push(s.clone());
-            back.push((s.clone(), canonical_dir(&drive).map(|root| rel_under(&root, &to)).unwrap_or_else(|_| orig.clone())));
-        } else {
-            failed.push(s.clone());
-        }
     }
-    catalog.remove_trash(&done);
-    catalog.removed_restored(&done);
-    let _ = catalog.return_trash_marks(&back, undo);
     crate::library::reread_catalog(app);
-    write_trash_index(&recycle, &catalog);
-    let said = format!("Restored {restored} file{}", if restored == 1 { "" } else { "s" });
-    progress.end_with(if cancelled { "cancelled" } else { "done" }, (!cancelled).then_some(said.clone()), cancelled.then_some(said));
-    RestoreOutcome { restored, failed, cancelled }
+    crate::trash_can::write_index(&d.recycle, &d.db);
+    if let Some(why) = &out.why {
+        crate::log::line(&format!("RESTORE {} of {} stayed in the Trash: {why}", out.failed.len(), stored.len()));
+    }
+    let said = format!("Restored {} file{}", out.restored, if out.restored == 1 { "" } else { "s" });
+    progress.end_with(if out.cancelled { "cancelled" } else { "done" }, (!out.cancelled).then_some(said.clone()), out.cancelled.then_some(said));
+    out
+}
+
+/// Out of the Trash: a rename. Only where the Trash had to be on another drive
+/// (one that couldn't be written to) are the bytes copied, whole and checked
+/// before the file gets its name.
+fn out_of_the_trash(from: &Path, to: &Path) -> std::io::Result<()> {
+    crate::place::rename_new(from, to).or_else(|e| {
+        if !crate::place::other_drive(&e) {
+            return Err(e);
+        }
+        let part = to.with_file_name(format!(".{}.foxcull-part", to.file_name().unwrap_or_default().to_string_lossy()));
+        crate::procs::scratch_add(&part);
+        let copied = copy_file_progress(from, &part, true, &AtomicBool::new(false), &mut |_| {}).map_err(std::io::Error::other);
+        let placed = copied.and_then(|_| crate::place::rename_new(&part, to));
+        if placed.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        crate::procs::scratch_remove(&part);
+        placed?;
+        // It must not be at both places: a second restore would make a "(2)".
+        std::fs::remove_file(from).inspect_err(|_| drop(std::fs::remove_file(to)))
+    })
+}
+
+fn in_use(name: &str, what: &str) -> String {
+    format!("{name} is open in another program. Close it there, then {what} it again.")
+}
+
+fn restore_failure(name: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        _ if crate::place::in_use(e) => in_use(name, "restore"),
+        std::io::ErrorKind::NotFound => format!("{name} isn't in the Trash any more."),
+        _ => format!("{name} couldn't be moved back ({e})."),
+    }
 }
 
 /// Permanently delete trashed files (and their cached thumbs/posters). Returns
@@ -7895,47 +7462,45 @@ pub async fn purge_trash(app: AppHandle, stored: Vec<String>) -> Result<usize, S
 }
 
 fn purge(app: &AppHandle, stored: Vec<String>) -> usize {
-    let Ok(crate::library::Drive { db: catalog, recycle, .. }) = crate::library::drive(app) else {
+    let Ok(d) = crate::library::drive(app) else {
         return 0;
     };
-    let cache_dir = app.state::<AppState>().cache_dir.lock().clone();
     // Last chance to note what they were for the Google Photos list.
     let progress = crate::library::Progress::new(app, "trash-purge", format!("Emptying {} file{} from the Trash", stored.len(), if stored.len() == 1 { "" } else { "s" }), Some("bytes"), 500).stoppable();
-    crate::removed::finish(&catalog, &recycle, Some(&stored.iter().cloned().collect()), &|done, total| {
+    crate::removed::finish(&d.db, &d.recycle, Some(&stored.iter().cloned().collect()), &|done, total| {
         progress.at(done, total);
         progress.stopped()
     });
-    let known: HashSet<String> = catalog
-        .list_trash()
-        .into_iter()
-        .map(|r| r.stored)
-        .collect();
     let mut n = 0usize;
-    let mut done = Vec::new();
-    for s in &stored {
-        // (On a drive that went, every file looks as if it were gone already.)
-        if progress.stopped() || !recycle.is_dir() {
+    for some in stored.chunks(crate::moves::TOGETHER) {
+        // (Asked before the lock is taken: a pause waits in there.)
+        if progress.stopped() {
             break;
         }
-        if !known.contains(s) {
-            continue;
+        let _hold = crate::moves::files();
+        // (On a drive that went, every file looks as if it were gone already.)
+        if !d.recycle.is_dir() || d.same_as_before().is_err() {
+            break;
         }
-        let p = match safe_recycle_child(&recycle, s) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let caches = cache_files_for(&cache_dir, &p.to_string_lossy());
-        if std::fs::remove_file(&p).is_ok() || !p.exists() {
-            n += 1;
-            done.push(s.clone());
-            for c in caches {
-                remove_cache_path(&c);
+        // Asked for each batch: what was restored meanwhile isn't in the Trash.
+        let Ok(rows) = d.db.trash_rows() else { break };
+        let known: HashSet<String> = rows.into_iter().map(|r| r.stored).collect();
+        let mut done = Vec::new();
+        for s in some.iter().filter(|s| known.contains(*s)) {
+            let Ok(p) = safe_recycle_child(&d.recycle, s) else { continue };
+            let caches = cache_files_for(&d.cache, &p.to_string_lossy());
+            if std::fs::remove_file(&p).is_ok() || (!p.exists() && d.recycle.is_dir()) {
+                done.push(s.clone());
+                caches.iter().for_each(|c| remove_cache_path(c));
             }
         }
+        n += done.len();
+        if let Err(e) = d.db.purged(&done) {
+            // The rows of files that aren't there go when the Trash is opened.
+            crate::log::line(&format!("TRASH emptied {} files, their rows stay for now: {e}", done.len()));
+        }
     }
-    catalog.remove_trash(&done);
-    crate::library::trash_lost(&catalog, &done);
-    write_trash_index(&recycle, &catalog);
+    crate::trash_can::write_index(&d.recycle, &d.db);
     if n < stored.len() && progress.stopped() {
         progress.end_with("cancelled", None, Some(format!("{n} of {} were deleted before that", stored.len())));
     } else {

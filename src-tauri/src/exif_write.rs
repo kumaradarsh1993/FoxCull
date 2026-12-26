@@ -272,25 +272,177 @@ pub fn put(jpeg: &[u8], tiff: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A JPEG without the place it was taken, its picture untouched to the last bit.
-pub fn without_location(jpeg: &[u8]) -> Vec<u8> {
-    let mut out = jpeg.to_vec();
-    let mut i = 2;
-    while i + 4 <= out.len() && out[i] == 0xFF && out[i + 1] != 0xDA {
-        let len = u16::from_be_bytes([out[i + 2], out[i + 3]]) as usize;
-        let end = (i + 2 + len).min(out.len());
-        if out[i + 1] == 0xE1 {
-            if out[i + 4..end].starts_with(b"Exif\0\0") {
-                blank_gps(&mut out[i + 10..end]);
-            } else if out[i + 4..end].windows(3).any(|w| w == b"GPS") {
-                // The same again as text (XMP).
-                out.drain(i..end);
-                continue;
+/// One picture in a JPEG file.
+struct Shape {
+    /// Its marked parts up to the picture data: the marker, where it starts, and
+    /// where the next one does.
+    parts: Vec<(u8, usize, usize)>,
+    end: usize,
+}
+
+/// The picture that starts at `start`; none when it isn't whole.
+fn shape(d: &[u8], start: usize) -> Option<Shape> {
+    if d.get(start..start + 2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut i = start + 2;
+    let mut data = false;
+    loop {
+        if *d.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *d.get(i + 1)?;
+        match marker {
+            0xFF => i += 1, // filled up
+            0xD9 => return Some(Shape { parts, end: i + 2 }),
+            _ => {
+                let len = u16::from_be_bytes([*d.get(i + 2)?, *d.get(i + 3)?]) as usize;
+                let next = i + 2 + len;
+                if len < 2 || next > d.len() {
+                    return None;
+                }
+                data |= marker == 0xDA;
+                if !data {
+                    parts.push((marker, i, next));
+                }
+                i = next;
+                // The picture itself goes on until a marker that isn't part of it.
+                while marker == 0xDA {
+                    i += d[i..].iter().position(|b| *b == 0xFF)?;
+                    match *d.get(i + 1)? {
+                        0 | 0xD0..=0xD7 => i += 2,
+                        0xFF => i += 1,
+                        _ => break,
+                    }
+                }
             }
         }
-        i = end.max(i + 4);
     }
-    out
+}
+
+const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const MORE_XMP: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+
+fn find(d: &[u8], what: &[u8]) -> Option<usize> {
+    d.windows(what.len()).position(|w| w == what)
+}
+
+/// The picture after the main one that says how bright its parts are on a screen
+/// that can show more (Ultra HDR): from where to where.
+fn gain_map(d: &[u8], after: usize) -> Option<(usize, usize)> {
+    let start = after + d[after..].iter().position(|b| *b != 0)?;
+    let s = shape(d, start)?;
+    let says = |what: &[u8]| s.parts.iter().any(|(m, a, b)| matches!(m, 0xE1 | 0xE2) && find(&d[*a..*b], what).is_some());
+    (says(b"hdr-gain-map") || says(b"iso:ts:21496")).then_some((start, s.end))
+}
+
+/// A JPEG without the place it was taken, its picture untouched to the last bit.
+/// None when it isn't a whole JPEG: then nothing about it is sure.
+///
+/// What comes after the picture goes too: the clip of a motion photo has the place
+/// in itself, and Samsung writes there in which country the phone was. Only the
+/// picture that makes a photo HDR stays, or it would look flat afterwards; anything
+/// about the place is blanked in it, and nothing before it changes its length,
+/// because the file says how far on it is.
+pub fn without_location(jpeg: &[u8]) -> Option<Vec<u8>> {
+    let main = shape(jpeg, 0)?;
+    let hdr = gain_map(jpeg, main.end);
+    let mut out = jpeg[..2].to_vec();
+    let mut from = 2;
+    for (marker, a, b) in main.parts {
+        from = b;
+        let at = out.len();
+        out.extend(&jpeg[a..b]);
+        if !blank_place(marker, &mut out[at + 4..], hdr.is_some()) {
+            match hdr {
+                Some(_) => out[at + 4..].fill(0),
+                None => out.truncate(at),
+            }
+        }
+    }
+    out.extend(&jpeg[from..main.end]);
+    if let Some((start, end)) = hdr {
+        let moved = out.len();
+        out.extend(&jpeg[main.end..end]);
+        for (marker, a, b) in shape(jpeg, start)?.parts {
+            let body = &mut out[moved + a + 4 - main.end..moved + b - main.end];
+            if !blank_place(marker, body, true) {
+                body.fill(0);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Take the place out of one part of a JPEG, in its place. False: this part has to
+/// go as a whole. `more`: another picture follows, and is listed.
+fn blank_place(marker: u8, body: &mut [u8], more: bool) -> bool {
+    match marker {
+        0xE1 if body.starts_with(b"Exif\0\0") => blank_gps(&mut body[6..]),
+        0xE1 if body.starts_with(XMP) => blank_xmp(&mut body[XMP.len()..]),
+        // The rest of a long one, cut anywhere: copies of the original among it.
+        0xE1 if body.starts_with(MORE_XMP) => return false,
+        // The list of the pictures in the file.
+        0xE2 if body.starts_with(b"MPF\0") => return more,
+        // City, district, state and country, as photo programs write them.
+        0xED => return !body.windows(3).any(|w| w[0] == 0x1C && w[1] == 2 && matches!(w[2], 90 | 92 | 95 | 100 | 101)),
+        _ => {}
+    }
+    true
+}
+
+/// The same for the facts written as text: what says where becomes spaces, and a
+/// motion photo becomes an ordinary one, because its clip is gone.
+fn blank_xmp(x: &mut [u8]) {
+    let part = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'-' | b'.');
+    let mut i = 0;
+    while i < x.len() {
+        let len = x[i..].iter().take_while(|c| part(c)).count();
+        if len == 0 {
+            i += 1;
+            continue;
+        }
+        let name = String::from_utf8_lossy(&x[i..i + len]).to_ascii_lowercase();
+        let own = name.rsplit(':').next().unwrap_or_default();
+        let place = ["gps", "latitude", "longitude"].iter().any(|w| name.contains(w))
+            || matches!(own, "city" | "state" | "country" | "countrycode" | "countryname" | "provincestate" | "location" | "locationcreated" | "locationshown" | "sublocation");
+        let clip = matches!(own, "motionphoto" | "microvideo");
+        let next = i + len;
+        i = match (place || clip).then(|| around(x, i, next)).flatten() {
+            Some((from, to)) if place => {
+                x[from..to].fill(b' ');
+                to
+            }
+            Some((_, to)) => {
+                if let Some(one) = x[next..to].iter().position(|c| *c == b'1') {
+                    x[next + one] = b'0';
+                }
+                to
+            }
+            None => next,
+        };
+    }
+}
+
+/// From where to where an attribute, or an element with all that is in it, goes
+/// whose name is at `a..b`. None for a word in a text.
+fn around(x: &[u8], a: usize, b: usize) -> Option<(usize, usize)> {
+    if a > 0 && x[a - 1] == b'<' {
+        let open = b + find(&x[b..], b">")?;
+        if x[open - 1] == b'/' {
+            return Some((a - 1, open + 1));
+        }
+        let close = [b"</", &x[a..b], b">"].concat();
+        return Some((a - 1, open + find(&x[open..], &close)? + close.len()));
+    }
+    let sign = b + x[b..].iter().position(|c| !c.is_ascii_whitespace())?;
+    let quote = sign + 1 + x[sign + 1..].iter().position(|c| !c.is_ascii_whitespace())?;
+    if x[sign] != b'=' || !matches!(x[quote], b'"' | b'\'') {
+        return None;
+    }
+    let end = quote + 1 + x[quote + 1..].iter().position(|c| *c == x[quote])?;
+    Some((a, end + 1))
 }
 
 fn blank_gps(d: &mut [u8]) {
@@ -380,11 +532,44 @@ mod tests {
         assert!(e.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_none());
         // And taken out of a JPEG that is otherwise left as it is.
         let jpeg = put(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 7, 7, 0xFF, 0xD9], &original(false)).unwrap();
-        let clean = without_location(&jpeg);
+        let clean = without_location(&jpeg).unwrap();
         assert_eq!(clean.len(), jpeg.len());
         let e = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&clean)).unwrap();
         assert!(e.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_none());
         assert!(e.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY).is_some());
+    }
+
+    fn part(marker: u8, body: &[&[u8]]) -> Vec<u8> {
+        let body = body.concat();
+        [&[0xFF, marker], &(body.len() as u16 + 2).to_be_bytes()[..], &body].concat()
+    }
+    fn picture(parts: &[Vec<u8>]) -> Vec<u8> {
+        [&[0xFF, 0xD8][..], &parts.concat(), &[0xFF, 0xDA, 0, 2, 7, 0xFF, 0, 9, 0xFF, 0xD0, 8, 0xFF, 0xD9]].concat()
+    }
+
+    #[test]
+    fn what_follows_the_picture_goes_but_not_what_makes_it_hdr() {
+        let facts = b"<x a:MotionPhoto=\"1\" exif:GPSLatitude=\"12,58N\" drone-dji:GpsLongitude = '77.5'><photoshop:City>Pune</photoshop:City><b:MicroVideo>1</b:MicroVideo><dc:title>Location: 1 =</dc:title></x>";
+        let exif = put(&[0xFF, 0xD8], &original(false)).unwrap()[2..].to_vec();
+        let main = picture(&[exif, part(0xE1, &[XMP, facts]), part(0xE1, &[MORE_XMP, b"copy"]), part(0xE2, &[b"MPF\0list"]), part(0xED, &[b"8BIM\x1c\x02\x5aPune"])]);
+        let has = |d: &[u8], what: &str| find(d, what.as_bytes()).is_some();
+        // A motion photo: the clip and the maker's notes after it.
+        let clean = without_location(&[&main[..], b"\0\0MotionPhoto_Data ftyp +12.97+77.59 MCC_Data404 SEFT"].concat()).unwrap();
+        assert!(clean.ends_with(&[8, 0xFF, 0xD9]) && !has(&clean, "MPF") && !has(&clean, "copy"));
+        for word in ["12,58", "77.5", "Pune", "GPS", "Gps", "ftyp", "404"] {
+            assert!(!has(&clean, word), "{word}");
+        }
+        assert!(has(&clean, "a:MotionPhoto=\"0\"") && has(&clean, "<b:MicroVideo>0<") && has(&clean, "Location: 1 ="));
+        // HDR: the second picture stays where the file says it is, without the place.
+        let map = picture(&[part(0xE1, &[XMP, b"<hdr-gain-map exif:GPSLatitude=\"12,58N\"/>"])]);
+        let clean = without_location(&[&main[..], &map, b"ftyp clip"].concat()).unwrap();
+        assert_eq!(clean.len(), main.len() + map.len());
+        assert!(has(&clean[main.len()..], "hdr-gain-map") && has(&clean, "MPF") && !has(&clean, "12,58") && !has(&clean, "ftyp") && !has(&clean, "copy"));
+        // Another second picture (a preview, the other lens) goes.
+        let other = picture(&[]);
+        assert!(without_location(&[&main[..], &other].concat()).unwrap().len() < main.len());
+        // One that is cut off is made anew.
+        assert!(without_location(&main[..main.len() - 2]).is_none() && without_location(b"PNG").is_none());
     }
 
     #[test]

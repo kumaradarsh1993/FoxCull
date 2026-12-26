@@ -45,6 +45,14 @@ const make = () => {
   const { s, items, rate } = make(); db.down = true; await Promise.all([rate("a", 5), rate("b", 4)]); db.down = false; await rate("a", 1);
   eq(s.trouble.files, 1, "the line stays, for the other"); await s.tryAgain(); eq([items.a.rating, db.v, s.trouble], [1, { a: 1, b: 4 }, null], "newer wins");
 }
+{ // a folder read again while marks are on their way: they win over what was read
+  const { s, rate } = make(); let first = null; s.leaves = () => (first ??= db.tries); const early = rate("a", 1); eq(first, 0, "said before the first save goes out"); const ear = s.hear(); const late = rate("a", 4);
+  eq(s.waiting, true, "something is on its way"); await Promise.all([early, late]); ear.stop(); await rate("b", 2); await s.settled();
+  eq(ear.news.map((n) => [n.path, n.value]), [["a", 1], ["a", 4]], "what was marked meanwhile"); eq(s.waiting, false, "nothing is on its way any more");
+}
+{ // an export asks first whether the last change was saved
+  const { s, rate } = make(); db.down = true; await rate("a", 5); eq([s.lost("rating", ["a"]), s.lost("rating", ["b"]), s.lost("develop", ["a"])], [true, false, false], "lost");
+}
 { // the newer mark was the only one that failed: the line goes by itself
   const { s, rate } = make(); db.down = true; await rate("a", 5); db.down = false; await rate("a", 1); eq([s.trouble, db.v], [null, { a: 1 }], "over by itself");
 }

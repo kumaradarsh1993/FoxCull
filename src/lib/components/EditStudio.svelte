@@ -7,6 +7,8 @@
     photos: number;
     missing: number;
     other: number;
+    /** Videos with nothing but rejected parts. */
+    rejected: number;
     paths: string[];
     /** Where they went, in words. */
     where: string;
@@ -31,6 +33,7 @@
   // own component. Design: docs/design/edit-tracks.md.
   import { onMount, untrack } from "svelte";
   import { api } from "$lib/api";
+  import { allRejected, kept } from "$lib/segments";
   import { loadVideoFilmstrip } from "$lib/thumbnail-loader";
   import type { BeatInfo, ClipRef, EditExportRequest, ExportNow, FilmstripInfo, MediaProbe } from "$lib/types";
   import {
@@ -643,7 +646,7 @@
    *  piece of its own, a photo shows for a few seconds. In the order they were
    *  filmed. Missing files are counted, not lost quietly. */
   async function toTakes(refs: ClipRef[]): Promise<{ takes: Take[]; res: AddResult }> {
-    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, paths: [], where: "", undo: () => {} };
+    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, rejected: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
     const look = clips.length && clips.every((c) => sameLook(c.look, clips[0].look)) ? clips[0].look : PLAIN;
     const usable = refs.filter((r) => {
@@ -651,6 +654,7 @@
       if (r.missing) res.missing++;
       else if (isPhoto(r)) return true;
       else if (r.kind !== "video") res.other++;
+      else if (allRejected(r.ranges)) res.rejected++;
       else return true;
       return false;
     });
@@ -675,7 +679,7 @@
         continue;
       }
       const whole = Math.max(MIN_S, infos[i]?.duration || 1);
-      let cuts = (r.ranges ?? [])
+      let cuts = kept(r.ranges)
         .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, whole - MIN_S)), outS: Math.min(whole, Math.max(x.out_s, 0)) }))
         .filter((x) => x.outS - x.inS >= MIN_S);
       if (!cuts.length) cuts = [{ inS: 0, outS: whole }];
@@ -738,8 +742,8 @@
     return refs.flatMap((r) => {
       if (isPhoto(r)) return have.some((c) => samePath(c.path, r.path)) ? [] : [r];
       const mine = have.filter((c) => samePath(c.path, r.path));
-      if (!mine.length) return [r];
-      const ranges = (r.ranges ?? []).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
+      if (!mine.length || allRejected(r.ranges)) return [r];
+      const ranges = kept(r.ranges).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
       return ranges.length ? [{ ...r, ranges }] : [];
     });
   }

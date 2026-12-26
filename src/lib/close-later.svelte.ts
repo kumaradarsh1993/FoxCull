@@ -38,7 +38,7 @@ class CloseLater {
       void api.lookAtMe();
       return;
     }
-    if (activity.foreground.length || photoExport.job) {
+    if (activity.foreground.length || photoExport.running) {
       this.idle = 0;
       return;
     }

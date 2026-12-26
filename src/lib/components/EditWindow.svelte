@@ -310,6 +310,7 @@
     if (res?.unread?.length) left.push(`${res.unread.length > 2 ? `${res.unread.length} files` : res.unread.join(" and ")} left out: ${res.unread.length === 1 ? "it" : "they"} can't be read right now.`);
     if (res?.missing) left.push(`${count(res.missing, "missing file")} left out: shown as “?” in the library.`);
     if (res?.other) left.push(`${count(res.other, "file")} left out: FoxCull can't edit ${res.other === 1 ? "it" : "them"}.`);
+    if (res?.rejected) left.push(`${count(res.rejected, "video")} left out: all ${res.rejected === 1 ? "its" : "their"} parts are rejected.`);
     if (!said.length && !left.length) left.push("Nothing to add.");
     if (o.stay) tellFilm("main", "film-said", { token: id, text: [...said, ...left].join(" "), warn: !said.length, can });
     else {

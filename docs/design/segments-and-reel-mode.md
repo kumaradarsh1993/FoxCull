@@ -123,6 +123,11 @@ this mode).
 - **Export** (Instagram settings as in Edit), or hand it to the Edit window
   for finer work.
 
+**Since 2026-12-25** a part remembers where its crop lies (`frame`: the middle of
+the rectangle and its zoom, so another shape keeps the same spot), and
+`CropFrame.svelte` is the frame to drag, for any window. Skim, grabbing with M,
+stars per part and Export clips: `docs/changes/2026-12-25-skim-grab-export.md`.
+
 **Later / to-do.** Landscape sources (Osmo 4K60, drone) need a **crop** per
 clip to portrait (choose what part of the frame). That makes it
 multi-layer; maybe done by sending the reel to the Edit window, which has

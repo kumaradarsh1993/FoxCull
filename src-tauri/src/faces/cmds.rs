@@ -196,6 +196,15 @@ pub fn listed(prefix: &str, whole: bool, files: &[crate::commands::MediaItem]) {
 }
 
 /// Files FoxCull moved or renamed on this drive.
+/// Is this the drive whose faces are open? A job that goes on after another
+/// drive was opened must not tell that one about its files.
+pub fn on(root: &Path) -> bool {
+    FACES.drive.lock().as_ref().is_some_and(|d| d.root == root)
+}
+/// Another card is at the open drive's path: nothing of the old one counts.
+pub fn drive_gone() {
+    *FACES.drive.lock() = None;
+}
 pub fn moved(pairs: &[(String, String)]) {
     if let Ok(s) = store() {
         let _ = s.moved(pairs);
