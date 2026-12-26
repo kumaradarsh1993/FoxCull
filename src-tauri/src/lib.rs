@@ -5,6 +5,7 @@ mod cameras;
 mod cast;
 mod catalog;
 mod clipboard;
+mod clips;
 mod color;
 mod commands;
 mod config;
@@ -50,7 +51,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::catalog::Catalog;
 use crate::commands::AppState;
@@ -273,7 +274,6 @@ pub fn run() {
             commands::get_trim,
             commands::set_trim,
             commands::clear_trim,
-            commands::trim_video,
             develop_cmds::develop_get,
             develop_cmds::develop_set,
             develop_cmds::develop_auto,
@@ -291,7 +291,8 @@ pub fn run() {
             commands::analyze_beats,
             commands::reel_export,
             commands::video_range_strip,
-            commands::export_video_segments,
+            clips::export_clips,
+            clips::clip_items,
             commands::edit_export,
             exports::exports_now,
             exports::export_stop,
@@ -304,6 +305,7 @@ pub fn run() {
             tool_windows::tile_windows,
             tool_windows::show_in_library,
             tool_windows::quit_app,
+            tool_windows::unsaved,
             tool_windows::stash_set,
             tool_windows::stash_get,
             clipboard::copied_files,
@@ -368,6 +370,9 @@ pub fn run() {
             if code.is_none() && tool_windows::work_in_progress() {
                 api.prevent_exit();
                 ask_before_quitting(app);
+            } else if code.is_none() && app.get_webview_window("main").is_some() && tool_windows::hold_for_saves() {
+                api.prevent_exit();
+                let _ = app.emit_to("main", "save-first", ());
             }
         }
         tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. }
@@ -376,6 +381,9 @@ pub fn run() {
             if tool_windows::work_in_progress() {
                 api.prevent_close();
                 ask_before_quitting(app);
+            } else if tool_windows::hold_for_saves() {
+                api.prevent_close();
+                let _ = app.emit_to("main", "save-first", ());
             } else {
                 // The library is the app: closing it closes Edit and Merge too.
                 for (l, w) in app.webview_windows() {
@@ -425,7 +433,6 @@ pub fn run() {
 }
 
 fn ask_before_quitting(app: &tauri::AppHandle) {
-    use tauri::Emitter;
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.unminimize();
         let _ = main.show();

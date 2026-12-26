@@ -50,6 +50,7 @@ const PAUSES = [300, 700, 1500, 2500];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const copy = <T>(v: T): T => (Array.isArray(v) ? ([...v] as T) : v);
+const shownOf = (o: Op): Shown[] => o.paths.map((path, i) => ({ path, field: o.field, value: copy(o.want[i]) }));
 
 export class Saves {
   /** Marks that couldn't be saved and were taken back: how many files, and why
@@ -62,6 +63,11 @@ export class Saves {
   tookBack: (to: Shown[]) => void = () => {};
   /** The open drive takes nothing (and he has been told). Set by the library. */
   blocked: () => boolean = () => false;
+  /** Another folder is being opened: what is still on screen may be another drive's
+   *  than the catalog. Set by the library. */
+  opening: () => boolean = () => false;
+  /** Something is on its way: closing now would lose it. */
+  waiting = $state(false);
   /** How the other kinds go back on screen. */
   private shows = new Map<Field, (to: Shown[]) => void>();
   /** The drive that is open. */
@@ -92,7 +98,9 @@ export class Saves {
         const k = this.key(field, p);
         if (!this.saved.has(k)) this.saved.set(k, copy(was[i]));
       });
-      this.queue.push({ field, root: this.root(), paths: [...paths], want: want.map(copy), run, done });
+      const op = { field, root: this.root(), paths: [...paths], want: want.map(copy), run, done };
+      this.queue.push(op);
+      for (const news of this.ears) news.push(...shownOf(op));
       this.go();
     });
   }
@@ -102,7 +110,16 @@ export class Saves {
     if (show) this.shows.set(field, show);
     else this.shows.delete(field);
   }
+  private ears = new Set<Shown[]>();
+  /** While a folder is read again: `news` is everything changed since, and what was
+   *  still on its way. The list that comes back can be older than that. */
+  hear(): { news: Shown[]; stop: () => void } {
+    const news = this.queue.flatMap(shownOf);
+    this.ears.add(news);
+    return { news, stop: () => void this.ears.delete(news) };
+  }
   private tell(all: Shown[]) {
+    for (const news of this.ears) news.push(...all.map((s) => ({ ...s, value: copy(s.value) })));
     const marks = all.filter((s) => !(s.field in KINDS));
     if (marks.length) this.show(marks);
     for (const [field, show] of this.shows) {
@@ -130,6 +147,14 @@ export class Saves {
    *  catalog is opened: a save that is late must not land in that one. */
   async settled() {
     while (this.busy) await this.busy;
+  }
+
+  /** Is one of these changes lost, as far as we know? It is no longer on screen
+   *  then, and the line at the bottom offers to try again. */
+  lost(field: Field, paths: string[]): boolean {
+    const now = this.root();
+    const mine = new Set(paths);
+    return this.failed.some((o) => o.field === field && o.root === now && o.paths.some((p) => mine.has(p)));
   }
 
   async tryAgain() {
@@ -180,9 +205,11 @@ export class Saves {
   }
 
   private go() {
+    this.waiting = true;
     this.busy ??= this.work().finally(() => {
       this.busy = null;
       if (this.queue.length) this.go();
+      else this.waiting = false;
     });
   }
 

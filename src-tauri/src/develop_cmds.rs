@@ -13,7 +13,7 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::catalog::Catalog;
-use crate::commands::{emit_job, job_finished, job_token, rel_of, Activity, AppState};
+use crate::commands::{emit_job, job_finished, job_token, Activity, AppState};
 use crate::develop::{self, Channels, Develop, Picture};
 use crate::frame::Frame;
 use crate::raw_decode::{Opened, Size};
@@ -34,21 +34,51 @@ struct Changed {
     develop: Option<Develop>,
 }
 
+/// One photo's settings before and after a change.
+#[derive(Serialize)]
+pub struct Step {
+    path: String,
+    before: Option<Develop>,
+    after: Option<Develop>,
+}
+
+/// Where settings are saved: the open library, or the drive a job began with.
+struct Shelf<'a> {
+    root: PathBuf,
+    cache: PathBuf,
+    db: &'a Catalog,
+    /// `db` is a connection of the job's own.
+    own: bool,
+}
+
+impl Shelf<'_> {
+    /// The key of a photo in the catalog. One that isn't on this drive has none: it
+    /// was saved under its whole path once, in a catalog that never knew it.
+    fn rel(&self, path: &str) -> Result<String, String> {
+        let rel = Path::new(path).strip_prefix(&self.root).map_err(|_| "this photo is on another drive than the one that is open")?;
+        Ok(rel.to_string_lossy().replace('\\', "/"))
+    }
+    fn settings(&self, path: &str) -> Option<Develop> {
+        let json = self.db.export_entries(&[self.rel(path).ok()?]).ok()?.pop()?.develop?;
+        serde_json::from_str::<Develop>(&json).ok().map(Develop::clean).filter(|d| !d.is_neutral())
+    }
+}
+
 /// Save (or take away) settings, drop the pictures made with the old ones and
 /// tell the windows, which then ask for new thumbnails.
-fn save(app: &AppHandle, rows: Vec<(String, Option<Develop>)>) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let (root, cache) = (state.root.lock().clone(), state.cache_dir.lock().clone());
-    let old: Vec<_> = rows.iter().map(|(p, _)| crate::developed::of(Path::new(p))).collect();
-    let entries: Vec<_> = rows.iter().map(|(p, d)| (rel_of(&root, p), d.clone())).collect();
-    app.state::<Catalog>().set_develops(&entries).map_err(|e| e.to_string())?;
-    for ((path, new), old) in rows.iter().zip(old) {
-        if let Some(old) = old.filter(|o| new.as_ref().map(Develop::key) != Some(o.key())) {
-            thumbs::forget_developed(&cache, Path::new(path), &old);
+fn save(app: &AppHandle, shelf: &Shelf, rows: Vec<Step>) -> Result<(), String> {
+    let entries: Vec<_> = rows.iter().map(|s| Ok((shelf.rel(&s.path)?, s.after.clone()))).collect::<Result<_, String>>()?;
+    shelf.db.set_develops(&entries).map_err(|e| e.to_string())?;
+    if shelf.own {
+        crate::developed::changed_on(&shelf.root, entries.into_iter().map(|(rel, d)| (rel, d.map(Arc::new))).collect());
+    }
+    for s in &rows {
+        if let Some(old) = s.before.as_ref().filter(|o| s.after.as_ref().map(Develop::key) != Some(o.key())) {
+            thumbs::forget_developed(&shelf.cache, Path::new(&s.path), old);
         }
     }
     let mut groups: Vec<Changed> = Vec::new();
-    for (path, develop) in rows {
+    for Step { path, after: develop, .. } in rows {
         match groups.iter_mut().find(|g| g.develop == develop) {
             Some(g) => g.paths.push(path),
             None => groups.push(Changed { paths: vec![path], develop }),
@@ -65,9 +95,16 @@ fn save(app: &AppHandle, rows: Vec<(String, Option<Develop>)>) -> Result<(), Str
 #[tauri::command]
 pub async fn develop_set(app: AppHandle, paths: Vec<String>, develop: Option<Develop>) -> Result<(), String> {
     let d = develop.map(Develop::clean).filter(|d| !d.is_neutral());
-    tauri::async_runtime::spawn_blocking(move || save(&app, paths.into_iter().map(|p| (p, d.clone())).collect()))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let root = state.root.lock().clone().ok_or("open a folder first")?;
+        let cache = state.cache_dir.lock().clone();
+        let step = |path: String| Step { before: crate::developed::of(Path::new(&path)).map(|d| (*d).clone()), after: d.clone(), path };
+        let rows = paths.into_iter().map(step).collect();
+        save(&app, &Shelf { root, cache, db: &app.state::<Catalog>(), own: false }, rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -80,6 +117,8 @@ pub struct Failed {
 #[serde(rename_all = "camelCase")]
 pub struct AutoOutcome {
     pub done: usize,
+    /// What it changed, for undo: only that, not what was edited while it worked.
+    pub changed: Vec<Step>,
     pub failed: Vec<Failed>,
     pub cancelled: bool,
 }
@@ -95,7 +134,11 @@ pub const AT_ONCE: usize = 3;
 #[tauri::command]
 pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Result<AutoOutcome, String> {
     let paths: Vec<String> = paths.into_iter().filter(|p| is_photo(p)).collect();
+    // The drive it begins with: another one may be opened before it is done.
+    let drive = crate::library::drive(&app)?;
+    let cache = app.state::<AppState>().cache_dir.lock().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let shelf = Shelf { root: drive.root, cache, db: &drive.db, own: true };
         let stop = job_token(&job);
         let total = paths.len() as u64;
         let label = if total == 1 { "Auto for 1 photo".to_string() } else { format!("Auto for {total} photos") };
@@ -105,21 +148,28 @@ pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Re
         tell(0, "running", None);
         let done = AtomicUsize::new(0);
         let failed = Mutex::new(Vec::new());
+        let changed = Mutex::new(Vec::new());
         side_by_side(&paths, |path| {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
             // Only what the frame keeps counts: not the sky that was cut off.
-            let old = crate::developed::of(Path::new(path));
-            let result = photo::open_framed(Path::new(path), Size::Quick(960), old.as_ref().and_then(|d| d.frame())).and_then(|o| {
+            let frame = shelf.settings(path);
+            let result = photo::open_framed(Path::new(path), Size::Quick(960), frame.as_ref().and_then(|d| d.frame())).and_then(|o| {
                 let mut d = auto::auto(&o.picture);
                 d.auto = true;
+                // As it is now: it may have been worked on since Auto was asked for.
+                let old = shelf.settings(path);
                 if let Some(old) = &old {
                     d.frame = old.frame.clone();
                     (d.look, d.amount) = (old.look.clone(), old.amount);
                     (d.vignette, d.grain, d.sharpen, d.noise) = (old.vignette, old.grain, old.sharpen, old.noise);
                 }
-                save(&app, vec![(path.clone(), Some(d).filter(|d| !d.is_neutral()))])
+                let step = |after| Step { path: path.clone(), before: old.clone(), after };
+                let after = Some(d).filter(|d| !d.is_neutral());
+                save(&app, &shelf, vec![step(after.clone())])?;
+                changed.lock().push(step(after));
+                Ok(())
             });
             if let Err(reason) = result {
                 crate::log::line(&format!("AUTO-FAIL {path:?}: {reason}"));
@@ -134,7 +184,7 @@ pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Re
         let seen = done.into_inner();
         let state = if cancelled { "cancelled" } else if failed.is_empty() { "done" } else { "error" };
         tell(seen as u64, state, failed.first().map(|f| format!("{} of {total} couldn't be done: {}", failed.len(), f.reason)));
-        Ok(AutoOutcome { done: seen - failed.len(), failed, cancelled })
+        Ok(AutoOutcome { done: seen - failed.len(), changed: changed.into_inner(), failed, cancelled })
     })
     .await
     .map_err(|e| e.to_string())?

@@ -7,7 +7,7 @@
   import { api } from "$lib/api";
   import { display } from "$lib/display.svelte";
   import { prefetchLoupe } from "$lib/thumbnail-loader";
-  import { hear, tell, type PlayerState, type ViewerCmd, type ViewerLive, type ViewerShow } from "$lib/second-screen";
+  import { canLetGo, hear, tell, type PlayerState, type ViewerCmd, type ViewerLive, type ViewerShow } from "$lib/second-screen";
   import { LABEL_VAR, type MediaItem } from "$lib/types";
   import Loupe from "./Loupe.svelte";
   import CompareGrid from "./CompareGrid.svelte";
@@ -25,6 +25,7 @@
   let liveOn = $derived(!!live && live.path === item?.path && liveFailed !== live.path && !item.missing && !compare);
   let showInfo = $state(false);
   let origin = $state.raw<ViewerShow["origin"]>(null);
+  let nextVideo = $state<string | null>(null);
   let casting = $state(false);
   let castState = $state<string | null>(null);
   let player = $state<ReturnType<typeof Loupe> | null>(null);
@@ -61,6 +62,7 @@
     position = s.position;
     showInfo = s.showInfo;
     origin = s.origin;
+    nextVideo = s.nextVideo;
     casting = s.casting;
     castState = s.castState;
     if (moved || marksChanged) flashBar();
@@ -91,9 +93,13 @@
     else if (c.cmd === "seekTo") player.seekToFrac(c.frac, c.final);
     else if (c.cmd === "in") player.setInPoint();
     else if (c.cmd === "out") player.setOutPoint();
-    else if (c.cmd === "glimpse") player.toggleGlimpse();
+    else if (c.cmd === "skim") player.toggleSkim(c.slower);
+    else if (c.cmd === "grab") player.grabHere();
+    else if (c.cmd === "shorten") player.shortenPart();
+    else if (c.cmd === "part") void (c.what === "stars" ? player.ratePart(c.stars ?? 0) : c.what === "reject" ? player.rejectPart() : player.clearPart());
+    else if (c.cmd === "cuts") player.showCuts(c.path, c.cuts);
     else if (c.cmd === "nudge") player.nudgeMark(c.dir, c.big);
-    else if (c.cmd === "clearMark") player.clearMarkSelection();
+    else if (c.cmd === "letGo") player.letGo();
   }
 
   // ── the bar at the top: which shot this is, and the window's own buttons ──
@@ -138,7 +144,7 @@
       void toggleFullscreen();
       return;
     }
-    if (e.key === "Escape" && !compare && !now?.picked) {
+    if (e.key === "Escape" && !compare && !canLetGo(now)) {
       if (fullscreen) void toggleFullscreen(false);
       return;
     }
@@ -185,7 +191,8 @@
       onpick={(p) => tell("main", "viewer-pick", p)}
       onstate={onState}
       onranges={(path, ranges) => tell("main", "viewer-ranges", { path, ranges })}
-      onchanged={(p) => tell("main", "viewer-output", p ?? null)}
+      oncuts={(s) => tell("main", "viewer-cuts", s)}
+      onexport={(path, only) => tell("main", "viewer-export", { path, only })}
       bind:player
     />
   {:else if item}
@@ -199,7 +206,10 @@
       oncasttoggle={() => tell("main", "viewer-key", { key: " ", code: "Space", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false })}
       onstate={onState}
       onranges={(path, ranges) => tell("main", "viewer-ranges", { path, ranges })}
-      onchanged={(p) => tell("main", "viewer-output", p ?? null)}
+      oncuts={(s) => tell("main", "viewer-cuts", s)}
+      onexport={(path, only) => tell("main", "viewer-export", { path, only })}
+      {nextVideo}
+      onnext={(path, why) => tell("main", "viewer-next", { path, why })}
       covered={liveOn}
       bind:this={player}
     >

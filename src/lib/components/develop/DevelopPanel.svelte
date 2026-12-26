@@ -77,7 +77,7 @@
     {#if used(defs)}<button class="clear" onclick={() => clear(defs)} title="Put these back to nothing">Reset</button>{/if}
   </div>
   {#each defs as def (def.key)}
-    <DevSlider {def} value={develop.d[def.key] ?? 0} disabled={off} oninput={(v) => develop.slide(def, v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
+    <DevSlider {def} of={develop.path ?? ""} value={develop.d[def.key] ?? 0} disabled={off} oninput={(v) => develop.slide(def, v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
   {/each}
 {/snippet}
 
@@ -114,7 +114,7 @@
           {#if develop.d.look}<button class="clear" onclick={() => develop.setLook(null)} title="Take the look off">Remove</button>{/if}
         </div>
         <LookGrid looks={develop.looks} pics={develop.strip} value={develop.d.look ?? null} disabled={off} onhover={(id) => (develop.hover = id)} onpick={(id) => develop.setLook(id)} />
-        <DevSlider def={AMOUNT} value={develop.d.look ? (develop.d.amount ?? 1) : 1} zero={1} origin={develop.d.look ? 0 : 1} disabled={off || !develop.d.look} format={(v) => `${Math.round(v * 100)}%`} oninput={(v) => develop.setAmount(v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
+        <DevSlider def={AMOUNT} of={develop.path ?? ""} value={develop.d.look ? (develop.d.amount ?? 1) : 1} zero={1} origin={develop.d.look ? 0 : 1} disabled={off || !develop.d.look} format={(v) => `${Math.round(v * 100)}%`} oninput={(v) => develop.setAmount(v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
       </section>
       <section>{@render group("Light", LIGHT)}</section>
       <section>{@render group("Colour", COLOUR)}</section>
@@ -138,7 +138,7 @@
               <button class:on={develop.shape === r.id} aria-pressed={develop.shape === r.id} onclick={() => develop.setShape(r.id)} title={r.hint}>{r.label}</button>
             {/each}
           </div>
-          <DevSlider def={STRAIGHTEN} value={develop.d.frame?.angle ?? 0} disabled={off} format={(v) => `${v > 0 ? "+" : ""}${v.toFixed(1)}°`} oninput={(v) => develop.straighten(v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
+          <DevSlider def={STRAIGHTEN} of={develop.path ?? ""} value={develop.d.frame?.angle ?? 0} disabled={off} format={(v) => `${v > 0 ? "+" : ""}${v.toFixed(1)}°`} oninput={(v) => develop.straighten(v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
           <div class="ends">
             <button class="clear" disabled={!develop.d.frame} onclick={() => develop.copy(undefined, true)} title="Copy this photo's settings together with its crop. The Copy button below leaves the crop out">Copy with crop</button>
             <button class="clear" disabled={!develop.d.frame} onclick={() => develop.uncrop()} title="Back to the whole photo, the way up it came">Whole photo</button>
@@ -153,7 +153,7 @@
         </button>
         {#if detail}
           {#each DETAIL as def (def.key)}
-            <DevSlider {def} value={develop.d[def.key] ?? 0} disabled={off} oninput={(v) => develop.slide(def, v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
+            <DevSlider {def} of={develop.path ?? ""} value={develop.d[def.key] ?? 0} disabled={off} oninput={(v) => develop.slide(def, v)} onhold={() => develop.hold()} onrelease={() => develop.release()} />
           {/each}
         {/if}
       </section>

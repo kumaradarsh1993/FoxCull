@@ -7,6 +7,7 @@
   let {
     def,
     value,
+    of = "",
     disabled = false,
     oninput,
     onhold = () => {},
@@ -17,6 +18,9 @@
   }: {
     def: SliderDef;
     value: number;
+    /** Which photo or photos it is about. When that changes under a finger that is
+     *  still down (or while a number is typed), nothing goes to the next photo. */
+    of?: string;
     disabled?: boolean;
     oninput: (v: number) => void;
     /** A drag began, and ended. */
@@ -35,6 +39,8 @@
   let typing = $state<string | null>(null);
   let dragging = $state(false);
   let over = false;
+  /** What `of` was when the finger went down or the typing began. */
+  let mine = "";
 
   const frac = (v: number) => (v - def.min) / (def.max - def.min);
   let at = $derived(frac(value) * 100);
@@ -43,6 +49,7 @@
   let text = $derived(format ? format(value) : def.step < 1 ? (value > 0 ? "+" : "") + value.toFixed(2) : (value > 0 && def.min < 0 ? "+" : "") + Math.round(value));
 
   function toPointer(e: PointerEvent) {
+    if (of !== mine) return up();
     const r = track!.getBoundingClientRect();
     let v = def.min + ((e.clientX - r.left) / r.width) * (def.max - def.min);
     // The middle is easy to hit again.
@@ -56,6 +63,7 @@
     e.preventDefault();
     (document.activeElement as HTMLElement | null)?.blur?.();
     dragging = true;
+    mine = of;
     track!.setPointerCapture(e.pointerId);
     onhold();
     toPointer(e);
@@ -100,6 +108,7 @@
 
   function type() {
     if (disabled) return;
+    mine = of;
     typing = def.step < 1 ? value.toFixed(2) : String(Math.round(format ? value * 100 : value));
     requestAnimationFrame(() => field?.select());
   }
@@ -107,7 +116,7 @@
     if (typing === null) return;
     const v = Number(typing.replace(",", ".").replace(/[^\d.+-]/g, ""));
     typing = null;
-    if (keep && Number.isFinite(v)) oninput(format ? v / 100 : v);
+    if (keep && Number.isFinite(v) && of === mine) oninput(format ? v / 100 : v);
   }
 </script>
 

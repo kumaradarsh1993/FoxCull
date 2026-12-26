@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const src = readFileSync(new URL("../src/lib/stacks.ts", import.meta.url), "utf8");
 const js = ts.transpileModule(src, { compilerOptions: { module: "ESNext", target: "ES2022" } }).outputText;
-const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
+const { unitsOf, findStacks, isBurst, coverOf, partlyRejected, expandTargets, theRest, twins, ownFiles, withVideos, toMove } = await import(`data:text/javascript,${encodeURIComponent(js)}`);
 
 const kindOf = (e) => ({ nef: "raw", dng: "raw", arw: "raw", mp4: "video", mov: "video" })[e] ?? "image";
 const file = (path) => {
@@ -40,6 +40,20 @@ for (const [files, want, why] of [
   [none("D/a_crop.jpg", "D/a_ig.jpg"), "a_crop.jpg+a_ig.jpg", "edits whose original is gone"],
 ]) assert.equal(say(stacks(files)), want, why);
 assert.equal(stacks(none("D/a_crop.jpg", "D/a_ig.jpg"))[0].orphaned, true);
+
+// Numbered exports of other programs are an album, not versions of one photo: X
+// on such a stack would reject three hundred photos.
+const album = (n, name, ...more) => none(...more, ...Array.from({ length: n }, (_, i) => `D/${name(i + 1)}`));
+const none1 = (files, why) => assert.equal(say(stacks(files)), "", why);
+none1(album(300, (i) => `Wedding-Export-${i}.jpg`), "an album exported by number");
+none1(album(2, (i) => `Wedding-Export-${i}.jpg`), "two of them");
+none1(album(40, (i) => `Wedding-Export-${i}-final.jpg`), "a word after the number");
+none1(album(40, (i) => `Wedding export (${i}).jpg`), "numbers in brackets");
+none1(album(5, (i) => `v_sub${i}.mp4`), "parts of a video that is gone: each is another moment");
+none1(album(300, (i) => `Goa 2019 ${String(i).padStart(3, "0")}.jpg`, "D/Goa 2019.jpg"), "an album beside a photo with its name");
+assert.equal(say(stacks(album(2, (i) => `Wedding-Export-${i}.jpg`, "D/Wedding-Export-1.nef"))), "Wedding-Export-1.nef+Wedding-Export-1.jpg", "each has its own RAW still");
+assert.equal(stacks(album(3, (i) => `a_crop${i}.jpg`, "D/a.jpg"))[0].entries.length, 4, "three crops of a photo that is there");
+assert.equal(stacks(album(30, (i) => `v_sub${i}.mp4`, "D/v.mp4"))[0].entries.length, 31, "all parts of a video that is there");
 assert.equal(say(stacks(none("D/a.JPG", "D/a.NEF", "D/b.JPG", "D/b.NEF"), { apart: ["D/a.JPG", "D/a.NEF"] })), "b.NEF+b.JPG", "taken apart for good");
 
 // ── RAW and JPEG in folders of their own ───────────────────────────────────
@@ -47,6 +61,39 @@ assert.equal(say(stacks({ "D/RAW/a.NEF": 5000, "D/a.JPG": 5400 })), "a.NEF+a.JPG
 assert.equal(say(stacks({ "D/a.NEF": 5000, "D/Exports/a.jpg": 5000 })), "a.NEF+a.jpg", "exported into a folder inside");
 assert.equal(say(stacks({ "D/a.NEF": 5000, "D/Exports/a.jpg": 9000000 })), "", "the counter came round again");
 assert.equal(say(stacks({ "D/a.NEF": null, "D/Exports/a.jpg": null })), "", "times not known: wait");
+
+// ── clips exported from a video ─────────────────────────────────────────────
+{
+  const list = ["T/DJI_1.MP4", "T/DJI_2.MP4"].map(file);
+  const clip = (name, of) => ({ ...file(`FoxCull Clips/${name}`), clip_of: of });
+  const all = [...list, clip("2026-10-12 DJI_1 1.mp4", "T/DJI_1.MP4"), clip("2026-10-12 DJI_1 2.mp4", "T/DJI_1.MP4"), clip("2026-10-12 DJI_9 1.mp4", "T/DJI_9.MP4")];
+  const found = (files, apart = []) => say(findStacks(unitsOf(files, new Set(apart)), new Map()));
+  assert.equal(found(all), "DJI_1.MP4+2026-10-12 DJI_1 1.mp4+2026-10-12 DJI_1 2.mp4", "with their video, in another folder");
+  assert.equal(found(all.slice(2)), "", "in their own folder each is on its own");
+  assert.equal(found(all, ["FoxCull Clips/2026-10-12 DJI_1 1.mp4"]), "DJI_1.MP4+2026-10-12 DJI_1 2.mp4", "taken out for good");
+  assert.deepEqual(ownFiles(all).map((f) => f.name), ["DJI_1.MP4", "DJI_2.MP4", "2026-10-12 DJI_9 1.mp4"], "a video and its clips: the video");
+  assert.equal(ownFiles(all.slice(2)).length, 3, "only the clips chosen: the clips");
+
+  // The clips are the good seconds: whatever happens to the folded stack of the
+  // video, to the video or to its marks, they stay as they are.
+  const [video, second, one, two, lone] = all;
+  const reject = (f) => ({ ...f, flag: "reject", rating: 0 });
+  const plain = (f) => ({ ...f, flag: null, rating: 0 });
+  const pile = { folded: true, items: [video, one, two] };
+  const at = (p) => (pile.items.some((f) => f.path === p) ? pile : undefined);
+  assert.deepEqual(expandTargets([video, second], at), [video, second], "X on a folded video: the video");
+  assert.deepEqual(expandTargets([one], at), [video], "a clip chosen, then folded: what the tile stands for");
+  assert.deepEqual(expandTargets([one], () => ({ ...pile, folded: false })), [one], "open: the clip alone");
+  assert.equal(coverOf([reject(video), plain(one)], false).path, video.path, "a rejected video isn't stood for by its clip");
+  assert.equal(partlyRejected([reject(video), plain(one), plain(two)]), null, "the video is rejected, not one of three");
+  assert.equal(partlyRejected([plain(video), reject(one)]), null);
+  assert.deepEqual(withVideos([one, two, lone]), [], "a filter hides the video: its clips are no stack");
+  assert.deepEqual(withVideos([video, one]), [video, one]);
+  const away = (f) => f.path.startsWith("FoxCull Clips/");
+  assert.deepEqual(toMove([video, one, two], away), [video], "a move leaves the clips in their folder");
+  assert.deepEqual(toMove([one], away), [one], "unless it is the clip that is moved");
+  assert.deepEqual(toMove([video, one], () => false), [video, one], "in one folder, both chosen: both");
+}
 
 // ── bursts ─────────────────────────────────────────────────────────────────
 const run = (n, gap, dir = "D", at = 1e6) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${dir}/p${String(i).padStart(3, "0")}x.jpg`, at + i * gap]));
@@ -110,7 +157,9 @@ const pair = stacks(none("D/a.JPG", "D/a.NEF"))[0];
 assert.deepEqual(twins(pair, [m("D/a.NEF"), m("D/a.JPG")]), ["D/a.JPG"], "one photo is exported once, from the RAW");
 assert.deepEqual(twins(pair, [m("D/a.NEF", "reject"), m("D/a.JPG")]), ["D/a.NEF"], "unless only the JPEG is kept");
 assert.deepEqual(twins(pair, [m("D/a.NEF", "reject"), m("D/a.JPG", "reject")]), ["D/a.JPG"]);
-assert.deepEqual(twins(mixed, []), ["D/a.JPG", "D/b.JPG", "D/c.JPG"], "each frame of a burst, crops stay");
+assert.deepEqual(twins(pair, [m("D/a.JPG")]), [], "a filter hides the RAW: the JPEG is exported");
+assert.deepEqual(twins(pair, [m("D/a.NEF", "reject")]), [], "or the JPEG: the RAW is");
+assert.deepEqual(twins(mixed, mixed.entries.map((e) => m(e.path))), ["D/a.JPG", "D/b.JPG", "D/c.JPG"], "each frame of a burst, crops stay");
 
 // ── speed ──────────────────────────────────────────────────────────────────
 const big = {};

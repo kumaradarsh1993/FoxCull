@@ -77,7 +77,8 @@ pub(crate) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
             stored TEXT PRIMARY KEY,
             marks  TEXT NOT NULL
         );",
-    )
+    )?;
+    conn.execute_batch(crate::clips::TABLE)
 }
 
 fn camera_row(r: &Row<'_>, at: usize) -> rusqlite::Result<CameraRow> {
@@ -116,13 +117,14 @@ pub(crate) fn move_caches(conn: &Connection, from: &str, to: &str) -> rusqlite::
     for table in ["cameras", "durations", "shapes", "apart"] {
         conn.execute(&format!("UPDATE OR REPLACE {table} SET rel = ?2 WHERE rel = ?1"), params![from, to])?;
     }
-    Ok(())
+    crate::clips::moved(conn, from, to)
 }
 
 pub(crate) fn forget_caches(conn: &Connection, rel: &str) -> rusqlite::Result<()> {
     for table in ["cameras", "durations", "shapes", "apart"] {
         conn.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
     }
+    conn.execute("DELETE FROM clips WHERE rel = ?1", params![rel])?;
     Ok(())
 }
 
@@ -418,6 +420,15 @@ mod tests {
         assert_eq!(m.decision, Some((4, None, None)));
         assert_eq!((m.tags.clone(), m.events.clone()), (vec!["family".to_string()], vec!["Trip".to_string()]));
         assert_eq!((m.apart, m.covers.clone()), (true, vec!["Trip".to_string()]), "out of its stack, and on the cover");
+        // A clip goes on belonging to its video.
+        c.set_clip("Clips/x 1.mp4", "Trip/x.mp4", 3.0, 7.0).unwrap();
+        c.trashed(&[("x 1.mp4".into(), "Clips/x 1.mp4".into(), "x 1.mp4".into(), 8)]).unwrap();
+        assert!(c.clip_sources().is_empty());
+        c.back(&[("x 1.mp4".into(), "Clips/x 1.mp4".into())], true).unwrap();
+        assert_eq!(c.clip_sources(), [("Clips/x 1.mp4".to_string(), "Trip/x.mp4".to_string())]);
+        assert_eq!(c.export_entries(&["Clips/x 1.mp4".into()]).unwrap()[0].clip, Some(("Trip/x.mp4".into(), 3.0, 7.0)));
+        // What an earlier version kept has no such thing in it.
+        assert_eq!(serde_json::from_str::<MediaMeta>("{\"tags\":[\"a\"]}").unwrap().clip, None);
         // Once only, and nothing for a file it never kept marks of.
         c.back(&[("a.jpg".into(), "Pics/b.jpg".into()), ("zz".into(), "Pics/c.jpg".into())], true).unwrap();
         assert_eq!(c.export_entries(&["Pics/b.jpg".into()]).unwrap()[0], MediaMeta::default());

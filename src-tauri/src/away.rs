@@ -68,7 +68,7 @@ pub(crate) fn has_marks(m: &MediaMeta) -> bool {
 }
 
 fn same_marks(a: &MediaMeta, b: &MediaMeta) -> bool {
-    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.events.clone(), m.apart);
+    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.segments_more.clone(), m.events.clone(), m.apart);
     of(a) == of(b)
 }
 
@@ -88,7 +88,7 @@ pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<H
     let marks = |c: &Catalog| c.export_entries(&rels).map_err(|e| e.to_string());
     let (mine, theirs) = (marks(&from)?, marks(to)?);
     let (mut rows, mut done) = (Vec::new(), Vec::new());
-    for ((rel, m), t) in rels.iter().cloned().zip(mine).zip(theirs) {
+    for ((rel, mut m), t) in rels.iter().cloned().zip(mine).zip(theirs) {
         let (at, size) = file_stamp(&root.join(&rel));
         if (at, size) == (0, 0) {
             continue; // not on this drive
@@ -105,6 +105,8 @@ pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<H
             }
         } else if sure || all {
             done.push(rel.clone());
+            // Exported while the drive was at another computer: still a clip.
+            m.clip = m.clip.or(t.clip);
             rows.push((rel, m));
         } else {
             home.unsure += 1;

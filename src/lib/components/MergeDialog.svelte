@@ -40,7 +40,7 @@
   import Thumb from "./Thumb.svelte";
   import SegPlayer from "./SegPlayer.svelte";
   import ContextMenu, { type MenuEntry } from "./ContextMenu.svelte";
-  import { normalize, totalLen, type Seg } from "$lib/segments";
+  import { allRejected, kept, normalize, totalLen, type Seg } from "$lib/segments";
 
   let {
     items,
@@ -83,6 +83,8 @@
   let segsByPath = $state<Record<string, Seg[]>>({});
   /** Clips whose segments go in instead of the whole clip. */
   let useSegs = $state<Set<string>>(new Set());
+  /** Clips with nothing but rejected parts: not the same as none marked. */
+  let nothingLeft = $state<Set<string>>(new Set());
   const segsOf = (p: string) => segsByPath[p] ?? [];
   /** What this clip puts in the merge: its segments, or [] for the whole clip. */
   const piecesOf = (p: string) => (useSegs.has(p) ? segsOf(p) : []);
@@ -107,11 +109,12 @@
     const next: Record<string, Seg[]> = {};
     const fresh: string[] = [];
     for (const p of vids) {
-      const segs = normalize(got[p] ?? [], byPath[p]?.duration || Infinity);
+      const segs = normalize(kept(got[p]), byPath[p]?.duration || Infinity);
       if (segs.length && (first || !segsByPath[p]?.length)) fresh.push(p);
       next[p] = segs;
     }
     segsByPath = next;
+    nothingLeft = new Set(vids.filter((p) => allRejected(got[p])));
     const gone = vids.filter((p) => !next[p].length);
     if (fresh.length || gone.length) useSegs = new Set([...useSegs, ...fresh].filter((p) => !gone.includes(p)));
   }
@@ -158,7 +161,7 @@
   let dominant = $derived.by(() => {
     const secs = new Map<string, { clip: MergeClip; secs: number; n: number }>();
     for (const c of list) {
-      if (c.kind !== "video" || c.error) continue;
+      if (c.kind !== "video" || c.error || nothingLeft.has(c.path)) continue;
       const g = secs.get(c.signature) ?? { clip: c, secs: 0, n: 0 };
       g.secs += c.duration;
       g.n += 1;
@@ -176,6 +179,7 @@
     if (c.kind === "photo") return { kind: "Photo: only videos can be merged", hard: true };
     if (c.kind !== "video") return { kind: "Not a video", hard: true };
     if (c.error) return { kind: c.error, hard: true };
+    if (nothingLeft.has(c.path)) return { kind: "All its parts are rejected", hard: true };
     const d = dominant;
     if (!d || c.signature === d.signature) return null;
     const out: Issues = { hard: false };
@@ -724,7 +728,7 @@
                 </svg><span class="nmA">{c.name.slice(0, -12)}</span><span class="nmB">{c.name.slice(-12)}</span>
               </span>
               <span class="c-when">{when(c.captured)}</span>
-              {#if c.kind !== "video" || c.error}
+              {#if iss?.kind}
                 <span class="c-span" title={iss?.kind}>
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M6 18L18 6" /></svg>
                   {iss?.kind}

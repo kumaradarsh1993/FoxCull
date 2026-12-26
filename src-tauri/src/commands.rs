@@ -338,7 +338,7 @@ pub struct TreeDir {
     pub has_children: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct MediaItem {
     pub name: String,
     pub path: String,
@@ -365,6 +365,9 @@ pub struct MediaItem {
     /// Taken out of its stack for good (`library::set_apart`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub apart: bool,
+    /// A clip exported from a video in the same list: that video (`clips.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_of: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1578,6 +1581,7 @@ pub async fn list_folder_media(
                 missing: false,
                 ranges: Vec::new(),
                 apart: false,
+                clip_of: None,
             }
         })
         .collect();
@@ -1667,8 +1671,12 @@ pub async fn list_folder_media(
                 missing: true,
                 ranges: Vec::new(),
                 apart: false,
+                clip_of: None,
             });
         }
+    }
+    if let Some(root) = &root {
+        crate::clips::link(root, &catalog, &mut items);
     }
     crate::log::line(&format!(
         "SCAN dir={:?} folders={} recursive={} files={} walk={}ms total={}ms",
@@ -1694,7 +1702,7 @@ fn parse_duration_token(token: &str) -> Option<f64> {
     (secs > 0.0).then_some(secs)
 }
 
-fn parse_banner_duration(err: &str) -> f64 {
+pub(crate) fn parse_banner_duration(err: &str) -> f64 {
     err.find("Duration:")
         .and_then(|idx| {
             err[idx + "Duration:".len()..]
@@ -1738,7 +1746,7 @@ fn parse_banner_creation(err: &str) -> Option<i64> {
     None
 }
 
-fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
+pub(crate) fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 0.0f64;
@@ -1786,7 +1794,7 @@ fn parse_video_stream(err: &str) -> (u32, u32, f64, Option<String>, bool) {
 /// Is the video stored on its side, to be turned a quarter when shown? Phones
 /// record an upright clip as 1920×1080 plus "rotate by -90". ffmpeg turns it
 /// while decoding, so every size we reason about has to be the turned one.
-fn stored_sideways(err: &str) -> bool {
+pub(crate) fn stored_sideways(err: &str) -> bool {
     err.lines()
         .find_map(|l| l.split("rotation of").nth(1))
         .and_then(|v| v.split_whitespace().next())
@@ -2537,7 +2545,7 @@ pub(crate) fn file_stamp(p: &Path) -> (i64, i64) {
 }
 
 /// ffmpeg's `-i` banner (stderr) for one file, or None if ffmpeg won't run.
-fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
+pub(crate) fn ffmpeg_banner(ffmpeg: &Path, src: &Path) -> Option<String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-i")
@@ -3924,6 +3932,29 @@ mod transfer_tests {
         }
     }
 
+    /// A clip stays with its video on another drive, also when there are more files
+    /// than one batch between them; without its video it is just a film there.
+    #[test]
+    fn a_clip_finds_its_video_on_the_other_drive() {
+        for copy in [false, true] {
+            let (a, b) = (drive("clip-a"), drive("clip-b"));
+            let plan = plan(&a, &b, copy);
+            let mut names = vec!["x 1.mp4".to_string(), "alone 1.mp4".to_string()];
+            names.extend((0..crate::moves::TOGETHER * 2).map(|i| format!("{i:03}.jpg")));
+            names.push("x.mp4".to_string());
+            names.iter().for_each(|n| std::fs::write(a.join("Trip").join(n), n).unwrap());
+            plan.from.db.set_clip("Trip/x 1.mp4", "Trip/x.mp4", 1.0, 2.0).unwrap();
+            plan.from.db.set_clip("Trip/alone 1.mp4", "Trip/alone.mp4", 1.0, 2.0).unwrap();
+            let paths = names.iter().map(|n| a.join("Trip").join(n).to_string_lossy().to_string()).collect();
+            let out = transfer_files(&plan, paths, &AtomicBool::new(false), &|_| {});
+            assert_eq!(out.moved, names.len(), "{:?}", out.errors);
+            let Destination::Drive(there) = &plan.to else { unreachable!() };
+            assert_eq!(there.db.clip_sources(), [("Picks/x 1.mp4".to_string(), "Picks/x.mp4".to_string())], "copy: {copy}");
+            drop(plan);
+            let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+        }
+    }
+
     /// Two photos of one name in one go, one of them as somebody asked for it.
     #[test]
     fn names_that_are_asked_for_or_taken() {
@@ -4426,55 +4457,9 @@ pub fn clear_trim(state: State<'_, AppState>, catalog: State<'_, Catalog>, path:
     catalog.clear_trim(&rel);
 }
 
-/// Export a lossless cut of `path` between in/out (seconds) next to the original
-/// as `<name>_cut.<ext>` (uniquified). No re-encode. Returns the new file path.
-#[tauri::command]
-pub async fn trim_video(
-    state: State<'_, AppState>,
-    path: String,
-    in_s: f64,
-    out_s: f64,
-) -> Result<String, String> {
-    let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
-    }
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".into());
-    let ext = src
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-    // Pick a non-colliding destination in the same folder.
-    let mut dest = src.with_file_name(format!("{stem}_cut.{ext}"));
-    let mut n = 2;
-    while dest.exists() {
-        dest = src.with_file_name(format!("{stem}_cut{n}.{ext}"));
-        n += 1;
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        video::trim(&ffmpeg, &src, in_s, out_s, &dest)
-            .map(|_| dest.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// Already-built H.264 proxy for a clip, if one is cached — lets the player
 /// fall back to it instantly on a decode failure without asking the user again.
 // ── quick editor export (timeline/crop/music) ───────────────────────────────
-
-#[derive(Serialize)]
-pub struct SegmentExportOutcome {
-    pub exported: Vec<String>,
-    pub failed: Vec<String>,
-    pub errors: Vec<String>,
-}
 
 fn clean_segments(segments: Vec<VideoSegment>) -> Vec<VideoSegment> {
     let mut out: Vec<VideoSegment> = segments
@@ -4483,22 +4468,11 @@ fn clean_segments(segments: Vec<VideoSegment>) -> Vec<VideoSegment> {
         .map(|s| VideoSegment {
             in_s: s.in_s.max(0.0),
             out_s: s.out_s.max(0.0),
+            more: s.more,
         })
         .collect();
     out.sort_by(|a, b| a.in_s.partial_cmp(&b.in_s).unwrap_or(std::cmp::Ordering::Equal));
     out
-}
-
-fn subclip_output_path(src: &Path, idx: usize) -> PathBuf {
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".into());
-    let ext = src
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-    uniquify(src.with_file_name(format!("{stem}_sub{idx:02}.{ext}")))
 }
 
 #[tauri::command]
@@ -4515,6 +4489,8 @@ pub fn get_video_segments(
 /// the catalog of the drive the clip is on, whichever drive the library is
 /// showing now. For the Merge and Reel windows, which outlive the library's
 /// folder: "nothing marked" must mean nothing is marked, not "another drive".
+/// With the rejected parts, marked as such: a video that has only those is not a
+/// video without any.
 #[tauri::command]
 pub fn video_ranges(
     state: State<'_, AppState>,
@@ -4569,78 +4545,6 @@ pub fn set_video_segments(
     catalog
         .set_video_segments(&rel, &clean_segments(segments))
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn export_video_segments(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    catalog: State<'_, Catalog>,
-    path: String,
-    segments: Vec<VideoSegment>,
-) -> Result<SegmentExportOutcome, String> {
-    let ffmpeg = state.ffmpeg.clone().ok_or("ffmpeg not available")?;
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
-        return Err("not a video file".into());
-    }
-    let segments = clean_segments(segments);
-    if segments.is_empty() {
-        return Err("no marked subclips to export".into());
-    }
-    let rel = rel_under(&root, &src);
-    catalog
-        .set_video_segments(&rel, &segments)
-        .map_err(|e| e.to_string())?;
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let total = segments.len() as u64;
-        let label = format!("Exporting {total} subclip{}", if total == 1 { "" } else { "s" });
-        let tell = |done: u64, state: &str, detail: Option<String>| {
-            emit_job(&app, Activity { id: "subclips".into(), label: label.clone(), done, total, state: state.into(), detail, cancellable: state == "running", ..Default::default() });
-        };
-        let stop = job_token("subclips");
-        tell(0, "running", None);
-        let mut out = SegmentExportOutcome {
-            exported: Vec::new(),
-            failed: Vec::new(),
-            errors: Vec::new(),
-        };
-        for (i, segment) in segments.iter().enumerate() {
-            crate::procs::hold("subclips", &stop);
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let dest = subclip_output_path(&src, i + 1);
-            let part = crate::exports::part_path(&dest);
-            crate::procs::scratch_add(&part);
-            let made = video::trim(&ffmpeg, &src, segment.in_s, segment.out_s, &part).and_then(|()| crate::exports::finish(&part, &dest).map_err(|e| e.to_string()));
-            if made.is_err() {
-                let _ = std::fs::remove_file(&part);
-            }
-            crate::procs::scratch_remove(&part);
-            match made {
-                Ok(()) => out.exported.push(dest.to_string_lossy().to_string()),
-                Err(e) => {
-                    out.failed.push(src.to_string_lossy().to_string());
-                    out.errors.push(e);
-                }
-            }
-            tell(i as u64 + 1, "running", None);
-        }
-        job_finished("subclips", &stop);
-        crate::procs::set_paused("subclips", false);
-        match (stop.load(Ordering::SeqCst), out.errors.first()) {
-            (true, _) => tell(0, "cancelled", Some(format!("{} of {total} were saved before that", out.exported.len()))),
-            (_, Some(e)) => emit_job(&app, Activity { id: "subclips".into(), label: format!("{} of {total} subclips couldn't be saved", out.failed.len()), done: total, total, state: "error".into(), detail: Some(e.clone()), ..Default::default() }),
-            _ => emit_job(&app, Activity { id: "subclips".into(), label: format!("Saved {total} subclip{}", if total == 1 { "" } else { "s" }), done: total, total, state: "done".into(), ..Default::default() }),
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[derive(Clone, Deserialize)]
@@ -4942,26 +4846,26 @@ pub const EXPORT_CANCELLED: &str = "export cancelled";
 
 /// Progress + cancellation context for a watched export run.
 #[derive(Clone)]
-struct ExportWatch {
-    app: AppHandle,
+pub(crate) struct ExportWatch {
+    pub(crate) app: AppHandle,
     /// Activity id the run reports under: "edit-export" or "merge".
-    job: &'static str,
+    pub(crate) job: &'static str,
     /// This run's own Stop.
-    flag: Option<Arc<AtomicBool>>,
-    label: String,
+    pub(crate) flag: Option<Arc<AtomicBool>>,
+    pub(crate) label: String,
     /// Second line in the job centre ("Converting clip 3 of 12").
-    detail: Option<String>,
+    pub(crate) detail: Option<String>,
     /// Total output seconds (sum of clip durations) — drives the percentage.
-    total_s: f64,
+    pub(crate) total_s: f64,
     /// The slice of the whole job's 0-100 this run covers: a convert-merge
     /// runs one ffmpeg per clip and each reports only its own share.
-    base_pct: f64,
-    span_pct: f64,
+    pub(crate) base_pct: f64,
+    pub(crate) span_pct: f64,
     /// Size the finished file should come to (a lossless merge: the clips'
     /// sizes), so the job centre can say "12.4 of 44.1 GB · 410 MB/s".
     /// 0 = don't show sizes.
-    expect_bytes: u64,
-    started: Instant,
+    pub(crate) expect_bytes: u64,
+    pub(crate) started: Instant,
 }
 
 impl ExportWatch {
@@ -4969,7 +4873,7 @@ impl ExportWatch {
         self.flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
             || crate::procs::quitting()
     }
-    fn emit(&self, pct: u64, state: &str) {
+    pub(crate) fn emit(&self, pct: u64, state: &str) {
         self.emit_with(pct as f64, state, 0);
     }
     /// `at`: percent of the whole job. `written`: bytes ffmpeg has written so far
@@ -5025,7 +4929,7 @@ fn file_label(p: &str) -> String {
 }
 
 /// "830 MB", "12.4 GB" — decimal units, as Finder and Explorer's drive sizes.
-fn fmt_bytes(b: u64) -> String {
+pub(crate) fn fmt_bytes(b: u64) -> String {
     let b = b as f64;
     if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)
@@ -5040,7 +4944,7 @@ fn fmt_bytes(b: u64) -> String {
 /// args before the output path), emits percentage events, and kills the child +
 /// deletes the partial `dest` when the run is stopped.
 /// stderr is drained on a side thread so a chatty ffmpeg can't deadlock the pipe.
-fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
+pub(crate) fn run_ffmpeg_watched(mut cmd: Command, watch: Option<&ExportWatch>, dest: &Path) -> Result<(), String> {
     let Some(w) = watch else {
         return run_ffmpeg(cmd);
     };
@@ -5771,7 +5675,7 @@ fn export_why(e: &str, req: &EditExportRequest, dest: &Path) -> Option<String> {
 /// Run a re-encode, honouring the encoder choice (auto = NVENC then x264 on
 /// failure). Returns the mode string. `tonemap` controls whether HDR clips are
 /// tone-mapped this attempt.
-fn reencode_pick_encoder(
+pub(crate) fn reencode_pick_encoder(
     ffmpeg: &Path,
     req: &EditExportRequest,
     dest: &Path,
@@ -6529,6 +6433,15 @@ fn transfer_files(plan: &TransferPlan, paths: Vec<String>, cancel: &AtomicBool, 
             }
         }
     }
+    // Videos before the clips that were made of them, so that these can be linked
+    // to them where they go, in whichever batch that is.
+    let clip_of: HashMap<String, String> = d.db.clip_sources().into_iter().collect();
+    let sources: HashSet<&String> = clip_of.values().collect();
+    let mut went: Vec<(String, String)> = Vec::new();
+    if !clip_of.is_empty() {
+        let depth = |key: &String| std::iter::successors(clip_of.get(key), |k| clip_of.get(*k)).take(9).count();
+        queue.make_contiguous().sort_by_cached_key(|s| depth(&s.key));
+    }
     // A move within one volume is a rename; everything else copies bytes.
     let renames = !plan.copy_mode && queue.front().is_some_and(|s| same_volume(&s.path, &plan.dest_dir));
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -6576,7 +6489,7 @@ fn transfer_files(plan: &TransferPlan, paths: Vec<String>, cancel: &AtomicBool, 
                     let items: Vec<Item> = loads.iter().map(|l| Item { src: l.src.clone(), key: l.key.clone(), dir: l.dir.clone(), dir_key: l.dir_key.clone(), name: l.name.clone() }).collect();
                     crate::moves::rename_batch(d, crate::moves::Kind::Move, false, &items, &crate::place::rename_new)
                 } else {
-                    crate::moves::carry_batch(d, &there, plan.copy_mode, &loads).map(|c| {
+                    crate::moves::carry_batch(d, &there, plan.copy_mode, &loads, &went).map(|c| {
                         if let Some(why) = c.note {
                             out.errors.push(format!("their stars, picks and tags couldn't go along: {why}"));
                         }
@@ -6599,6 +6512,9 @@ fn transfer_files(plan: &TransferPlan, paths: Vec<String>, cancel: &AtomicBool, 
             for (l, r) in each {
                 match r {
                     Ok(at) => {
+                        if sources.contains(&l.key) {
+                            went.push((l.key.clone(), at.key.clone()));
+                        }
                         for c in caches.get(&l.src).into_iter().flatten() {
                             remove_cache_path(c);
                         }

@@ -4,6 +4,7 @@
 import { Store } from "@tauri-apps/plugin-store";
 import type { ScanExcludes } from "$lib/types";
 import { BIG_CSS_WIDTH } from "$lib/display.svelte";
+import { SPEEDS, type Speed } from "$lib/skim";
 
 /** Six themes (2026-10-04) plus "system", which follows the OS: Graphite at
  *  night, Daylight by day. The old ids migrate in `init` (neutral → graphite,
@@ -79,12 +80,10 @@ export interface AppSettings {
    *  the codec/container can't be decoded this way, so turning it off is only
    *  for diagnosis. See docs/design/video-player-migration.md. */
   liveDecodeScrub: boolean;
-  /** Glimpse speed as a plain multiple of realtime, like a player's 2x/5x.
-   *  Constant regardless of clip length: 5x turns 20 s into 4 s and 10 min into
-   *  2 min. (Until 2026-07-22 this was a 10-100x "sweep" that compressed every
-   *  clip to a fixed duration — unlearnable, since the apparent rate changed
-   *  with the clip. Old stored values are clamped on load.) */
-  glimpseSpeed: number;
+  /** The speed Skim (N) starts at; pressing again goes on to the next one. */
+  skimStart: Speed;
+  /** How many seconds M grabs. */
+  grabSeconds: number;
   videoAutoplay: boolean;
   /** Collapse the video transport to a thin hover-to-expand line (vs a pinned
    *  always-visible bar). Keeps the picture edge-to-edge in Focus/full-screen. */
@@ -160,7 +159,8 @@ const DEFAULTS: AppSettings = {
   includeSub: true,
   liveScrub: false,
   liveDecodeScrub: true,
-  glimpseSpeed: 5,
+  skimStart: 2,
+  grabSeconds: 4,
   videoAutoplay: false,
   minimalVideoBar: true,
   padEnabled: true,
@@ -183,10 +183,6 @@ const DEFAULTS: AppSettings = {
   lastDirs: [],
   lastActivePath: null,
 };
-
-/** Glimpse multiplier bounds. 5x sits mid-slider and is the recommended pace. */
-export const GLIMPSE_MIN = 2;
-export const GLIMPSE_MAX = 10;
 
 /** Bump when DEFAULT_BINDINGS changes shape (see gamepad.svelte.ts). v2 =
  *  the 2026-07-22 TV-culling layout: touchpad enters Focus, shoulders mark
@@ -237,13 +233,7 @@ class Settings {
           migrated.sortBy = "capture";
         }
         if (legacyEvent(migrated.subgroupBy)) migrated.subgroupBy = "none";
-        // glimpseSpeed changed meaning on 2026-07-22 (fixed-length sweep ratio
-        // -> plain realtime multiple). A stored 10-100 would now mean 10-100x
-        // realtime, which is a blur; snap anything out of range back to default.
-        const gs = migrated.glimpseSpeed;
-        if (typeof gs !== "number" || gs < GLIMPSE_MIN || gs > GLIMPSE_MAX) {
-          migrated.glimpseSpeed = DEFAULTS.glimpseSpeed;
-        }
+        if (!SPEEDS.includes(migrated.skimStart as Speed)) migrated.skimStart = DEFAULTS.skimStart;
         // Controller layout changed shape: drop stored overrides so the new
         // defaults apply. Rebinding one button used to freeze all twenty.
         if ((loaded.padBindingsVersion ?? 0) < PAD_BINDINGS_VERSION) {
@@ -267,7 +257,7 @@ class Settings {
     try {
       await this.store?.onKeyChange<AppSettings>(KEY, (v) => {
         if (!v) return;
-        for (const k of ["theme", "accent", "surround", "uiScale", "videoAutoplay", "minimalVideoBar", "glimpseSpeed", "liveScrub", "liveDecodeScrub"] as const) {
+        for (const k of ["theme", "accent", "surround", "uiScale", "videoAutoplay", "minimalVideoBar", "skimStart", "grabSeconds", "liveScrub", "liveDecodeScrub"] as const) {
           if (v[k] !== undefined && v[k] !== this.s[k]) (this.s as unknown as Record<string, unknown>)[k] = v[k];
         }
       });

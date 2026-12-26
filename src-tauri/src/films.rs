@@ -380,7 +380,7 @@ fn follow(v: &mut Value, pairs: &[(String, String)]) -> bool {
 /// A path as the library and the films write it. What moves files works with
 /// Windows' long form (`\\?\P:\Trip\a.mp4`), and a drive letter can stand for a
 /// folder somewhere else. `root`: the open library, as written and as it is.
-fn spelled(p: &str, root: Option<&(PathBuf, PathBuf)>) -> String {
+pub(crate) fn spelled(p: &str, root: Option<&(PathBuf, PathBuf)>) -> String {
     if let Some(rest) = root.and_then(|(_, real)| Path::new(p).strip_prefix(real).ok()) {
         return root.unwrap().0.join(rest).to_string_lossy().to_string();
     }

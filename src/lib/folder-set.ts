@@ -17,6 +17,28 @@ export function shownIn(open: readonly string[], folder: string, subfolders: boo
   return open.some((d) => sameFolder(folder, d) || (subfolders && insideFolder(folder, d)));
 }
 
+interface Listed {
+  readonly path: string;
+  readonly kind: string;
+  readonly flag: string | null;
+  readonly missing?: boolean;
+  /** Listed because it was made of this video, wherever it lies. */
+  readonly clip_of?: string;
+}
+/** A clip that is listed with its video but lies in another folder. */
+export function liesElsewhere(f: Pick<Listed, "path" | "clip_of">, open: readonly string[], subfolders: boolean): boolean {
+  if (!f.clip_of) return false;
+  const cut = Math.max(f.path.lastIndexOf("/"), f.path.lastIndexOf("\\"));
+  return !shownIn(open, f.path.slice(0, cut), subfolders);
+}
+/** Which "Delete rejected" button takes this file; null = neither. One rule for
+ *  the numbers on the buttons and for what they delete: only rejects that lie in
+ *  the open folders, and videos never along with photos. */
+export function deletedAs(f: Listed, open: readonly string[], subfolders: boolean): "photos" | "videos" | null {
+  if (f.flag !== "reject" || f.missing || liesElsewhere(f, open, subfolders)) return null;
+  return f.kind === "video" ? "videos" : "photos";
+}
+
 /** Without the folders that sit inside another one of them. */
 export function topmost(dirs: readonly string[]): string[] {
   return dirs.filter((d, i) => !dirs.some((o, j) => (i !== j && insideFolder(d, o)) || (j < i && sameFolder(d, o))));

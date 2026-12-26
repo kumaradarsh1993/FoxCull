@@ -7,6 +7,8 @@
     photos: number;
     missing: number;
     other: number;
+    /** Videos with nothing but rejected parts. */
+    rejected: number;
     paths: string[];
     /** Where they went, in words. */
     where: string;
@@ -23,6 +25,7 @@
   // own component. Design: docs/design/edit-from-the-ground-up.md.
   import { onMount, untrack } from "svelte";
   import { api } from "$lib/api";
+  import { allRejected, kept } from "$lib/segments";
   import { loadVideoFilmstrip } from "$lib/thumbnail-loader";
   import type { BeatInfo, ClipRef, EditExportRequest, ExportNow, FilmstripInfo, MediaProbe } from "$lib/types";
   import {
@@ -414,7 +417,7 @@
   /** Library clips as clips of the film: each in/out range marked there is a
    *  piece of its own. Photos and missing files are counted, not lost quietly. */
   async function toClips(refs: ClipRef[]): Promise<{ made: Clip[]; res: AddResult }> {
-    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, paths: [], where: "", undo: () => {} };
+    const res: AddResult = { clips: 0, segments: 0, songs: 0, photos: 0, missing: 0, other: 0, rejected: 0, paths: [], where: "", undo: () => {} };
     // New clips join the look the film has, when it has one look.
     const all = [...edit.clips, ...edit.covers];
     const look = all.length && all.every((c) => sameLook(c.look, all[0].look)) ? all[0].look : PLAIN;
@@ -423,6 +426,7 @@
       if (r.missing) res.missing++;
       else if (r.kind === "image" || r.kind === "raw") res.photos++;
       else if (r.kind !== "video") res.other++;
+      else if (allRejected(r.ranges)) res.rejected++;
       else return true;
       return false;
     });
@@ -430,7 +434,7 @@
     const made: Clip[] = [];
     usable.forEach((r, i) => {
       const whole = Math.max(MIN_S, infos[i]?.duration || 1);
-      let cuts = (r.ranges ?? [])
+      let cuts = kept(r.ranges)
         .map((x) => ({ inS: Math.max(0, Math.min(x.in_s, whole - MIN_S)), outS: Math.min(whole, Math.max(x.out_s, 0)) }))
         .filter((x) => x.outS - x.inS >= MIN_S);
       if (!cuts.length) cuts = [{ inS: 0, outS: whole }];
@@ -475,8 +479,8 @@
     const have = [...edit.clips, ...edit.covers, ...edit.songs];
     return refs.flatMap((r) => {
       const mine = have.filter((c) => samePath(c.path, r.path));
-      if (!mine.length) return [r];
-      const ranges = (r.ranges ?? []).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
+      if (!mine.length || allRejected(r.ranges)) return [r];
+      const ranges = kept(r.ranges).filter((x) => !mine.some((c) => Math.min(c.outS, x.out_s) - Math.max(c.inS, x.in_s) > 0.5 * Math.min(x.out_s - x.in_s, c.outS - c.inS)));
       return ranges.length ? [{ ...r, ranges }] : [];
     });
   }

@@ -4,7 +4,7 @@ import { api } from "$lib/api";
 import { saves } from "$lib/saves.svelte";
 import { origins } from "$lib/origins.svelte";
 import { settings } from "$lib/settings.svelte";
-import { coverOf, expandTargets, findStacks, partlyRejected, theRest, twins, unitsOf, type Stack, type StackEntry } from "$lib/stacks";
+import { coverOf, expandTargets, findStacks, ownFiles, partlyRejected, theRest, twins, unitsOf, withVideos, type Stack, type StackEntry } from "$lib/stacks";
 import type { MediaItem } from "$lib/types";
 
 /** A stack as far as the filters let it through: two files or more. */
@@ -49,7 +49,8 @@ class StackView {
   /** The open files as they were listed. */
   private files = $state.raw<MediaItem[]>([]);
   private apart = $state.raw<ReadonlySet<string>>(new Set());
-  /** Stacks that are the other way round than the rest. */
+  /** The files of the stacks that are the other way round than the rest. Files,
+   *  not stacks: a burst whose first frame is deleted is still the one you opened. */
   private flipped = $state.raw<ReadonlySet<string>>(new Set());
 
   /** A folder was opened or read again. */
@@ -57,6 +58,11 @@ class StackView {
     this.files = files;
     this.apart = new Set(files.filter((f) => f.apart).map((f) => f.path));
     if (!keep) this.flipped = new Set();
+  }
+
+  /** Clips that were just exported from videos that are listed. */
+  add(more: MediaItem[]) {
+    this.files = [...this.files, ...more];
   }
 
   // ── which files belong together ───────────────────────────────────────────
@@ -79,6 +85,17 @@ class StackView {
     return out;
   });
 
+  /** The stacks those files are in now. In doubt a stack is open: an action on a
+   *  folded one goes to all of it. */
+  private turned = $derived.by(() => {
+    const out = new Set<Stack>();
+    for (const p of this.flipped) {
+      const stack = this.stackOf.get(p)?.stack;
+      if (stack && (this.allFolded || stack.entries.every((e) => this.flipped.has(e.path)))) out.add(stack);
+    }
+    return out;
+  });
+
   private list = $derived.by(() => {
     const { items, off } = this.source();
     if (off || !this.stackOf.size) return [];
@@ -93,8 +110,9 @@ class StackView {
     }
     const out: Shown[] = [];
     for (const [stack, rows] of by) {
-      if (rows.length < 2) continue; // the filters hide the others
-      out.push({ stack, items: rows.sort((a, b) => a.at - b.at).map((r) => r.it), burst: stack.kinds[0] === "Burst" });
+      const shown = withVideos(rows.sort((a, b) => a.at - b.at).map((r) => r.it));
+      if (shown.length < 2) continue; // the filters hide the others
+      out.push({ stack, items: shown, burst: stack.kinds[0] === "Burst" });
     }
     return out;
   });
@@ -146,11 +164,11 @@ class StackView {
    *  side by side. */
   view = $derived.by(() => {
     if (!this.rows) return this.source().items;
-    const { allFolded, flipped } = this;
+    const { allFolded, turned } = this;
     const out: MediaItem[] = [];
     for (const { it, s } of this.rows) {
       if (!s) out.push(it);
-      else if (allFolded !== flipped.has(s.stack.id)) out.push(this.cover(s));
+      else if (allFolded !== turned.has(s.stack)) out.push(this.cover(s));
       else out.push(...s.items);
     }
     return out;
@@ -173,13 +191,21 @@ class StackView {
     return s?.stack.entries[s.at];
   }
 
-  /** THE rule: a folded stack is one thing, so an action on it means all of it. */
+  /** THE rule: a folded stack is one thing, so an action on it means all of it,
+   *  except the clips made of its video. */
   expand(chosen: readonly MediaItem[]): MediaItem[] {
-    return expandTargets(chosen, (p) => {
-      const s = this.byPath.get(p);
-      return s && { folded: this.folded(s), items: s.items };
-    });
+    return expandTargets(chosen, this.stateOf);
   }
+  private stateOf = (path: string) => {
+    const s = this.byPath.get(path);
+    return s && { folded: this.folded(s), items: s.items };
+  };
+  /** The files a tile stands for: itself, or all of a folded stack, clips too. Not
+   *  for actions: for a selection. */
+  filesOf = (tile: MediaItem): readonly MediaItem[] => {
+    const s = this.byPath.get(tile.path);
+    return s && this.folded(s) ? s.items : [tile];
+  };
 
   // ── folding ───────────────────────────────────────────────────────────────
 
@@ -187,11 +213,15 @@ class StackView {
     return settings.s.relatedMode === "collapsed";
   }
   folded(s: Shown): boolean {
-    return this.allFolded !== this.flipped.has(s.stack.id);
+    return this.allFolded !== this.turned.has(s.stack);
   }
   toggle(s: Shown) {
     const next = new Set(this.flipped);
-    if (!next.delete(s.stack.id)) next.add(s.stack.id);
+    const back = this.turned.has(s.stack);
+    for (const { path } of s.stack.entries) {
+      if (back) next.delete(path);
+      else next.add(path);
+    }
     this.flipped = next;
   }
   fold(all: boolean) {
@@ -201,19 +231,22 @@ class StackView {
 
   // ── the rest of a burst; taken apart for good ─────────────────────────────
 
-  /** The shown files to reject when `path` is the one to keep. */
-  /** The same for an export: each photo once, not its RAW and its JPEG. */
+  /** The files for an export: each photo once, not its RAW and its JPEG. */
   once(files: readonly MediaItem[]): MediaItem[] {
+    const all = new Set(files.map((i) => i.path));
     const out = new Set<string>();
-    for (const s of new Set(files.map((i) => this.byPath.get(i.path)))) if (s && this.folded(s)) for (const p of twins(s.stack, s.items)) out.add(p);
+    for (const s of new Set(files.map((i) => this.byPath.get(i.path)))) if (s && this.folded(s)) for (const p of twins(s.stack, s.items.filter((i) => all.has(i.path)))) out.add(p);
     return files.filter((i) => !out.has(i.path));
   }
 
+  /** The shown files to reject when `path` is the one to keep. Never clips made
+   *  of a video, and none at all when `path` is such a clip. */
   rest(path: string): MediaItem[] {
     const s = this.byPath.get(path);
-    if (!s) return [];
+    const own = s ? ownFiles(s.items) : [];
+    if (!s || !own.some((i) => i.path === path)) return [];
     const out = new Set(theRest(s.stack, path));
-    return s.items.filter((i) => out.has(i.path));
+    return own.filter((i) => out.has(i.path));
   }
 
   isApart(path: string): boolean {

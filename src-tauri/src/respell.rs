@@ -49,13 +49,15 @@ fn joined(a: MediaMeta, b: MediaMeta, a_later: bool, a_newer: bool) -> (MediaMet
     }
     lost |= a.trim.is_some() && m.trim.is_some() && a.trim != m.trim;
     m.trim = m.trim.or(a.trim);
-    lost |= !a.segments.is_empty() && !m.segments.is_empty() && a.segments != m.segments;
+    lost |= !a.segments.is_empty() && !m.segments.is_empty() && (&a.segments, &a.segments_more) != (&m.segments, &m.segments_more);
     if m.segments.is_empty() {
         m.segments = a.segments;
+        m.segments_more = a.segments_more;
     }
     lost |= a.develop.is_some() && m.develop.is_some() && a.develop != m.develop;
     m.develop = if a_newer { a.develop.or(m.develop) } else { m.develop.or(a.develop) };
     m.apart |= a.apart;
+    m.clip = m.clip.or(a.clip);
     m.capture = m.capture.or(a.capture);
     m.duration = m.duration.or(a.duration);
     m.camera = m.camera.or(a.camera);

@@ -204,7 +204,7 @@ fn across(step: &'static str, opened: &[&str]) -> (PathBuf, PathBuf) {
         let (d, t) = (open(&a), open(&b));
         mark(&d, "Trip/a.jpg", 5);
         let load = loaded(&d, &t, "Trip/a.jpg");
-        assert!(dies_at(step, || carry_batch(&d, &There::Other(&t), false, &[load])).is_err());
+        assert!(dies_at(step, || carry_batch(&d, &There::Other(&t), false, &[load], &[])).is_err());
     }
     // What the half-written list does: part files go.
     for e in std::fs::read_dir(b.join("Picks")).unwrap().flatten() {
@@ -301,7 +301,7 @@ fn to_another_drive_from_end_to_end() {
         let (d, t) = (open(&a), open(&b));
         mark(&d, "Trip/a.jpg", 5);
         let loads = [loaded(&d, &t, "Trip/a.jpg"), loaded(&d, &t, "Trip/b.jpg")];
-        let out = carry_batch(&d, &There::Other(&t), copy, &loads).unwrap();
+        let out = carry_batch(&d, &There::Other(&t), copy, &loads, &[]).unwrap();
         let keys: Vec<&str> = out.each.iter().map(|r| r.as_ref().unwrap().key.as_str()).collect();
         assert_eq!((keys, out.note), (vec!["Picks/a.jpg", "Picks/b (2).jpg"], None));
         assert!(whole(&marks(&t, "Picks/a.jpg")) && idle(&d) && idle(&t));
@@ -319,7 +319,7 @@ fn a_drive_that_takes_no_marks() {
     let (d, t) = (open(&a), open(&b));
     mark(&d, "Trip/a.jpg", 5);
     let loads = [loaded(&d, &t, "Trip/a.jpg"), loaded(&d, &t, "Trip/b.jpg")];
-    let out = carry_batch(&d, &There::Shut("the catalog of drive E: can't be written to"), false, &loads).unwrap();
+    let out = carry_batch(&d, &There::Shut("the catalog of drive E: can't be written to"), false, &loads, &[]).unwrap();
     assert!(out.each[0].as_ref().unwrap_err().to_string().contains("can't be written to"));
     assert!(out.each[1].is_ok());
     assert!(whole(&marks(&d, "Trip/a.jpg")) && a.join("Trip/a.jpg").exists() && !a.join("Trip/b.jpg").exists());
@@ -348,7 +348,7 @@ fn a_full_drive_undoes_the_batch() {
     let before = marks(&d, "Trip/a.jpg");
     full(&t.db, true);
     let loads = [loaded(&d, &t, "Trip/a.jpg"), loaded(&d, &t, "Trip/b.jpg")];
-    let why = carry_batch(&d, &There::Other(&t), false, &loads).unwrap_err();
+    let why = carry_batch(&d, &There::Other(&t), false, &loads, &[]).unwrap_err();
     assert!(why.ends_with("is full"), "{why}");
     full(&t.db, false);
     assert!(read(&a, "Trip/a.jpg").is_some() && read(&a, "Trip/b.jpg").is_some() && read(&b, "Picks/a.jpg").is_none());

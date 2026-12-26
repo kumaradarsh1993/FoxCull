@@ -99,6 +99,11 @@ const photos = (n: number) => `${n} photo${n === 1 ? "" : "s"}`;
 /** Errors come as a string from the backend. */
 const words = (e: unknown) => String(e instanceof Error ? e.message : e);
 
+interface Left {
+  path: string;
+  d: Develop | null;
+}
+
 class DevelopSession {
   /** The panel is showing. */
   open = $state(false);
@@ -125,8 +130,9 @@ class DevelopSession {
   clip = $state.raw<Develop | null>(null);
   /** The crop box is on the photo, to be dragged. */
   cropping = $state(false);
-  /** The photo worked on before this one. */
-  previous = $state<string | null>(null);
+  /** The photo worked on before this one, and how it was left: its folder may not
+   *  be open any more, and `saved` only knows the open ones. */
+  previous = $state.raw<Left | null>(null);
 
   /** Every photo of the open folder that has settings. */
   readonly saved = new SvelteMap<string, Develop>();
@@ -136,10 +142,10 @@ class DevelopSession {
   say: (message: string) => void = () => {};
 
   /** Settings at the last save: what an undo goes back to. */
-  private base: Develop | null = null;
+  private base = $state.raw<Develop | null>(null);
   private label = "";
   /** The last photo that was open here, also when a video came after it. */
-  private last: string | null = null;
+  private last: Left | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private held = false;
   /** Photos with a save on its way, and how many. */
@@ -159,6 +165,8 @@ class DevelopSession {
   });
   changed = $derived(tidy(this.d) !== null);
   autoOn = $derived(!!this.d.auto);
+  /** Changed since the last save. */
+  dirty = $derived(!same(this.d, this.base));
 
   /** Follow changes from Auto, undo and other windows. */
   start() {
@@ -182,7 +190,10 @@ class DevelopSession {
         const news = c.paths.filter((p) => !this.saving.has(p));
         for (const p of news) this.remember(p, c.develop);
         const p = this.path;
-        if (p && news.includes(p) && !same(c.develop, this.base)) this.adopt(c.develop);
+        if (!p || !news.includes(p) || same(c.develop, this.base)) return;
+        // Being worked on: what is on screen stays, and is saved over this.
+        if (this.dirty) this.base = tidy(c.develop);
+        else this.adopt(c.develop);
       })
       .catch(() => (this.listening = false));
     api.looksList().then((l) => (this.looks = l)).catch(() => {});
@@ -192,6 +203,8 @@ class DevelopSession {
     const t = tidy(d);
     if (t) this.saved.set(path, t);
     else this.saved.delete(path);
+    if (this.previous?.path === path) this.previous = { path, d: t };
+    if (this.last?.path === path) this.last = { path, d: t };
   }
   private adopt(d: Develop | null) {
     clearTimeout(this.timer);
@@ -205,7 +218,12 @@ class DevelopSession {
     const got = await api.developGet(paths).catch(() => null);
     if (!got) return;
     // (One whose save is still on its way is newer here than there.)
-    for (const p of [...this.saved.keys()]) if (!(p in got) && p !== this.path && !this.saving.has(p)) this.saved.delete(p);
+    const here = new Set(paths);
+    for (const p of [...this.saved.keys()]) {
+      if (p in got || p === this.path || this.saving.has(p)) continue;
+      if (here.has(p)) this.remember(p, null);
+      else this.saved.delete(p); // another folder's
+    }
     for (const [p, d] of Object.entries(got)) if (!this.saving.has(p) && !same(this.saved.get(p), d)) this.remember(p, d);
     if (this.path && !this.dirty) this.adopt(got[this.path] ?? this.saved.get(this.path) ?? null);
   }
@@ -219,8 +237,8 @@ class DevelopSession {
     }
     this.save();
     if (next) {
-      if (this.last && this.last !== next.path) this.previous = this.last;
-      this.last = next.path;
+      if (this.last && this.last.path !== next.path) this.previous = this.last;
+      this.last = { path: next.path, d: this.saved.get(next.path) ?? null };
     }
     this.item = next;
     this.hover = null;
@@ -231,10 +249,6 @@ class DevelopSession {
     this.held = false;
     this.cropping = false;
     this.adopt(next ? (this.saved.get(next.path) ?? null) : null);
-  }
-
-  private get dirty() {
-    return !same(this.d, this.base);
   }
 
   // ── changing this photo ───────────────────────────────────────────────────
@@ -390,10 +404,9 @@ class DevelopSession {
   }
   /** The settings of the photo worked on before this one. */
   asPrevious(paths: string[]) {
-    const from = this.previous;
-    if (!from) return this.say("There is no photo before this one yet");
     this.save();
-    const d = this.saved.get(from) ?? null;
+    if (!this.previous) return this.say("There is no photo before this one yet");
+    const { d } = this.previous;
     if (paths.length) void this.apply(paths, (p) => inFrame(d, this.saved.get(p)?.frame), "Same as previous", "Same settings as the photo before");
   }
   /** The open photo's settings for all of `paths`. */
@@ -461,18 +474,25 @@ class DevelopSession {
     if (!paths.length) return;
     this.save();
     await saves.settled();
-    const before = this.snapshot(paths);
-    for (const p of paths) if (!before[p]?.auto) this.beforeAuto.set(p, before[p] ?? {});
     try {
-      const r = await api.developAuto(paths, job);
-      const got = await api.developGet(paths);
-      const after: Snapshot = Object.fromEntries(paths.map((p) => [p, got[p] ?? null]));
-      for (const p of paths) this.remember(p, after[p]);
-      if (this.path && paths.includes(this.path) && !same(after[this.path], this.base)) this.adopt(after[this.path]);
-      const moved = paths.filter((p) => !same(before[p], after[p]));
-      if (moved.length) {
-        const pick = (s: Snapshot): Snapshot => Object.fromEntries(moved.map((p) => [p, s[p]]));
-        this.onundo({ label: `Auto for ${photos(moved.length)}`, before: pick(before), after: pick(after) });
+      const { changed, ...r } = await api.developAuto(paths, job);
+      for (const c of changed) if (!c.before?.auto) this.beforeAuto.set(c.path, c.before ?? {});
+      // As it is saved now: a photo may have been worked on since Auto was there.
+      // Another drive may be open by now, which knows nothing of these.
+      const root = saves.root().toLowerCase();
+      const near = (p: string) => !root || p.toLowerCase().startsWith(root);
+      const got = await api.developGet(paths.filter(near));
+      for (const p of paths) {
+        if (!near(p) || this.saving.has(p)) continue;
+        this.remember(p, got[p] ?? null);
+        if (p === this.path && !this.dirty && !same(got[p], this.base)) this.adopt(got[p] ?? null);
+      }
+      const moved = changed.filter((c) => !same(c.before, c.after));
+      // Undo takes back what Auto did, not what was done after it.
+      const back = moved.filter((c) => !near(c.path) || same(this.saved.get(c.path), c.after));
+      if (back.length) {
+        const pick = (which: "before" | "after"): Snapshot => Object.fromEntries(back.map((c) => [c.path, tidy(c[which])]));
+        this.onundo({ label: `Auto for ${photos(back.length)}`, before: pick("before"), after: pick("after") });
       }
       if (r.failed.length) this.say(r.failed.length === 1 ? `Auto couldn't read ${name(r.failed[0].path)}: ${r.failed[0].reason}` : `Auto couldn't read ${r.failed.length} of ${paths.length} photos`);
       else if (!moved.length && !r.cancelled) this.say("Auto changed nothing: already as good as it can make it");

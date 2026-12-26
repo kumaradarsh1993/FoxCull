@@ -134,7 +134,8 @@ pub(crate) fn marked_in(conn: &Connection, rel: &str) -> rusqlite::Result<bool> 
         "SELECT EXISTS(SELECT 1 FROM decisions WHERE rel = ?1 AND (rating <> 0 OR label IS NOT NULL OR flag IS NOT NULL))
              OR EXISTS(SELECT 1 FROM tags WHERE rel = ?1) OR EXISTS(SELECT 1 FROM trims WHERE rel = ?1)
              OR EXISTS(SELECT 1 FROM develops WHERE rel = ?1) OR EXISTS(SELECT 1 FROM video_segments WHERE rel = ?1)
-             OR EXISTS(SELECT 1 FROM event_members WHERE rel = ?1) OR EXISTS(SELECT 1 FROM apart WHERE rel = ?1)",
+             OR EXISTS(SELECT 1 FROM event_members WHERE rel = ?1) OR EXISTS(SELECT 1 FROM apart WHERE rel = ?1)
+             OR EXISTS(SELECT 1 FROM clips WHERE rel = ?1)",
     )?
     .query_row([rel], |r| r.get(0))
 }
@@ -492,8 +493,9 @@ fn remove_original(p: &Path) -> io::Result<()> {
 }
 
 /// Give copied files their names and their marks, then (unless `copy`) delete
-/// the originals. The answer is as for `rename_batch`.
-pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load]) -> Result<Carried, String> {
+/// the originals. The answer is as for `rename_batch`. `before`: videos of the same
+/// job that went earlier (from, to), for the clips that were made of them.
+pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load], before: &[(String, String)]) -> Result<Carried, String> {
     if loads.is_empty() {
         return Ok(Carried { each: Vec::new(), note: None });
     }
@@ -510,7 +512,7 @@ pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load]) 
     let to_root = if let There::Other(t) = there { &t.root } else { &d.root };
     let said = |e: rusqlite::Error| crate::away::said(&d.root, &e.to_string());
     let said_there = |e: rusqlite::Error| crate::away::said(to_root, &e.to_string());
-    let metas = d.db.export_entries(&loads.iter().map(|l| l.key.clone()).collect::<Vec<_>>()).map_err(said)?;
+    let mut metas = d.db.export_entries(&loads.iter().map(|l| l.key.clone()).collect::<Vec<_>>()).map_err(said)?;
     let mut note = None;
     let names = Names::new(to_db);
     let at = now();
@@ -528,6 +530,9 @@ pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load]) 
             Ok(stamp) => Ok((names.next(&l.dir, &l.dir_key, &l.name).map_err(said_there)?, stamp)),
         });
     }
+    let mut went = before.to_vec();
+    went.extend(loads.iter().zip(&each).filter_map(|(l, e)| e.as_ref().ok().map(|(to, _)| (l.key.clone(), to.key.clone()))));
+    crate::clips::along(&mut metas, &went);
 
     // 1. What is about to happen, on both drives, marks and all.
     let out_kind = if matches!(there, There::Other(_)) { Kind::Out } else { Kind::Move };
@@ -770,7 +775,7 @@ fn settle(d: &Drive, reach: &dyn Fn(&Open) -> Option<Drive>) -> Finished {
                     settle(&o, &|_| None);
                     match (p.across, at_its_place, o.db.marked(&p.dst), &p.marks) {
                         (true, ..) => d.db.left(&[p.src.clone()]).map(|_| out.done += 1),
-                        (false, true, Ok(false), Some(m)) if has_marks(m) => {
+                        (false, true, Ok(false), Some(m)) => {
                             o.db.arrived(&[(p.dst.clone(), m.clone())]).and_then(|_| d.db.left(&[p.src.clone()])).map(|_| out.done += 1)
                         }
                         (false, true, Ok(_), _) => d.db.left(&[p.src.clone()]).map(|_| out.done += 1),
