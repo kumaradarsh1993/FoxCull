@@ -30,6 +30,8 @@ one place.
 | "Location off" left the clip of a motion photo in the file, with the place in it | Everything after the picture goes (see below) |
 | Closing the window while marks were still being saved lost them | It waits up to four seconds, then asks |
 | Every saved edit read all edits of the drive again | Only the photos it was about |
+| "Stop and close" (while something is exported) closed the question and nothing else | It stops and closes, and the half-made file is gone at once, not at the next start |
+| A clip made from a clip was called "2026-12-26 2026-01-15 …": the day of the export before the right one | It keeps the day of its video |
 
 ## Modules touched
 
@@ -38,13 +40,14 @@ one place.
 | `src/lib/place.ts` | logic | Your place and the selection: `Choice`, `aimedAt`, `toggle`, `reach`, `section`, class `Place`. Pure |
 | `src/routes/+page.svelte` | logic | `setChoice` is the only writer; `openFolder`, `toDrive`, `bringUpToDate`; `nextStep` for undo; closing |
 | `src/lib/stacks.ts`, `stack-view.svelte.ts` | logic | `noAlbums`; opened stacks are remembered by their files |
-| `src/lib/saves.svelte.ts` | logic | `waiting`, `lost`, `hear`, `opening` |
+| `src/lib/saves.svelte.ts` | logic | `waiting`, `lost`, `hear`, `opening`, `leaves` (told before the first save goes out: with a locked catalog nothing gets through after it) |
 | `src/lib/develop-session.svelte.ts` | logic | `previous` keeps the settings; undo of Auto from what Rust says it changed |
 | `src/lib/photo-export.svelte.ts` | logic | One `Export` for each export |
 | `src-tauri/src/photo_export.rs`, `develop_cmds.rs` | Rust | Jobs work on `library::drive()`; marks and rejects in one function |
 | `src-tauri/src/exif_write.rs` | Rust | `without_location` reads the file part by part |
 | `src-tauri/src/developed.rs`, `catalog.rs` | Rust | `changed`: only the rows that were saved |
 | `src-tauri/src/tool_windows.rs`, `lib.rs` | Rust | `unsaved`, `hold_for_saves`, event `save-first` |
+| `src-tauri/src/procs.rs`, `clips.rs` | Rust | Half-made files are tried for 1.5 s at the end; `name_for` |
 | `scripts/check-targets.mjs` | checks | 1,000 random sessions: after every step an action goes to what is lit |
 | `scripts/check-develop.mjs` | checks | The real Develop and export modules against a made-up catalog |
 
