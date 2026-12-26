@@ -197,7 +197,8 @@ pub fn trim(
 }
 
 /// Decode a still image file (e.g. HEIC, which neither the webview nor the
-/// `image` crate can read) into a JPEG at `out`, scaled to fit a `max` box.
+/// `image` crate can read) into a JPEG at `out`, made smaller to fit a `max` box
+/// where it is larger.
 /// ffmpeg's HEIF demuxer applies the container's rotation (irot/imir), so the
 /// output is upright without us reading EXIF.
 ///
@@ -210,8 +211,15 @@ pub fn trim(
 /// the loupe while plain JPEGs worked. `-filter_complex` composes with the
 /// tile-stitch graph and is equally fine for single-tile HEIFs.
 pub fn decode_still(ffmpeg: &Path, src: &Path, out: &Path, max: u32) -> Result<(), String> {
-    let fc = format!("scale=w={max}:h={max}:force_original_aspect_ratio=decrease");
+    let fc = fit_inside(max);
     still_with(ffmpeg, src, out, &["-filter_complex", &fc])
+}
+
+/// The `min` is what keeps a picture from being enlarged: despite its name,
+/// `force_original_aspect_ratio=decrease` alone fills the box, and a 12 MP photo
+/// asked for at full size came out 16,000 pixels wide.
+fn fit_inside(max: u32) -> String {
+    format!("scale=w='min({max},iw)':h='min({max},ih)':force_original_aspect_ratio=decrease")
 }
 
 /// The small picture a phone stores beside the photo in a HEIC (`item` is its
@@ -220,7 +228,7 @@ pub fn decode_still(ffmpeg: &Path, src: &Path, out: &Path, max: u32) -> Result<(
 /// the caller can see from the result whether it was big enough.
 pub fn decode_still_thumb(ffmpeg: &Path, src: &Path, out: &Path, max: u32, item: u32) -> Result<(), String> {
     let map = format!("0:i:{item}");
-    let vf = format!("scale=w='min({max},iw)':h='min({max},ih)':force_original_aspect_ratio=decrease");
+    let vf = fit_inside(max);
     still_with(ffmpeg, src, out, &["-map", &map, "-vf", &vf])
 }
 
@@ -661,6 +669,16 @@ pub fn mp4_codec_config(path: &Path) -> Option<Vec<u8>> {
         pos += size;
     }
     None
+}
+
+#[cfg(test)]
+mod still_tests {
+    /// Without the `min` a small photo is blown up to fill the box.
+    #[test]
+    fn a_still_is_never_enlarged() {
+        let f = super::fit_inside(16_000);
+        assert!(f.contains("w='min(16000,iw)'") && f.contains("h='min(16000,ih)'"), "{f}");
+    }
 }
 
 #[cfg(test)]
