@@ -1,0 +1,46 @@
+# 2026-12-26: Files and their marks travel together
+
+**Intent:** the review of 26 December, part A: 22 ways in which moving, deleting, restoring or finding a file again
+could lose its stars, give them to another photo, or replace a file. The rules are in
+[docs/design/safe-files.md](../design/safe-files.md); this is what changed and what proves it.
+
+## What changed for the user
+
+| Before | Now |
+|---|---|
+| A crash or a pulled drive in the middle of a move left files at the new place and their stars at the old one | The next time the drive is opened FoxCull finishes it by itself, also when only one of the two drives is there |
+| Opening another folder or drive during a long move could put the marks into the wrong drive's catalog | A job stays with the drive it began on |
+| Another card in the same slot was taken for the first one | It is recognised. A job that was running stops and says so |
+| A file could be replaced if its name was taken at the wrong moment | Never. It gets the next free name |
+| A file could get the stars of a missing photo that had the same name | It gets the next free name, and the missing photo keeps its stars |
+| Looking for moved files could give stars to a different photo of the same name | Only when name, size and time fit and there is one candidate. Otherwise the "?" stays |
+| A folder renamed from `trip` to `Trip` lost its marks until the next check | They show at once; a copy of the catalog is kept first |
+| "Files couldn't be restored" | It says why, for example that another program has the file open |
+| Opening a drive and reconnecting a folder ran on the thread that draws the window, so a slow drive could hold it up | They run beside it |
+
+## Modules touched
+
+| Where | Kind | What |
+|---|---|---|
+| `src-tauri/src/moves.rs`, `moves_tests.rs` | new | The lock, the journal, one batch, finishing after a crash |
+| `src-tauri/src/place.rs` | new | A rename that never replaces; what Windows and macOS keep beside a file |
+| `src-tauri/src/drives.rs` | new | The drive of a path, a volume's number, a file's key |
+| `src-tauri/src/relink.rs` | new | Which missing file is which, and giving it its marks |
+| `src-tauri/src/respell.rs` | new | Marks under another spelling of the same name |
+| `src-tauri/src/trash_can.rs` | new | The Trash folder and its rows; taking over the old folder and the old catalog |
+| `src-tauri/src/commands.rs` | logic | Move, delete, restore, purge, scan and relink use the above. About 350 lines fewer |
+| `src-tauri/src/catalog.rs`, `library_db.rs`, `away.rs`, `library.rs` | logic | Errors are passed on; an empty record replaces nothing; `Drive` |
+| `src-tauri/src/procs.rs`, `removed.rs`, `jobs.rs`, `faces/cmds.rs` | small | Quitting waits for the batch at hand |
+| `src/routes/+page.svelte`, `api.ts`, `types.ts` | small | The reason why a restore failed |
+
+New tables: `moving`, `about`. Older versions ignore both.
+
+## Rules worth keeping
+
+- **`moves::rename_batch` and `carry_batch` are the only places where a file and its marks change place.** A new
+  command that moves files calls one of them.
+- **`moves::files()` can't be taken twice** by one thread: a function that holds it calls nothing that takes it.
+- **A job calls `library::drive` once**, at its start. `State<Catalog>` is for the page, not for jobs.
+- **`std::fs::rename` replaces on both systems.** `place::rename_new` doesn't.
+- **An `Err` for a whole batch means that nothing was moved.** What goes wrong with one file is that file's error.
+- `serde(default)` on every new field of `MediaMeta`: it is stored in the Trash and in the journal.
