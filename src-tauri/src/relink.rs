@@ -14,9 +14,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use rayon::prelude::*;
+use tauri::AppHandle;
 
 use crate::catalog::Catalog;
-use crate::commands::file_stamp;
+use crate::commands::{collect_cancellable, emit_job, file_stamp, job_finished, job_token, warm_pool, Activity, ScanReport};
+use crate::drives;
+use crate::library::Drive;
 
 /// When a file was changed and how large it is, in seconds and bytes.
 pub(crate) type Stamp = (i64, i64);
@@ -171,6 +178,207 @@ pub(crate) fn listed(root: &Path, files: Vec<(PathBuf, i64, u64)>) -> Vec<(Strin
     files.into_iter().map(|(p, at, size)| (crate::commands::rel_under(root, &p), (at, size as i64))).collect()
 }
 
+// ── on the open drive ───────────────────────────────────────────────────────
+
+impl Catalog {
+    /// Marks of missing files go to the files they turned out to be. Left out,
+    /// in the same step that writes them: one whose marks went elsewhere since
+    /// it was looked for, and a file that has marks of its own.
+    pub(crate) fn relink_entries(&self, pairs: &[(String, String)]) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut done = Vec::new();
+        for (from, to) in pairs {
+            if from == to || (crate::moves::marked_in(&tx, from)? && !crate::moves::marked_in(&tx, to)?) {
+                Self::move_in(&tx, &[(from.clone(), to.clone())])?;
+                done.push((from.clone(), to.clone()));
+            }
+        }
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(done)
+    }
+}
+
+/// Give the marks of missing files to those found for them, minutes after they
+/// were looked for: each is looked at again, while nothing else moves files.
+pub(crate) fn apply(app: Option<&AppHandle>, d: &Drive, pairs: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _hold = crate::moves::files();
+    d.same_as_before()?;
+    let there = |rel: &String| d.real.join(rel).symlink_metadata().is_ok();
+    // Back where it was: it only loses its "?".
+    let (back, away): (Vec<_>, Vec<_>) = pairs.iter().cloned().partition(|(from, _)| there(from));
+    d.db.clear_missing(&back.iter().map(|p| p.0.clone()).collect::<Vec<_>>());
+    let found: Vec<_> = away.into_iter().filter(|(_, to)| there(to)).collect();
+    let done = d.db.relink_entries(&found).map_err(|e| crate::away::said(&d.root, &e.to_string()))?;
+    if crate::faces::cmds::on(&d.root) {
+        crate::faces::cmds::moved(&done);
+    }
+    if let Some(app) = app {
+        crate::films::moved(app, shown_pairs(d, &done));
+        crate::library::reread_catalog(app);
+    }
+    Ok(back.into_iter().filter(|(from, to)| from == to).chain(done).collect())
+}
+
+/// Keys as the full paths the library and the films use.
+pub(crate) fn shown_pairs(d: &Drive, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let at = |rel: &str| drives::shown(&d.root, rel).to_string_lossy().to_string();
+    pairs.iter().map(|(a, b)| (at(a), at(b))).collect()
+}
+
+/// Check that every file with marks is where the catalog has it, put right the
+/// spelling of those that are, and look for the rest. Two passes, cheapest first:
+///
+/// 1. **Is it there?** For the files with marks. If nothing is missing the drive
+///    is never walked, which is why a normal launch costs a few hundred looks.
+/// 2. **Where did it go?** (`find`), only if something is missing. Marks are
+///    never deleted here: what isn't certain is flagged, so the grid shows a "?"
+///    and somebody can point at the file.
+pub(crate) fn scan(app: &AppHandle, relink: bool) -> Result<ScanReport, String> {
+    let t0 = Instant::now();
+    let d = crate::library::drive(app)?;
+    let mut tracked = d.db.tracked_rels();
+    let stop = job_token("catalog-scan");
+    let ended = |why: String| {
+        job_finished("catalog-scan", &stop);
+        Err(why)
+    };
+    let tell = |detail: String| {
+        emit_job(app, Activity { id: "catalog-scan".into(), label: "Looking for moved files".into(), state: "running".into(), detail: Some(detail), cancellable: true, ..Default::default() });
+    };
+    // Each file's key as the disk spells it; `None` = not there. (Only "not
+    // found" is missing. A file that won't say anything is there.)
+    let keys: Vec<Option<String>> = warm_pool().install(|| {
+        tracked
+            .par_iter()
+            .map(|rel| {
+                let p = d.real.join(rel);
+                match std::fs::canonicalize(&p) {
+                    Ok(seen) => Some(drives::key_seen(&d.root, &d.real, &p, Some(&seen))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => p.symlink_metadata().ok().map(|_| rel.clone()),
+                }
+            })
+            .collect()
+    });
+    let mut missing: Vec<String> = tracked.iter().zip(&keys).filter(|(_, k)| k.is_none()).map(|(rel, _)| rel.clone()).collect();
+    // A drive that went meanwhile has no files at all; that is not "missing".
+    if let (false, Err(why)) = (missing.is_empty(), d.same_as_before()) {
+        return ended(why);
+    }
+    let odd: Vec<(String, String)> = tracked.iter().zip(&keys).filter_map(|(rel, k)| Some((rel.clone(), k.clone()?))).filter(|(rel, k)| rel != k).collect();
+    if relink && !odd.is_empty() {
+        match crate::respell::put_right(&d, &odd) {
+            Ok(()) => {
+                crate::library::reread_catalog(app);
+                tracked = d.db.tracked_rels();
+            }
+            Err(e) => crate::log::line(&format!("CATALOG {} files are spelled differently on the disk, and it stays that way: {e}", odd.len())),
+        }
+    }
+    let missing_before = missing.len();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut scanned_files = 0usize;
+    if !missing.is_empty() && relink {
+        let mut paths: Vec<(PathBuf, i64, u64)> = Vec::new();
+        let last = std::cell::Cell::new(Instant::now());
+        collect_cancellable(&d.real, true, &mut paths, &|n| {
+            if last.get().elapsed().as_millis() >= 400 {
+                last.set(Instant::now());
+                tell(format!("{missing_before} to find; {n} files looked at"));
+            }
+            stop.load(Ordering::SeqCst)
+        });
+        if stop.load(Ordering::SeqCst) {
+            return ended(crate::library::STOPPED.into());
+        }
+        if let Err(why) = d.same_as_before() {
+            return ended(why);
+        }
+        scanned_files = paths.len();
+        // Files that already carry marks are off-limits: adopting one would
+        // overwrite a second photo's marks to "fix" the first.
+        let gone: HashSet<&String> = missing.iter().collect();
+        let owned: HashSet<String> = tracked.iter().filter(|r| !gone.contains(r)).map(|r| r.to_lowercase()).collect();
+        let disk: Vec<(String, Stamp)> = listed(&d.real, paths).into_iter().filter(|f| !owned.contains(&f.0.to_lowercase())).collect();
+        found = match apply(Some(app), &d, &find(&describe(&d.db, &missing), &disk)) {
+            Ok(done) => done,
+            Err(why) => return ended(why),
+        };
+    }
+    job_finished("catalog-scan", &stop);
+    {
+        // What a move or a delete took meanwhile has no marks here any more, and
+        // what came back isn't missing.
+        let _hold = crate::moves::files();
+        d.same_as_before()?;
+        let resolved: HashSet<&String> = found.iter().map(|f| &f.0).collect();
+        missing.retain(|m| !resolved.contains(m) && d.db.marked(m).unwrap_or(true) && d.real.join(m).symlink_metadata().is_err());
+        d.db.set_missing(&missing).map_err(|e| format!("could not record missing files: {e}"))?;
+    }
+    let report = ScanReport {
+        moved: shown_pairs(&d, &found),
+        tracked: tracked.len(),
+        missing: missing_before,
+        relinked: found.len(),
+        still_missing: missing.len(),
+        scanned_files,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    };
+    crate::log::line(&format!(
+        "CATALOG-SCAN tracked={} missing={} relinked={} unresolved={} respelled={} walked={} {}ms",
+        report.tracked,
+        report.missing,
+        report.relinked,
+        report.still_missing,
+        odd.len(),
+        report.scanned_files,
+        report.elapsed_ms
+    ));
+    Ok(report)
+}
+
+/// Somebody pointed at the file (`to`, a key) that `rel` is.
+pub(crate) fn one(app: &AppHandle, d: &Drive, rel: &str, to: &str) -> Result<(), String> {
+    let pair = [(rel.to_string(), to.to_string())];
+    if rel != to && drives::same_letters(rel, to) {
+        crate::respell::put_right(d, &pair)?;
+        crate::library::reread_catalog(app);
+        d.db.clear_missing(&[rel.to_string(), to.to_string()]);
+        return Ok(());
+    }
+    if !apply(Some(app), d, &pair)?.is_empty() {
+        return Ok(());
+    }
+    if d.real.join(rel).symlink_metadata().is_ok() {
+        return Err("The file is back where it was, with its marks.".into());
+    }
+    if d.db.marked(to).map_err(|e| e.to_string())? {
+        return Err("That photo or video has marks of its own, so it isn't the missing one. Nothing was changed.".into());
+    }
+    // Its marks are elsewhere already: nothing is missing here.
+    d.db.clear_missing(&[rel.to_string()]);
+    Ok(())
+}
+
+/// Somebody pointed at the folder that `rel_dir` went to. What was found, and
+/// what still isn't.
+pub(crate) fn folder(app: &AppHandle, d: &Drive, rel_dir: &str, dest: &Path, dest_rel: &str) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    let prefix = rel_dir.trim_end_matches('/');
+    let gone = describe(&d.db, &d.db.missing_under(prefix));
+    let (pairs, mut left) = in_folder(&gone, prefix, dest, dest_rel);
+    let done = apply(Some(app), d, &pairs)?;
+    let resolved: HashSet<&String> = done.iter().map(|p| &p.0).collect();
+    let still: HashSet<String> = d.db.missing_under(prefix).into_iter().collect();
+    left.extend(pairs.iter().map(|p| p.0.clone()).filter(|r| !resolved.contains(r) && still.contains(r)));
+    crate::log::line(&format!("RELINK-FOLDER from={prefix} to={dest_rel} relinked={} unresolved={}", done.len(), left.len()));
+    Ok((done, left))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +495,57 @@ mod tests {
         assert!(c.missing_under("").is_empty());
         drop(c);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn drive(tag: &str) -> (Drive, PathBuf) {
+        let d = std::env::temp_dir().join(format!("foxcull-apply-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("New")).unwrap();
+        let real = std::fs::canonicalize(&d).unwrap();
+        (Drive::for_tests(Catalog::open(&d.join("catalog.sqlite")).unwrap(), &d, &real), d)
+    }
+    fn stars(d: &Drive, rel: &str) -> i64 {
+        d.db.export_entries(&[rel.to_string()]).unwrap()[0].decision.as_ref().map_or(0, |x| x.0)
+    }
+
+    /// Renamed in Explorer and renamed back before the marks were moved: they
+    /// used to be wiped, by a move of the file onto itself.
+    #[test]
+    fn renamed_and_renamed_back() {
+        let (d, dir) = drive("back");
+        std::fs::write(dir.join("New/a.jpg"), b"1").unwrap();
+        d.db.set_rating("New/a.jpg", 5).unwrap();
+        d.db.set_missing(&["New/a.jpg".into()]).unwrap();
+        assert_eq!(apply(None, &d, &pairs(&[("New/a.jpg", "New/a.jpg")])).unwrap().len(), 1);
+        assert_eq!((stars(&d, "New/a.jpg"), d.db.missing_under("").len()), (5, 0));
+        d.db.move_media_entries(&pairs(&[("New/a.jpg", "New/a.jpg")])).unwrap();
+        assert_eq!(stars(&d, "New/a.jpg"), 5);
+        // Found under a new name, and renamed back in the meantime.
+        std::fs::write(dir.join("New/b.jpg"), b"1").unwrap();
+        assert!(apply(None, &d, &pairs(&[("New/a.jpg", "New/b.jpg")])).unwrap().is_empty());
+        assert_eq!((stars(&d, "New/a.jpg"), stars(&d, "New/b.jpg")), (5, 0));
+        drop(d);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Minutes went by since the search: what a move or a rating did meanwhile
+    /// counts.
+    #[test]
+    fn what_happened_since_the_search_counts() {
+        let (d, dir) = drive("since");
+        for f in ["a.jpg", "b.jpg", "c.jpg"] {
+            std::fs::write(dir.join("New").join(f), b"1").unwrap();
+        }
+        // Moved by FoxCull itself: its marks are there already.
+        d.db.set_rating("New/a.jpg", 4).unwrap();
+        // The other one was rated.
+        d.db.set_rating("Old/b.jpg", 5).unwrap();
+        d.db.set_rating("New/b.jpg", 1).unwrap();
+        d.db.set_rating("Old/c.jpg", 3).unwrap();
+        let done = apply(None, &d, &pairs(&[("Old/a.jpg", "New/a.jpg"), ("Old/b.jpg", "New/b.jpg"), ("Old/c.jpg", "New/c.jpg"), ("Old/d.jpg", "New/d.jpg")])).unwrap();
+        assert_eq!(done, pairs(&[("Old/c.jpg", "New/c.jpg")]));
+        assert_eq!((stars(&d, "New/a.jpg"), stars(&d, "New/b.jpg"), stars(&d, "Old/b.jpg"), stars(&d, "New/c.jpg")), (4, 1, 5, 3));
+        drop(d);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

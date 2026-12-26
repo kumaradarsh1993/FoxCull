@@ -205,6 +205,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// Let go of the file: another card is at its path now, and what is written
+    /// next would go there.
+    pub fn let_go(&self) {
+        if let Ok(none) = Self::open_conn(Path::new(":memory:")) {
+            *self.conn.lock() = none;
+        }
+    }
+
     /// Fold the WAL back into the main file so a plain file-copy relocation is
     /// complete (no orphaned `-wal`/`-shm`).
     pub fn checkpoint(&self) {

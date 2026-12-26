@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use tauri::AppHandle;
 
 use crate::away::has_marks;
 use crate::catalog::{Catalog, MediaMeta};
@@ -140,6 +141,23 @@ pub(crate) fn put_right(d: &Drive, pairs: &[(String, String)]) -> Result<(), Str
         crate::faces::cmds::moved(pairs);
     }
     Ok(())
+}
+
+/// A folder is being opened: put right what is astray among its files, so that
+/// its marks show now and not after the next check for missing files.
+pub(crate) fn on_opening(app: &AppHandle, tracked: &[String], listed: &HashSet<&str>) {
+    // Most of what isn't listed is simply missing, or in another folder.
+    let letters: HashSet<String> = listed.iter().map(|l| l.to_lowercase()).collect();
+    if !tracked.iter().any(|t| !listed.contains(t.as_str()) && letters.contains(&t.to_lowercase())) {
+        return;
+    }
+    let Ok(d) = crate::library::drive(app) else { return };
+    let pairs = astray(&d, tracked, listed);
+    match put_right(&d, &pairs) {
+        Ok(()) if pairs.is_empty() => {}
+        Ok(()) => crate::library::reread_catalog(app),
+        Err(e) => crate::log::line(&format!("CATALOG {} files are spelled differently on the disk, and it stays that way: {e}", pairs.len())),
+    }
 }
 
 #[cfg(test)]

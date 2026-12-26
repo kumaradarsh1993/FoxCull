@@ -152,15 +152,7 @@ mod awake {
 
 /// The folder a drive starts at, for "is it still there?".
 fn top_of(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-    match s.as_bytes() {
-        [c, b':', ..] if c.is_ascii_alphabetic() => PathBuf::from(format!("{}:\\", *c as char)),
-        _ => match s.strip_prefix("/Volumes/").and_then(|r| r.split('/').next()) {
-            Some(n) => Path::new("/Volumes").join(n),
-            None => PathBuf::from("/"),
-        },
-    }
+    crate::drives::root_of(&p.to_string_lossy()).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// The number in "There is not enough space on the disk. (os error 112)".

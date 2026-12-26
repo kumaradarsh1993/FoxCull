@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use crate::away::has_marks;
 use crate::catalog::{Catalog, MediaMeta};
@@ -780,12 +780,6 @@ fn settle(d: &Drive, reach: &dyn Fn(&Open) -> Option<Drive>) -> Finished {
         }
     }
     out
-}
-
-/// Marks that a file in the Trash has, for tests and the undo of a delete.
-pub(crate) fn trash_marks(conn: &Connection, stored: &str) -> rusqlite::Result<Option<MediaMeta>> {
-    let json: Option<String> = conn.query_row("SELECT marks FROM trash_marks WHERE stored = ?1", [stored], |r| r.get(0)).optional()?;
-    Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
 }
 
 #[cfg(test)]
