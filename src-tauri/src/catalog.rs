@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::develop::Develop;
@@ -62,6 +62,10 @@ pub struct MediaMeta {
     pub events: Vec<String>,
     /// Which camera took it (`library_db.rs`).
     pub camera: Option<crate::library_db::CameraRow>,
+    /// Taken out of its stack for good.
+    pub apart: bool,
+    /// Events that show this file on their cover, by name.
+    pub covers: Vec<String>,
 }
 
 /// Every photo's Develop settings. One that can't be read (written by a later
@@ -172,7 +176,7 @@ impl Catalog {
     }
 
     /// Keep the copy in memory in step (see `developed.rs`).
-    fn tell_developed(&self, conn: &Connection) {
+    pub(crate) fn tell_developed(&self, conn: &Connection) {
         if self.main.load(Ordering::SeqCst) {
             crate::developed::set_all(develops_in(conn));
         }
@@ -364,6 +368,8 @@ impl Catalog {
             [],
         )?;
         crate::library_db::create_tables(&conn)?;
+        conn.execute_batch(crate::moves::TABLE)?;
+        conn.execute_batch(crate::drives::TABLE)?;
         Ok(conn)
     }
 
@@ -604,30 +610,14 @@ impl Catalog {
     /// Missing rel-paths at or under a prefix ("" = the whole catalog).
     pub fn missing_under(&self, prefix: &str) -> Vec<String> {
         let conn = self.conn.lock();
-        let (sql, like): (&str, String) = if prefix.is_empty() {
-            ("SELECT rel FROM missing ORDER BY rel", String::new())
-        } else {
-            (
-                "SELECT rel FROM missing WHERE rel = ?1 OR rel LIKE ?2 ORDER BY rel",
-                format!("{prefix}/%"),
-            )
+        // Compared, not LIKE: there `_` stands for any letter, so "Trip_1" had
+        // the files of "TripA1" as well. '0' is the character after '/'.
+        let Ok(mut stmt) = conn.prepare("SELECT rel FROM missing WHERE ?1 = '' OR rel = ?1 OR (rel >= ?1 || '/' AND rel < ?1 || '0') ORDER BY rel") else {
+            return Vec::new();
         };
-        let mut stmt = match conn.prepare(sql) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let map = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
-        let rows = if prefix.is_empty() {
-            stmt.query_map([], map)
-        } else {
-            stmt.query_map(params![prefix, like], map)
-        };
-        match rows {
-            Ok(it) => it.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
-        }
+        let rows = stmt.query_map([prefix], |r| r.get::<_, String>(0));
+        rows.map(|it| it.flatten().collect()).unwrap_or_default()
     }
-
 
     // ── per-folder media counts (left-pane badges) ──────────────────────────
 
@@ -1038,42 +1028,60 @@ impl Catalog {
         }
     }
 
-    /// Drop catalog rows for rel-paths that no longer exist (e.g. after a
-    /// successful trash sweep). Best-effort; ignores individual failures.
-    pub fn forget(&self, rels: &[String]) {
+    /// Drop the catalog rows of files that are gone for good. All of them or, when
+    /// that fails, none.
+    pub fn forget(&self, rels: &[String]) -> rusqlite::Result<()> {
         // One write to the disk for all of them. On its own, every row dropped
         // waits for the disk: 300 files took 50 seconds on a hard drive.
-        let mut guard = self.conn.lock();
-        let Ok(conn) = guard.transaction() else { return };
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         for rel in rels {
-            let _ = conn.execute("DELETE FROM decisions WHERE rel = ?1", params![rel]);
-            let _ = conn.execute("DELETE FROM tags WHERE rel = ?1", params![rel]);
-            let _ = conn.execute("DELETE FROM trims WHERE rel = ?1", params![rel]);
-            let _ = conn.execute("DELETE FROM develops WHERE rel = ?1", params![rel]);
-            let _ = conn.execute("DELETE FROM video_segments WHERE rel = ?1", params![rel]);
-            let _ = conn.execute("DELETE FROM captures WHERE rel = ?1", params![rel]);
-            let _ = conn.execute("DELETE FROM event_members WHERE rel = ?1", params![rel]);
-            let _ = conn.execute(
-                "UPDATE events SET cover_rel = NULL WHERE cover_rel = ?1",
-                params![rel],
-            );
-            let _ = conn.execute("DELETE FROM missing WHERE rel = ?1", params![rel]);
-            crate::library_db::forget_caches(&conn, rel);
+            Self::forget_in(&tx, rel)?;
         }
-        if conn.commit().is_ok() {
-            self.tell_developed(&guard);
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(())
+    }
+
+    pub(crate) fn forget_in(conn: &Connection, rel: &str) -> rusqlite::Result<()> {
+        for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "event_members", "missing"] {
+            conn.prepare_cached(&format!("DELETE FROM {table} WHERE rel = ?1"))?.execute([rel])?;
         }
+        conn.execute("UPDATE events SET cover_rel = NULL WHERE cover_rel = ?1", params![rel])?;
+        crate::library_db::forget_caches(conn, rel)
     }
 
     /// Move per-file metadata after the original file is physically moved.
     /// Existing rows at the destination are replaced because the filesystem move
     /// has already uniquified the target path, so any destination row is stale.
+    /// But never by nothing: a file without marks leaves the ones there alone.
     pub fn move_media_entries(&self, pairs: &[(String, String)]) -> rusqlite::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        Self::move_in(&tx, pairs)?;
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(())
+    }
+
+    pub(crate) fn move_in(tx: &Connection, pairs: &[(String, String)]) -> rusqlite::Result<()> {
         {
             let t = now();
             for (from, to) in pairs {
+                crate::moves::cross_out_in(tx, crate::moves::Kind::Move, from)?;
+                if from == to {
+                    // Found where it was. (Clearing the "destination" first used
+                    // to wipe its marks here.)
+                    tx.execute("DELETE FROM missing WHERE rel = ?1", params![from])?;
+                    continue;
+                }
+                if !crate::moves::marked_in(tx, from)? {
+                    tx.execute("DELETE FROM decisions WHERE rel = ?1", params![from])?;
+                    tx.execute("UPDATE OR REPLACE captures SET rel = ?2 WHERE rel = ?1", params![from, to])?;
+                    crate::library_db::move_caches(tx, from, to)?;
+                    tx.execute("DELETE FROM missing WHERE rel = ?1 OR rel = ?2", params![from, to])?;
+                    continue;
+                }
                 tx.execute("DELETE FROM decisions WHERE rel = ?1", params![to])?;
                 tx.execute(
                     "UPDATE decisions SET rel = ?2, updated_at = ?3 WHERE rel = ?1",
@@ -1096,10 +1104,8 @@ impl Catalog {
                 )?;
                 tx.execute("DELETE FROM trims WHERE rel = ?1", params![from])?;
 
-                if from != to {
-                    tx.execute("DELETE FROM develops WHERE rel = ?1", params![to])?;
-                    tx.execute("UPDATE develops SET rel = ?2 WHERE rel = ?1", params![from, to])?;
-                }
+                tx.execute("DELETE FROM develops WHERE rel = ?1", params![to])?;
+                tx.execute("UPDATE develops SET rel = ?2 WHERE rel = ?1", params![from, to])?;
 
                 tx.execute("DELETE FROM video_segments WHERE rel = ?1", params![to])?;
                 tx.execute(
@@ -1116,7 +1122,7 @@ impl Catalog {
                     params![from, to],
                 )?;
                 tx.execute("DELETE FROM captures WHERE rel = ?1", params![from])?;
-                crate::library_db::move_caches(&tx, from, to)?;
+                crate::library_db::move_caches(tx, from, to)?;
 
                 // Event membership travels with the file, and an event whose
                 // cover was this file keeps its cover. Both are why a move made
@@ -1139,64 +1145,60 @@ impl Catalog {
             }
             tx.execute("DELETE FROM dir_counts", [])?;
         }
-        tx.commit()?;
-        self.tell_developed(&conn);
         Ok(())
     }
 
     /// Everything the catalog knows about each rel, for carrying it to another
     /// path or another drive's catalog (`import_entries`). Rels with nothing
-    /// recorded come back with an empty `MediaMeta`.
-    pub fn export_entries(&self, rels: &[String]) -> Vec<MediaMeta> {
-        let conn = self.conn.lock();
+    /// recorded come back with an empty `MediaMeta`. What can't be read is an
+    /// error, never an empty record: that one would be written over the marks.
+    pub fn export_entries(&self, rels: &[String]) -> rusqlite::Result<Vec<MediaMeta>> {
+        Self::export_in(&self.conn.lock(), rels)
+    }
+
+    pub(crate) fn export_in(conn: &Connection, rels: &[String]) -> rusqlite::Result<Vec<MediaMeta>> {
         rels.iter()
             .map(|rel| {
-                let one = |sql: &str| -> Vec<String> {
-                    conn.prepare(sql)
-                        .and_then(|mut st| {
-                            st.query_map(params![rel], |r| r.get::<_, String>(0))
-                                .map(|it| it.filter_map(|x| x.ok()).collect())
-                        })
-                        .unwrap_or_default()
+                let one = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                    conn.prepare_cached(sql)?.query_map(params![rel], |r| r.get::<_, String>(0))?.collect()
                 };
-                MediaMeta {
+                Ok(MediaMeta {
                     decision: conn
                         .query_row(
                             "SELECT rating, label, flag FROM decisions WHERE rel = ?1",
                             params![rel],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
-                        .ok(),
-                    tags: one("SELECT tag FROM tags WHERE rel = ?1"),
+                        .optional()?,
+                    tags: one("SELECT tag FROM tags WHERE rel = ?1")?,
                     trim: conn
                         .query_row("SELECT in_s, out_s FROM trims WHERE rel = ?1", params![rel], |r| {
                             Ok((r.get(0)?, r.get(1)?))
                         })
-                        .ok(),
-                    develop: one("SELECT json FROM develops WHERE rel = ?1").pop(),
+                        .optional()?,
+                    develop: one("SELECT json FROM develops WHERE rel = ?1")?.pop(),
                     segments: conn
-                        .prepare("SELECT idx, in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")
-                        .and_then(|mut st| {
-                            st.query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                                .map(|it| it.filter_map(|x| x.ok()).collect())
-                        })
-                        .unwrap_or_default(),
+                        .prepare_cached("SELECT idx, in_s, out_s FROM video_segments WHERE rel = ?1 ORDER BY idx")?
+                        .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<rusqlite::Result<_>>()?,
                     capture: conn
                         .query_row("SELECT captured, mtime, size FROM captures WHERE rel = ?1", params![rel], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                         })
-                        .ok(),
+                        .optional()?,
                     duration: conn
                         .query_row("SELECT duration, mtime, size FROM durations WHERE rel = ?1", params![rel], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                         })
-                        .ok(),
+                        .optional()?,
                     events: one(
                         "SELECT e.name FROM event_members m JOIN events e ON e.id = m.event_id
                           WHERE m.rel = ?1 ORDER BY e.id",
-                    ),
-                    camera: crate::library_db::camera_of(&conn, rel),
-                }
+                    )?,
+                    camera: crate::library_db::camera_of(conn, rel),
+                    apart: !one("SELECT rel FROM apart WHERE rel = ?1")?.is_empty(),
+                    covers: one("SELECT name FROM events WHERE cover_rel = ?1 ORDER BY id")?,
+                })
             })
             .collect()
     }
@@ -1204,16 +1206,25 @@ impl Catalog {
     /// Write `MediaMeta` under new rels, replacing whatever those rels had. Events
     /// are matched by name (created here if this catalog has no such event), so
     /// a trip's photos moved to another drive stay in their trip.
+    /// A record without marks replaces none: it only brings its caches.
     pub fn import_entries(&self, rows: &[(String, MediaMeta)]) -> rusqlite::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        Self::import_in(&tx, rows)?;
+        tx.commit()?;
+        self.tell_developed(&conn);
+        Ok(())
+    }
+
+    pub(crate) fn import_in(tx: &Connection, rows: &[(String, MediaMeta)]) -> rusqlite::Result<()> {
         {
             let t = now();
             for (rel, m) in rows {
-                for table in ["decisions", "tags", "trims", "develops", "video_segments", "captures", "durations", "event_members", "missing", "cameras"] {
-                    tx.execute(&format!("DELETE FROM {table} WHERE rel = ?1"), params![rel])?;
+                let marks: &[&str] = if crate::away::has_marks(m) { &["decisions", "tags", "trims", "develops", "video_segments", "event_members", "apart"] } else { &[] };
+                for table in marks.iter().chain(&["captures", "durations", "missing", "cameras"]) {
+                    tx.prepare_cached(&format!("DELETE FROM {table} WHERE rel = ?1"))?.execute(params![rel])?;
                 }
-                if let Some((rating, label, flag)) = &m.decision {
+                if let (Some((rating, label, flag)), false) = (&m.decision, marks.is_empty()) {
                     tx.execute(
                         "INSERT INTO decisions(rel, rating, label, flag, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)",
                         params![rel, rating, label, flag, t],
@@ -1247,7 +1258,7 @@ impl Catalog {
                     )?;
                 }
                 if let Some(c) = &m.camera {
-                    crate::library_db::put_camera(&tx, rel, c)?;
+                    crate::library_db::put_camera(tx, rel, c)?;
                 }
                 for name in &m.events {
                     tx.execute(
@@ -1260,18 +1271,23 @@ impl Catalog {
                         params![name, rel],
                     )?;
                 }
+                if m.apart {
+                    tx.execute("INSERT OR IGNORE INTO apart(rel) VALUES(?1)", params![rel])?;
+                }
+                // Its cover, unless the event was given another one meanwhile.
+                for name in &m.covers {
+                    tx.execute("UPDATE events SET cover_rel = ?2 WHERE name = ?1 AND cover_rel IS NULL", params![name, rel])?;
+                }
             }
             tx.execute("DELETE FROM dir_counts", [])?;
         }
-        tx.commit()?;
-        self.tell_developed(&conn);
         Ok(())
     }
 
     /// A copied file inherits its original's marks, tags, trims and events.
     pub fn copy_media_entries(&self, pairs: &[(String, String)]) -> rusqlite::Result<()> {
         let froms: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
-        let metas = self.export_entries(&froms);
+        let metas = self.export_entries(&froms)?;
         let rows: Vec<(String, MediaMeta)> = pairs.iter().map(|(_, to)| to.clone()).zip(metas).collect();
         self.import_entries(&rows)
     }
@@ -1353,7 +1369,8 @@ impl Catalog {
 
     // ── trash (in-app, per-drive recycle) ─────────────────────────────────────
 
-    /// Record many disposed files in one transaction: (stored, orig, name, at).
+    /// Files in the Trash that have no row, as (stored, orig, name, at). One that
+    /// has a row meanwhile keeps it: that one knows where the file came from.
     pub fn add_trash_many(
         &self,
         rows: &[(String, String, String, i64)],
@@ -1362,8 +1379,7 @@ impl Catalog {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO trash(stored, orig, name, deleted_at) VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(stored) DO UPDATE SET orig = ?2, name = ?3, deleted_at = ?4",
+                "INSERT OR IGNORE INTO trash(stored, orig, name, deleted_at) VALUES(?1, ?2, ?3, ?4)",
             )?;
             for (stored, orig, name, at) in rows {
                 stmt.execute(params![stored, orig, name, at])?;
@@ -1374,13 +1390,13 @@ impl Catalog {
 
     /// All trashed files, most recently rejected first.
     pub fn list_trash(&self) -> Vec<TrashRow> {
+        self.trash_rows().unwrap_or_default()
+    }
+
+    /// The same, for what must not take an error for an empty Trash.
+    pub fn trash_rows(&self) -> rusqlite::Result<Vec<TrashRow>> {
         let conn = self.conn.lock();
-        let mut stmt = match conn
-            .prepare("SELECT stored, orig, name, deleted_at FROM trash ORDER BY deleted_at DESC")
-        {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+        let mut stmt = conn.prepare("SELECT stored, orig, name, deleted_at FROM trash ORDER BY deleted_at DESC")?;
         let rows = stmt.query_map([], |r| {
             Ok(TrashRow {
                 stored: r.get(0)?,
@@ -1388,16 +1404,8 @@ impl Catalog {
                 name: r.get(2)?,
                 deleted_at: r.get(3)?,
             })
-        });
-        match rows {
-            Ok(it) => it.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// Forget trash rows (after a successful restore or permanent purge).
-    pub fn remove_trash(&self, stored: &[String]) {
-        self.for_each("DELETE FROM trash WHERE stored = ?1", stored);
+        })?;
+        rows.collect()
     }
 }
 
@@ -1430,11 +1438,11 @@ mod transfer_tests {
         assert!(!all.contains_key("a.NEF") && *all["Trip/a.NEF"] == d);
         // To another drive's catalog, and as a copy.
         let other = Catalog::open(&dir.join("b.sqlite")).unwrap();
-        let rows = c.export_entries(&["Trip/a.NEF".into()]).into_iter().map(|m| ("x/a.NEF".to_string(), m)).collect::<Vec<_>>();
+        let rows = c.export_entries(&["Trip/a.NEF".into()]).unwrap().into_iter().map(|m| ("x/a.NEF".to_string(), m)).collect::<Vec<_>>();
         other.import_entries(&rows).unwrap();
         assert_eq!(*develops_in(&other.conn.lock())["x/a.NEF"], d);
         c.copy_media_entries(&[("b.NEF".into(), "b (2).NEF".into())]).unwrap();
-        c.forget(&["b.NEF".into()]);
+        c.forget(&["b.NEF".into()]).unwrap();
         let all = develops_in(&c.conn.lock());
         assert!(!all.contains_key("b.NEF") && *all["b (2).NEF"] == d);
         c.set_develops(&[("b (2).NEF".into(), None)]).unwrap();
@@ -1459,7 +1467,7 @@ mod transfer_tests {
         let ev = a.create_event("USA trip").unwrap();
         a.add_to_event(ev, std::slice::from_ref(&rel)).unwrap();
 
-        let metas = a.export_entries(std::slice::from_ref(&rel));
+        let metas = a.export_entries(std::slice::from_ref(&rel)).unwrap();
         assert_eq!(metas.len(), 1);
         let m = &metas[0];
         assert_eq!(m.decision, Some((4, Some("green".into()), Some("pick".into()))));
@@ -1472,12 +1480,12 @@ mod transfer_tests {
 
         let to = "Merged/DJI_0001.MP4".to_string();
         b.import_entries(&[(to.clone(), m.clone())]).unwrap();
-        assert_eq!(b.export_entries(std::slice::from_ref(&to)), metas);
+        assert_eq!(b.export_entries(std::slice::from_ref(&to)).unwrap(), metas);
         assert_eq!(b.list_events().iter().map(|e| e.name.clone()).collect::<Vec<_>>(), vec!["USA trip".to_string()]);
 
         // Copy within one catalog: both rels carry the record.
         a.copy_media_entries(&[(rel.clone(), "Copy/DJI_0001.MP4".into())]).unwrap();
-        assert_eq!(a.export_entries(&["Copy/DJI_0001.MP4".into()]), metas);
+        assert_eq!(a.export_entries(&["Copy/DJI_0001.MP4".into()]).unwrap(), metas);
 
         // The library's per-clip ranges: segments win over a trim; a trim
         // alone is one range; the prefix keeps other folders out.
@@ -1493,7 +1501,7 @@ mod transfer_tests {
         assert!(a.ranges_under("").contains_key("Other/D.MP4"));
 
         // Nothing recorded → an empty record, which imports as nothing.
-        assert_eq!(a.export_entries(&["nope.jpg".into()]), vec![MediaMeta::default()]);
+        assert_eq!(a.export_entries(&["nope.jpg".into()]).unwrap(), vec![MediaMeta::default()]);
         drop((a, b));
         let _ = std::fs::remove_dir_all(da);
         let _ = std::fs::remove_dir_all(db);

@@ -59,15 +59,16 @@ pub struct Home {
     pub differ: usize,
 }
 
-fn has_marks(m: &MediaMeta) -> bool {
+pub(crate) fn has_marks(m: &MediaMeta) -> bool {
     m.decision.as_ref().is_some_and(|d| d.0 != 0 || d.1.is_some() || d.2.is_some())
         || !(m.tags.is_empty() && m.segments.is_empty() && m.events.is_empty())
         || m.trim.is_some()
         || m.develop.is_some()
+        || m.apart
 }
 
 fn same_marks(a: &MediaMeta, b: &MediaMeta) -> bool {
-    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.events.clone());
+    let of = |m: &MediaMeta| (m.decision.clone(), m.tags.clone(), m.trim, m.develop.clone(), m.segments.clone(), m.events.clone(), m.apart);
     of(a) == of(b)
 }
 
@@ -84,16 +85,16 @@ pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<H
         return Ok(home);
     }
     let stamps = from.stamps();
-    let (mine, theirs) = (from.export_entries(&rels), to.export_entries(&rels));
+    let marks = |c: &Catalog| c.export_entries(&rels).map_err(|e| e.to_string());
+    let (mine, theirs) = (marks(&from)?, marks(to)?);
     let (mut rows, mut done) = (Vec::new(), Vec::new());
-    for ((rel, m), t) in rels.into_iter().zip(mine).zip(theirs) {
+    for ((rel, m), t) in rels.iter().cloned().zip(mine).zip(theirs) {
         let (at, size) = file_stamp(&root.join(&rel));
         if (at, size) == (0, 0) {
             continue; // not on this drive
         }
         let sure = match stamps.get(&rel) {
-            // Cards keep the time in steps of two seconds.
-            Some((was, len)) if *len != size || (was - at).abs() > 2 => continue, // another file of that name
+            Some(was) if !crate::relink::same_file(*was, (at, size)) => continue, // another file of that name
             seen => seen.is_some(),
         };
         if has_marks(&t) {
@@ -113,7 +114,7 @@ pub fn bring_home(kept: &Path, root: &Path, to: &Catalog, all: bool) -> Result<H
         let before = kept.with_file_name(format!("kept-{}.sqlite", now()));
         copy_to_look(kept, &before).map_err(|e| e.to_string())?;
         to.import_entries(&rows).map_err(|e| e.to_string())?;
-        from.forget(&done);
+        from.forget(&done).map_err(|e| e.to_string())?;
         home.came = rows.len();
     }
     Ok(home)
@@ -213,6 +214,13 @@ pub fn catalog_trouble(state: State<'_, AppState>, catalog: State<'_, Catalog>, 
             crate::log::line(&format!("CATALOG couldn't be opened again: {e}"));
         }
     }
+    said(&root, &error)
+}
+
+/// What SQLite said about a catalog on the drive at `root`, as the end of a
+/// sentence: "Drive E: is full".
+pub(crate) fn said(root: &Path, error: &str) -> String {
+    let (name, why) = (drive_name(root), reason(error));
     match why.strip_prefix("it ") {
         Some(rest) => format!("{name} {rest}"),
         None => why.replacen("its catalog", &format!("the catalog on {}", name.replacen("Drive ", "drive ", 1)), 1),
@@ -229,7 +237,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
         std::fs::create_dir_all(&t).unwrap();
         let (own, look) = (t.join("catalog.sqlite"), t.join(LOOKING));
-        let stars = |c: &Catalog| c.export_entries(&["a.jpg".to_string()])[0].decision.clone().map_or(0, |d| d.0);
+        let stars = |c: &Catalog| c.export_entries(&["a.jpg".to_string()]).unwrap()[0].decision.clone().map_or(0, |d| d.0);
         // Still open: the rating is in the `-wal` file only.
         let live = Catalog::open(&own).unwrap();
         live.set_rating("a.jpg", 3).unwrap();
@@ -275,7 +283,7 @@ mod tests {
         file("other.jpg", b"another photo of that name");
         own.set_rating("both.jpg", 2).unwrap();
 
-        let stars = |c: &Catalog, n: &str| c.export_entries(&[n.to_string()])[0].decision.clone().map_or(0, |d| d.0);
+        let stars = |c: &Catalog, n: &str| c.export_entries(&[n.to_string()]).unwrap()[0].decision.clone().map_or(0, |d| d.0);
         assert_eq!(bring_home(&kept, &drive, &own, false).unwrap(), Home { came: 1, unsure: 1, differ: 1 });
         assert_eq!((stars(&own, "same.jpg"), stars(&own, "other.jpg"), stars(&own, "unknown.jpg"), stars(&own, "both.jpg")), (5, 0, 0, 2));
         // Taken off again on the drive, it doesn't come back.

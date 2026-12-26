@@ -129,7 +129,7 @@ pub(crate) struct Open {
 pub(crate) type Trashed = (String, String, String, i64);
 
 /// Does the catalog have marks for this file?
-fn marked_in(conn: &Connection, rel: &str) -> rusqlite::Result<bool> {
+pub(crate) fn marked_in(conn: &Connection, rel: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM decisions WHERE rel = ?1 AND (rating <> 0 OR label IS NOT NULL OR flag IS NOT NULL))
              OR EXISTS(SELECT 1 FROM tags WHERE rel = ?1) OR EXISTS(SELECT 1 FROM trims WHERE rel = ?1)
