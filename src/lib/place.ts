@@ -124,13 +124,21 @@ export class Place<T extends Has> {
   /** Where the culling was when a review of the rejects or picks began. */
   private before: { was: readonly T[]; at: number } | null = null;
   private reviewing = false;
+  /** The tiles that showed as selected, by the file that stood for them: not always
+   *  the one that was clicked, a stack's cover changes with its marks. */
+  private lit: string[] = [];
 
   constructor(private files: Files<T>) {}
 
-  /** Something was chosen in `view`, the list as it is now. */
-  chose(view: readonly T[]) {
-    this.was = view;
+  /** `c` was chosen in `view`, the list as it is now. */
+  chose(c: Choice, view: readonly T[]) {
     this.chosen = true;
+    this.keep(c, view);
+  }
+  private keep(c: Choice, view: readonly T[]): Choice {
+    this.was = view;
+    this.lit = c.picked.size > 1 ? view.filter((t) => isPicked(t, c.picked, this.files)).map((t) => t.path) : [];
+    return c;
   }
 
   /** The list on screen is `now`. `reviewing`: only rejects or picks. The answer's
@@ -140,8 +148,7 @@ export class Place<T extends Has> {
     if (reviewing && !this.reviewing) this.before = { was, at: c.at };
     this.reviewing = reviewing;
     if (!now.length || now === was) return { choice: c, show: false }; // nothing to be on: the old place is still good
-    const choice = this.chosen || c.picked.size > 1 ? this.go(c, now) : only(now, c.at);
-    this.was = now;
+    const choice = this.keep(this.chosen || c.picked.size > 1 ? this.go(c, now) : only(now, c.at), now);
     if (!reviewing) this.before = null;
     // Not when only the order changed: capture times come in while you are looking
     // somewhere else.
@@ -153,9 +160,8 @@ export class Place<T extends Has> {
    *  this one, in another folder. */
   opened(c: Choice, now: readonly T[], o: { again: boolean; path?: string | null; index?: number; reviewing: boolean }): Choice {
     const asked = o.path ? now.findIndex((t) => t.path === o.path || this.files(t).some((f) => f.path === o.path)) : -1;
-    const choice = o.again ? this.go(c, now, asked) : only(now, asked >= 0 ? asked : (o.index ?? 0));
+    const choice = this.keep(o.again ? this.go(c, now, asked) : only(now, asked >= 0 ? asked : (o.index ?? 0)), now);
     this.chosen = asked >= 0 || (o.again && this.chosen);
-    this.was = now;
     this.reviewing = o.reviewing;
     if (!o.again || !o.reviewing) this.before = null;
     return choice;
@@ -175,7 +181,7 @@ export class Place<T extends Has> {
       return index.get(path) ?? -1;
     };
     if (c.picked.size > 1) {
-      const picked = new Set([...c.picked].filter((p) => tileOf(p) >= 0));
+      const picked = new Set([...c.picked, ...this.lit].filter((p) => tileOf(p) >= 0));
       if (picked.size) {
         const tiles = new Set([...picked].map(tileOf));
         let at = follow(this.was, c.at, (p) => (tiles.has(tileOf(p)) ? tileOf(p) : -1));

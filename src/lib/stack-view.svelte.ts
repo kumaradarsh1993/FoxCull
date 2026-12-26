@@ -222,7 +222,6 @@ class StackView {
 
   // ── the rest of a burst; taken apart for good ─────────────────────────────
 
-  /** The shown files to reject when `path` is the one to keep. */
   /** The same for an export: each photo once, not its RAW and its JPEG. */
   once(files: readonly MediaItem[]): MediaItem[] {
     const all = new Set(files.map((i) => i.path));
@@ -231,6 +230,7 @@ class StackView {
     return files.filter((i) => !out.has(i.path));
   }
 
+  /** The shown files to reject when `path` is the one to keep. */
   rest(path: string): MediaItem[] {
     const s = this.byPath.get(path);
     if (!s) return [];

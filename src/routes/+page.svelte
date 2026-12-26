@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api } from "$lib/api";
   import { cast, type CastDevice, type CastStatus } from "$lib/cast";
@@ -44,7 +44,7 @@
   import PeopleList from "$lib/components/people/PeopleList.svelte";
   import PeopleFilters from "$lib/components/people/PeopleFilters.svelte";
   import PeoplePage from "$lib/components/people/PeoplePage.svelte";
-  import { follow } from "$lib/place";
+  import { aimedAt, isPicked, only, Place, reach, section, these, toggle, type Choice } from "$lib/place";
   import { glide } from "$lib/glide";
   import { partlyRejected, stacks, type Shown, type StackTile } from "$lib/stack-view.svelte";
   import { sum, tallies } from "$lib/tally.svelte";
@@ -60,7 +60,7 @@
   import DevelopMenu from "$lib/components/develop/DevelopMenu.svelte";
   import ExportSheet from "$lib/components/develop/ExportSheet.svelte";
   import { photoExport, type Outcome } from "$lib/photo-export.svelte";
-  import { saves, type Mark, type Marked } from "$lib/saves.svelte";
+  import { saves, type Mark, type Marked, type Shown as Change } from "$lib/saves.svelte";
   import StatusLine from "$lib/components/StatusLine.svelte";
   import { closeLater } from "$lib/close-later.svelte";
   import { driveWatch } from "$lib/drive-watch.svelte";
@@ -96,8 +96,9 @@
   /** Why the folder couldn't be opened, until it can. */
   let openFailed = $state<string | null>(null);
 
+  // Where you are and what is selected (place.ts). Only `setChoice` writes these.
   let activeIndex = $state(0);
-  let selected = $state<Set<string>>(new Set());
+  let selected = $state.raw<ReadonlySet<string>>(new Set());
   let selectionAnchor = $state<string | null>(null);
   let draggingPaths = $state<string[]>([]);
   let cutPaths = $state<string[]>([]);
@@ -869,18 +870,18 @@
   let grouped = $derived((settings.s.groupBy !== "none" || settings.s.subgroupBy !== "none") && viewMode === "grid" && !inTrashFolder);
 
   let active = $derived(view.length ? view[Math.min(activeIndex, view.length - 1)] : null);
-  /** Selected, itself or as the folded stack it stands for: a stack's cover can
-   *  change under a selection. */
-  const chosen = (it: MediaItem) => {
-    if (selected.has(it.path)) return true;
-    const s = selected.size ? stacks.of(it.path) : undefined;
-    return !!s && stacks.folded(s) && s.items.some((i) => selected.has(i.path));
-  };
+  /** Selected, itself or as the folded stack it stands for. */
+  const chosen = (it: MediaItem) => isPicked(it, selected, stacks.filesOf);
   /** The files every action means: marks, tags, events, moving, deleting, Edit,
-   *  exporting. A folded stack is all its files (`stacks.expand`). */
+   *  exporting. What shows as selected right now (place.ts), and a folded stack is
+   *  all its files (`stacks.expand`). None while another folder is being opened: the
+   *  list is still the old one then, and the catalog already the new one's. */
   let actionTargets = $derived.by(() => {
-    if (selected.size > 1) return stacks.expand(items.filter((i) => selected.has(i.path)));
-    return active ? stacks.expand([active]) : [];
+    if (loading) return [];
+    const tiles = aimedAt(view, { at: activeIndex, picked: selected, anchor: null }, stacks.filesOf);
+    if (tiles.length < 2) return stacks.expand(tiles);
+    const on = new Set(tiles.map((i) => i.path));
+    return stacks.expand(items.filter((i) => on.has(i.path)));
   });
   let allTargetsRejected = $derived(actionTargets.length > 0 && actionTargets.every((i) => i.flag === "reject"));
   // "?" entries are excluded from the counts that drive the delete sweep — a
@@ -907,45 +908,32 @@
     if (settings.ready) untrack(() => settings.useScreen(key, width));
   });
 
-  // ── keep your place (place.ts) ──────────────────────────────────────────
-  // The list changes under the active photo: it stays the active one, or the
-  // next that is left. `follows` = somebody chose it; in a folder just opened
-  // the top stays the top while capture times come in and sort it again.
-  let spot = { view: [] as MediaItem[], index: 0, follows: false, flags: "all" as FlagFilter };
-  /** Where the culling was when a review of the rejects or picks began. */
-  let beforeReview: { view: MediaItem[]; index: number } | null = null;
+  // ── your place, and what is selected (place.ts) ─────────────────────────
+  // The list changes under you: you stay on your photo, or on the next that is
+  // left, and what leaves the list is no longer selected.
+  const place = new Place<MediaItem>(stacks.filesOf);
+  const choice = (): Choice => ({ at: activeIndex, picked: selected, anchor: selectionAnchor });
+  function setChoice(c: Choice) {
+    // A menu says how many files it is about.
+    if (menu && c.picked.size < selected.size) menu = null;
+    activeIndex = c.at;
+    selected = c.picked;
+    selectionAnchor = c.anchor;
+  }
+  /** Every click and key that chooses something ends here. */
+  function choose(c: Choice) {
+    setChoice(c);
+    place.chose(c, view);
+    rememberActive();
+  }
   $effect.pre(() => {
     const now = view;
-    const at = activeIndex;
-    const flags = flagFilter;
+    const reviewing = flagFilter !== "all";
     untrack(() => {
-      const was = spot.view;
-      if (flags !== "all" && spot.flags === "all") beforeReview = { view: was, index: spot.index };
-      spot.flags = flags;
-      if (!now.length) return; // nothing to be on; the old place is still good
-      if (at !== spot.index) spot.follows = true;
-      else if (now !== was && spot.follows) {
-        let to = displayIndexForPath(was[at]?.path);
-        if (to < 0) to = follow(was, at, now);
-        if (to < 0 && beforeReview) to = follow(beforeReview.view, beforeReview.index, now);
-        if (to >= 0) {
-          activeIndex = to;
-          if (selected.size <= 1) {
-            selected = new Set([now[to].path]);
-            selectionAnchor = now[to].path;
-          }
-          // Not when only the order changed: capture times come in while you
-          // are looking somewhere else.
-          if (now.length !== was.length) requestAnimationFrame(scrollActive);
-        }
-      }
-      if (flags === "all") beforeReview = null;
-      spot.view = now;
-      spot.index = activeIndex;
+      const { choice: c, show } = place.changed(choice(), now, reviewing);
+      setChoice(c);
+      if (show) requestAnimationFrame(scrollActive);
     });
-  });
-  $effect(() => {
-    if (activeIndex > view.length - 1) activeIndex = Math.max(0, view.length - 1);
   });
 
   onMount(() => people.start());
@@ -989,12 +977,13 @@
     };
     activity.addActions((j) => (j.id === "edit-export" ? [{ label: "Show Edit window", run: () => void api.openToolWindow("edit") }] : []));
     activity.addActions((j) => (j.id === "reel-export" ? [{ label: "Show Reel window", run: () => void api.openToolWindow("reel") }] : []));
-    // A merge, export or saved frame landed: show it if it's in this folder.
+    // A merge, export or saved frame landed: it joins the list if it's in this
+    // folder. Whoever is culling meanwhile stays where they are.
     void api
       .onMediaOutput((path) => {
         if (!currentDir) return;
         const dir = parentOf(path);
-        if (shownIn(openDirs, dir, settings.s.includeSub)) void refreshAfterMediaOutput(path);
+        if (shownIn(openDirs, dir, settings.s.includeSub)) void refreshAfterMediaOutput();
         else countsGen++;
       })
       .catch(() => {});
@@ -1173,6 +1162,29 @@
    *  the backend abandons the superseded walk, and this guard makes sure a late
    *  reply from it can never overwrite the folder they actually landed on. */
   let openGen = 0;
+  /** The folders the list on screen was read from, and a photo asked for by a read
+   *  that hasn't come back yet. */
+  let listed: string[] = [];
+  let askedFor: { of: string; path: string } | null = null;
+  /** Drives are changed one after the other: of two folders clicked quickly, the
+   *  first one's catalog could be opened last, under the second one's photos. */
+  let driveTurn: Promise<unknown> = Promise.resolve();
+  function toDrive(root: string, wanted: () => boolean): Promise<boolean> {
+    const mine = driveTurn.then(async () => {
+      if (!wanted()) return false;
+      if (libInfo && !samePath(root, libInfo.root)) {
+        // What was just changed belongs to the drive being left.
+        develop.save();
+        await tick();
+        await saves.settled();
+        if (!wanted()) return false;
+      }
+      libInfo = await api.setLibraryRoot(root);
+      return wanted();
+    });
+    driveTurn = mine.catch(() => {});
+    return mine;
+  }
   async function openFolder(
     dir: string,
     opts: { selectPath?: string | null; selectIndex?: number; dirs?: string[] } = {},
@@ -1180,65 +1192,69 @@
     const gen = ++openGen;
     // Asking for the open folder again reads all the open ones again.
     const dirs = opts.dirs ?? (several && currentDir && samePath(dir, currentDir) ? openDirs : [dir]);
-    const same = dirs.join("\n") === openKey; // a re-read: after a delete, a refresh, a catalog check
+    // The list on screen again: after a job, a delete, a refresh, a catalog check. It
+    // stays, with your place and what is selected, until the new one is there.
+    const key = dirs.join("\n");
+    const same = key === listed.join("\n");
     // A folder added to the open ones: what's known about the others still holds.
-    const keep = same || dirs.some((d) => openDirs.some((o) => samePath(o, d)));
+    const keep = same || dirs.some((d) => listed.some((o) => samePath(o, d)));
+    const here = active?.path;
+    if (opts.selectPath && !(same && opts.selectPath === here)) askedFor = { of: key, path: opts.selectPath };
+    else if (askedFor?.of !== key) askedFor = null;
     if (!keep) durations = {};
     if (!libInfo || dir.replace(/[\\/]+$/, "").toLowerCase() !== libInfo.recycle.replace(/[\\/]+$/, "").toLowerCase()) trashReturn = null;
     durationsDir = null;
     currentDir = dir;
     openDirs = dirs;
     resumeDir = null;
-    loading = true;
-    if (!same) resetThumbs(); // on a re-read the queue is still about what's on screen
-    selected = new Set();
-    selectionAnchor = null;
+    if (!same) {
+      loading = true;
+      menu = null; // it is about the photos that are going
+      resetThumbs(); // on a re-read the queue is still about what's on screen
+    }
     capturesDir = null; // look again: files may have come or gone
-    let wasView = view;
-    let wasIndex = activeIndex;
+    const marked = same ? saves.hear() : null;
     try {
-      const root = rootForDir(dir);
-      if (libInfo && !samePath(root, libInfo.root)) await saves.settled(); // they belong to the drive being left
-      libInfo = await api.setLibraryRoot(root);
+      if (!(await toDrive(rootForDir(dir), () => gen === openGen))) return;
       openFailed = null;
-      const found = await api.listFolderMedia(dir, settings.s.includeSub, several ? dirs.filter((d) => d !== dir) : undefined);
+      const [found, takesFiles] = await Promise.all([
+        api.listFolderMedia(dir, settings.s.includeSub, several ? dirs.filter((d) => d !== dir) : undefined),
+        api.folderWritable(dir).catch(() => false),
+      ]);
       if (gen !== openGen) return; // superseded — the newer open owns the view
+      if (marked) bringUpToDate(found, marked.news);
       // With the new list, not before it: clearing the dates first sorted the
       // folder being left all over again. A re-read (after a delete) keeps them,
       // or everything would fall back to file dates until they came in again.
       if (!keep) captureMap = {};
-      wasView = view;
-      wasIndex = activeIndex;
       items = found;
+      listed = dirs;
+      writable = takesFiles;
       stacks.open(found, keep);
       void origins.open(scopeDir, found, keep);
       void people.open(dirs, found, keep);
       folderRefreshKey++;
-      writable = await api.folderWritable(dir);
     } catch (e) {
       if (gen !== openGen) return;
       items = [];
+      listed = [];
       folderRefreshKey++;
       openFailed = String(e);
       console.error(e);
+    } finally {
+      marked?.stop();
     }
-    if (gen !== openGen) return;
-    // Land on the requested photo (restore on launch); after a re-read on the
-    // photo you were on, or the next one left; else at the given number or the top.
-    const asked = displayIndexForPath(opts.selectPath);
-    let idx = asked;
-    if (idx < 0 && same && opts.selectIndex != null) idx = follow(wasView, wasIndex, view);
-    if (idx < 0) idx = Math.max(0, Math.min(opts.selectIndex ?? 0, view.length - 1));
-    activeIndex = idx;
-    if (view.length) spot = { view, index: idx, follows: asked >= 0 || (same && spot.follows), flags: flagFilter };
-    if (view.length) {
-      selected = new Set([view[idx].path]);
-      selectionAnchor = view[idx].path;
-    }
+    // Land on the requested photo (restore on launch); after a re-read on the photo
+    // you were on, or the next one left, with what is still there of a selection;
+    // else at the given number or the top. (No `await` since the list came: a key
+    // pressed in between would have gone to whatever photo had that number.)
+    setChoice(place.opened(choice(), view, { again: same, path: askedFor?.path, index: opts.selectIndex, reviewing: flagFilter !== "all" }));
+    askedFor = null;
     loading = false;
     settings.set({ lastDir: dir, lastDirs: several ? [...dirs] : [] });
-    // Let the grid mount, then bring the restored/next photo into view.
-    setTimeout(scrollActive, 80);
+    // Let the grid mount, then bring the restored/next photo into view. Not after a
+    // re-read that left you where you were: you may be looking somewhere else.
+    if (!same || active?.path !== here) setTimeout(scrollActive, 80);
     // Warm thumbnails in the order they're shown (top-down), but only after the
     // visible cells have had a head start — the on-screen lazy loads grab the
     // disk first, then the warmer trickles the rest in. Guard against a folder
@@ -1260,6 +1276,24 @@
     void fetchDurations();
     shapesFor = ""; // a re-read may have brought new files
     void fetchShapes();
+  }
+
+  /** What was marked while the folder was being read is newer than what was read.
+   *  The photo you are on stays the same object, or the player would open it anew. */
+  function bringUpToDate(found: MediaItem[], news: Change[]) {
+    const byPath = new Map(news.map((s) => [s.path, null as MediaItem | null]));
+    let here = -1;
+    found.forEach((f, i) => {
+      if (byPath.has(f.path)) byPath.set(f.path, f);
+      if (f.path === active?.path) here = i;
+    });
+    for (const { path, field, value } of news) {
+      const f = byPath.get(path);
+      if (!f || field === "develop" || field === "cover") continue;
+      Object.assign(f, { [field === "segments" ? "ranges" : field]: value });
+    }
+    const [now, was] = [found[here], active];
+    if (now && was && now.mtime === was.mtime && now.size === was.size && !now.missing && !was.missing) found[here] = Object.assign(was, now);
   }
 
   /** The folder Shift+click counts from. */
@@ -1382,18 +1416,7 @@
     return c;
   };
   function selectSection(start: number, n: number, on: boolean) {
-    const next = selected.size < 2 ? new Set<string>() : new Set(selected);
-    const tiles = view.slice(start, start + n);
-    for (const it of on ? tiles : stacks.expand(tiles)) {
-      if (on) next.add(it.path);
-      else next.delete(it.path);
-    }
-    if (on && view[start]) {
-      activeIndex = start;
-      selectionAnchor = view[start].path;
-    } else if (!next.size && active) next.add(active.path);
-    selected = next;
-    rememberActive();
+    choose(section(view, choice(), start, n, on, stacks.filesOf));
   }
 
   /** 83.4 → "1:23"; 3723 → "1:02:03". */
@@ -1411,7 +1434,7 @@
    *  spreadsheet's status bar, so a batch of Osmo clips can be sized up before
    *  merging or moving it. */
   let selectionSummary = $derived.by(() => {
-    if (selected.size < 2) return null;
+    if (selected.size < 2 || !actionTargets.length) return null;
     let videos = 0;
     let secs = 0;
     let unknown = 0;
@@ -1798,7 +1821,8 @@
     return [view[i + dir], view[i + 2 * dir], view[i - dir]].filter((it) => isPhoto(it) && !it.missing).map((it) => ({ item: it, develop: develop.saved.get(it.path) ?? null }));
   });
   $effect.pre(() => {
-    const it = develop.open && !inTrashFolder ? active : null;
+    // (Not while another folder opens: its catalog may be open already.)
+    const it = develop.open && !inTrashFolder && !loading ? active : null;
     const i = activeIndex;
     untrack(() => {
       developTurn = i - developAt;
@@ -1900,6 +1924,7 @@
   }
 
   function pathsForDrag(item: MediaItem): string[] {
+    if (loading) return []; // these photos are going
     // Never hand a "?" entry to a move — there is no file to move, and the
     // catalog row it stands for is resolved by relinking, not by dragging.
     if (selected.size > 1 && chosen(item))
@@ -2070,10 +2095,11 @@
       if (r.moved && !copy) cutPaths = cutPaths.filter((p) => !r.files.some((f) => samePath(f.from, p)));
       countsGen++;
       if (currentDir && r.moved) {
-        const firstMoved = r.files[0]?.to ?? null;
-        const canSeeMoved = !!firstMoved && shownIn(openDirs, dest, settings.s.includeSub);
+        // Your photo is where you are, also under its new path. (It used to go to
+        // the first one moved, whatever you were on by then.)
+        const mine = r.files.find((m) => active && plain(m.from) === plain(active.path));
         await openFolder(currentDir, {
-          selectPath: canSeeMoved ? firstMoved : null,
+          selectPath: mine && shownIn(openDirs, dest, settings.s.includeSub) ? mine.to : null,
           selectIndex: activeIndex,
         });
       }
@@ -2153,7 +2179,7 @@
     const s = inStack(it);
     if (!it || !s) return showUndoToast("This one isn't in a stack");
     if (stacks.folded(s) && !s.burst) return showUndoToast("Open the stack first (O), then choose the file to keep");
-    if (noMarks()) return;
+    if (loading || noMarks()) return;
     const rest = new Set(stacks.rest(it.path));
     const mine = s.items.filter((i) => !rest.has(i) && i.flag === "reject"); // it was out, now it is the one
     const before = snapMarks([...new Set([it, ...rest, ...mine])]); // with the kept one, so undo stays on it
@@ -2201,37 +2227,9 @@
     saveTimer = setTimeout(() => settings.set({ lastActivePath: a.path }), 400);
   }
 
-  function clampViewIndex(i: number) {
-    return Math.max(0, Math.min(i, view.length - 1));
-  }
-
-  function anchorIndexForSelection() {
-    const idx = displayIndexForPath(selectionAnchor);
-    return idx >= 0 ? idx : activeIndex;
-  }
-
   function setActiveTo(i: number, opts: { extend?: boolean } = {}) {
-    if (!view.length) {
-      activeIndex = 0;
-      selected = new Set();
-      selectionAnchor = null;
-      return;
-    }
-    const nextIndex = clampViewIndex(i);
-    const anchorIndex = opts.extend ? anchorIndexForSelection() : nextIndex;
-    activeIndex = nextIndex;
-    const a = view[activeIndex];
-    if (opts.extend) {
-      const lo = Math.min(anchorIndex, nextIndex);
-      const hi = Math.max(anchorIndex, nextIndex);
-      selected = new Set(view.slice(lo, hi + 1).map((item) => item.path));
-      selectionAnchor = view[anchorIndex]?.path ?? a?.path ?? null;
-    } else {
-      selected = a ? new Set([a.path]) : new Set();
-      selectionAnchor = a?.path ?? null;
-    }
+    choose(opts.extend ? reach(view, choice(), i, stacks.filesOf) : only(view, i));
     scrollActive();
-    rememberActive();
   }
 
   function move(delta: number, opts: { extend?: boolean } = {}) {
@@ -2380,7 +2378,7 @@
    *  a filesystem move, so unlike a mark it asks first, and it is deliberately
    *  NOT redoable: "redo" on a delete would silently re-trash files while the
    *  user is stepping back through history. */
-  type DeleteEntry = { kind: "delete"; label: string; stored: string[]; run: number };
+  type DeleteEntry = { kind: "delete"; label: string; stored: string[]; run: number; root: string };
   type DevelopEntry = { kind: "develop" } & DevelopUndo;
   type UndoEntry = MarkEntry | DeleteEntry | DevelopEntry;
   const UNDO_CAP = 100;
@@ -2494,7 +2492,7 @@
   let deleting: { run: number; stop: boolean; ended: Promise<TrashOutcome | null> } | null = null;
   let deleteRuns = 0;
   function commitDeleteUndo(run: number, n: number) {
-    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "delete", label: `Delete ${n} file${n === 1 ? "" : "s"}`, stored: [], run }];
+    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), { kind: "delete", label: `Delete ${n} file${n === 1 ? "" : "s"}`, stored: [], run, root: libInfo?.root ?? "" }];
     redoStack = [];
   }
   async function undoRunningDelete(d: NonNullable<typeof deleting>) {
@@ -2583,7 +2581,6 @@
       const i = view.findIndex((x) => stacks.expand([x]).some((f) => byPath.has(f.path)));
       if (i >= 0) {
         setActiveTo(i);
-        spot = { view, index: i, follows: true, flags: flagFilter }; // chosen in the new list, which the photo may just have joined
         requestAnimationFrame(scrollActive);
       }
     }
@@ -2591,6 +2588,19 @@
   }
   const saidOf = (what: string, label: string, r: { done: number; away: string | null }) =>
     r.done ? `${what}: ${label}${r.away ? `, in ${basename(r.away)}` : ""}` : `${label}: the file isn't here any more`;
+  /** A step on another drive than the open one waits there: each drive has its own
+   *  catalog and its own Trash, and this one's would be written to. */
+  function elsewhere(e: UndoEntry): boolean {
+    if (loading) {
+      showUndoToast("One moment, the folder is still opening");
+      return true;
+    }
+    const file = e.kind === "develop" ? Object.keys(e.before)[0] : e.kind === "marks" ? e.before[0]?.path : undefined;
+    const root = e.kind === "delete" ? e.root : file ? rootForDir(parentOf(file)) : "";
+    if (!root || samePath(root, libInfo?.root ?? "")) return false;
+    showUndoToast(`${e.label}: that is on ${driveLabelOf(root)}. Open a folder there first`);
+    return true;
+  }
   async function undoLast() {
     develop.save(); // a slider moved a moment ago is the last thing done
     const e = undoStack.at(-1);
@@ -2598,6 +2608,7 @@
       showUndoToast("Nothing to undo");
       return;
     }
+    if (elsewhere(e)) return;
     if (e.kind === "delete" && deleting?.run === e.run) return undoRunningDelete(deleting);
     if (e.kind === "marks" && noMarks()) return;
     if (e.kind === "delete") {
@@ -2638,7 +2649,7 @@
       showUndoToast("Nothing to redo");
       return;
     }
-    if (e.kind === "marks" && noMarks()) return;
+    if (elsewhere(e) || (e.kind === "marks" && noMarks())) return;
     redoStack = redoStack.slice(0, -1);
     if (e.kind === "delete") return; // never re-delete from history (see DeleteEntry)
     undoStack = [...undoStack, e];
@@ -2691,8 +2702,7 @@
     void save("flag", ts, before, (all) => (all.length === 1 ? api.setFlag(all[0], next) : api.setFlagMany(all, next)));
     commitUndo(next === null ? `Un${f}` : f === "reject" ? "Reject" : "Pick", before);
   }
-  function unset() {
-    const ts = targets();
+  function unset(ts = targets()) {
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) {
@@ -2706,8 +2716,7 @@
     commitUndo("Clear marks", before);
   }
 
-  function clearRatings() {
-    const ts = targets();
+  function clearRatings(ts = targets()) {
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.rating = 0;
@@ -2715,8 +2724,7 @@
     commitUndo("Clear stars", before);
   }
 
-  function clearLabels() {
-    const ts = targets();
+  function clearLabels(ts = targets()) {
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.label = null;
@@ -2724,8 +2732,7 @@
     commitUndo("Clear labels", before);
   }
 
-  function clearFlags() {
-    const ts = targets();
+  function clearFlags(ts = targets()) {
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     for (const it of ts) it.flag = null;
@@ -2733,8 +2740,7 @@
     commitUndo("Clear flags", before);
   }
 
-  async function clearTagsOnTargets() {
-    const ts = targets();
+  async function clearTagsOnTargets(ts = targets()) {
     if (!ts.length || noMarks()) return;
     const before = snapMarks(ts);
     const tags = [...new Set(ts.flatMap((i) => i.tags))];
@@ -2747,14 +2753,14 @@
   }
 
   async function clearAllMarks() {
-    unset();
-    await clearTagsOnTargets();
+    const ts = targets();
+    unset(ts);
+    await clearTagsOnTargets(ts);
   }
 
   const snapEvents = (ts: MediaItem[]) => ts.map((i) => ({ path: i.path, events: [...i.events] }));
   /** Remove every event membership from the selection (part of Clear metadata). */
-  async function clearEventsOnTargets() {
-    const ts = targets();
+  async function clearEventsOnTargets(ts = targets()) {
     if (!ts.length || noMarks()) return;
     const names = [...new Set(ts.flatMap((i) => i.events))];
     if (!names.length) return;
@@ -2800,13 +2806,16 @@
     const what = clearDialog;
     if (!what || clearBusy) return;
     clearBusy = true;
+    // The same photos for all of it: with a filter for stars on, they are gone from
+    // the list after the first step, and the next one would go to other photos.
+    const ts = targets();
     try {
       // Marks first (they share one undo snapshot), then the many-to-many tables.
-      if (what.stars) clearRatings();
-      if (what.colors) clearLabels();
-      if (what.flags) clearFlags();
-      if (what.tags) await clearTagsOnTargets();
-      if (what.events) await clearEventsOnTargets();
+      if (what.stars) clearRatings(ts);
+      if (what.colors) clearLabels(ts);
+      if (what.flags) clearFlags(ts);
+      if (what.tags) await clearTagsOnTargets(ts);
+      if (what.events) await clearEventsOnTargets(ts);
     } finally {
       clearBusy = false;
       clearDialog = null;
@@ -2867,8 +2876,7 @@
     }
   }
 
-  async function addTargetsToEvent(id: number, name: string) {
-    const ts = targets();
+  async function addTargetsToEvent(id: number, name: string, ts = targets()) {
     if (!ts.length || noMarks()) return;
     const before = snapEvents(ts);
     for (const it of ts) if (!it.events.includes(name)) it.events = [...it.events, name];
@@ -2897,7 +2905,8 @@
       onconfirm: async (name) => {
         try {
           const id = await api.createEvent(name);
-          await addTargetsToEvent(id, name);
+          // The ones that were counted, as they are in the list now.
+          await addTargetsToEvent(id, name, [...itemsByPath(ts.map((i) => i.path)).values()]);
           // Make the result visible immediately. Creating an event and seeing
           // nothing change is the whole failure this replaces, so if the current
           // sort can't draw a banner, move to the one that can.
@@ -2915,7 +2924,7 @@
 
   /** Make the active item the face of one of its events. */
   async function setEventCoverFromActive(ev: EventInfo) {
-    if (!active) return;
+    if (!active || loading) return;
     const path = active.path;
     await saves.put("cover", [`event ${ev.id}`], [path], [ev.cover_rel], async () => {
       await api.setEventCover(ev.id, path);
@@ -3182,8 +3191,7 @@
   }
 
   function selectAllFiltered() {
-    selected = new Set(view.map((i) => i.path));
-    selectionAnchor = view[activeIndex]?.path ?? view[0]?.path ?? null;
+    choose(these(view, choice(), view.map((i) => i.path), stacks.filesOf));
   }
   function rejectSelected() {
     const sel = targets();
@@ -3202,24 +3210,13 @@
       // Add a range to what's already selected (Finder / Explorer behaviour):
       // select a range, Cmd-click some out, then Cmd+Shift-click another range
       // in, without losing the first. The anchor stays put.
-      const a = anchorIndexForSelection();
-      const next = new Set(selected);
-      for (const x of view.slice(Math.min(a, i), Math.max(a, i) + 1)) next.add(x.path);
-      selected = next;
-      activeIndex = i;
+      choose(reach(view, choice(), i, stacks.filesOf, true));
       scrollActive();
-      rememberActive();
     } else if (e.shiftKey) {
       setActiveTo(i, { extend: true });
     } else if (e.ctrlKey || e.metaKey) {
-      const next = new Set(selected);
-      if (chosen(it)) for (const x of stacks.expand([it])) next.delete(x.path);
-      else next.add(it.path);
-      selected = next;
-      activeIndex = i;
-      selectionAnchor = it.path;
-      scrollActive();
-      rememberActive();
+      choose(toggle(view, choice(), i, stacks.filesOf));
+      if (activeIndex === i) scrollActive(); // clicked out: you may be on one far away
     } else {
       setActiveTo(i);
     }
@@ -3262,20 +3259,14 @@
           ? [{
               label: `Select all ${missingInView} missing items here`,
               icon: "▦",
-              action: () => {
-                const ms = view.filter((i) => i.missing);
-                selected = new Set(ms.map((i) => i.path));
-                selectionAnchor = ms[0]?.path ?? null;
-              },
+              action: () => choose(these(view, choice(), view.filter((i) => i.missing).map((i) => i.path), stacks.filesOf)),
             }]
           : []),
         ...(gone.length < ts.length
           ? [{
               label: `Select only the ${ts.length - gone.length} that exist`,
               icon: "▣",
-              action: () => {
-                selected = new Set(ts.filter((i) => !i.missing).map((i) => i.path));
-              },
+              action: () => choose(these(view, choice(), ts.filter((i) => !i.missing).map((i) => i.path), stacks.filesOf)),
             }]
           : []),
         {
@@ -3465,7 +3456,7 @@
     e.preventDefault();
     // Focus the right-clicked item unless it's already in a multi-selection.
     if (!(selected.size > 1 && chosen(ctx))) setActiveTo(i);
-    else activeIndex = i;
+    else choose({ ...choice(), at: i });
     menu = { x: e.clientX, y: e.clientY, entries: mediaMenuEntries(ctx, targets()) };
   }
 
@@ -3582,7 +3573,7 @@
 
   // ── long-press delete (no modal, no toast) ──────────────────────────────
   function startHold() {
-    if (rejectedCount === 0 || !writable) return;
+    if (rejectedCount === 0 || !writable || loading) return;
     const t0 = performance.now();
     const tick = () => {
       holdMs = performance.now() - t0;
@@ -3604,7 +3595,7 @@
     // It used to ask the catalog, which answers for the whole drive, so rejects
     // left in other folders went along unseen.
     const paths = items.filter((i) => i.flag === "reject" && !i.missing).map((i) => i.path);
-    if (!paths.length || deleting) return;
+    if (!paths.length || deleting || loading) return;
     const run = ++deleteRuns;
     let over: (r: TrashOutcome | null) => void = () => {};
     const mine = (deleting = { run, stop: false, ended: new Promise<TrashOutcome | null>((r) => (over = r)) });
@@ -4108,10 +4099,7 @@
       else if (dimLevel > 0) dimLevel = 0;
       else if (viewMode === "loupe") setView("grid");
       else if (inTrashFolder && selected.size <= 1) void leaveTrash();
-      else {
-        selected = active ? new Set([active.path]) : new Set();
-        selectionAnchor = active?.path ?? null;
-      }
+      else choose(only(view, activeIndex));
       return;
     }
     if (k === "s" && !e.ctrlKey && !e.metaKey && !e.altKey) { if (!e.repeat) void toggleSecondScreen(); e.preventDefault(); return; }
@@ -4124,10 +4112,14 @@
     if (inTrashFolder) {
       // Rating, labels and pick/reject mean nothing for a deleted file; the
       // Trash has its own two verbs.
+      if (e.repeat) return; // as below
       if (k === "r" && !e.metaKey && !e.ctrlKey && !e.altKey) { void restoreSelected(trashTargets()); e.preventDefault(); return; }
       if (e.key === "Delete" || e.key === "Backspace") { purgeSelected(trashTargets()); e.preventDefault(); return; }
       return;
     }
+    // From here on marks. A key that is held marks once: with "Undecided" on, every
+    // repeat went to the next photo, which nobody had seen yet.
+    if (e.repeat) return;
     if (e.key >= "1" && e.key <= "5") { rate(Number(e.key)); return; }
     if (e.key === "`") { rate(0); return; }
     if (e.key in LABEL_BY_DIGIT) { label(LABEL_BY_DIGIT[e.key]); return; }
