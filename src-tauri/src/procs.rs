@@ -449,21 +449,22 @@ pub fn kill_all_and_clean() {
     }
     // Files that are getting their place and their marks right now get both.
     crate::moves::last_one();
-    // Give the kernel a moment to close the files before deleting them.
-    if !entries.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    for p in entries.into_iter().filter_map(|e| e.partial) {
-        let _ = std::fs::remove_file(&p);
-        if !p.exists() {
-            journal::remove(&p);
-        }
-    }
+    // The system closes the files of a killed program in its own time, on a busy
+    // disk longer than a moment: tried again until they go, all of them within
+    // 1.5 s. What still stays is in the journal, and the next start removes it.
+    let till = std::time::Instant::now() + std::time::Duration::from_millis(1500);
     let scratch: Vec<PathBuf> = SCRATCH.lock().drain().collect();
-    for p in scratch {
-        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-        if !p.exists() {
-            journal::remove(&p);
+    for p in entries.into_iter().filter_map(|e| e.partial).chain(scratch) {
+        loop {
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            if !p.exists() {
+                journal::remove(&p);
+                break;
+            }
+            if std::time::Instant::now() >= till {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 }
