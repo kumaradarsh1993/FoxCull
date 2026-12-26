@@ -1,34 +1,37 @@
 <!-- NO VERSION HEADING IN THIS FILE. release.yml pastes it verbatim into the
      release body; the GitHub release title is the version source. -->
 
-## Nothing hangs or fails quietly any more
+## A new Edit, and marks and files you can rely on
 
-**A job that is stuck says so.** After 2 minutes without progress you see "No progress for 2 minutes", with Stop and Try
-again. Before, the bar just stayed there with a made-up time left.
+**Edit has free tracks.** Put a clip anywhere, on as many picture and sound tracks as you like. While you drag, you see where
+it lands and what it would cover. Hold Ctrl and the other clips make room instead. Pull a cut clip out again to its full
+length. Take the sound without the picture with Alt+click. Drop videos, photos and songs in from Explorer. The keys are
+Premiere's: V, C, S, Q, W, J K L, I, O. Films from before open as they were, and the old file is kept.
+**Edit is new and still being tested.** It only reads your videos and never changes a star, a reject or an original.
 
-**Stop works on everything long:** exports, merges, moves, deleting, restoring, subclips, thumbnails, opening a large
-folder. It ends cleanly and leaves no half files. Most of them can be paused too.
+**Skim, grab and export clips.** N runs through a video at 2, 5 or 10 times the speed and goes on with the next one. M grabs
+4 seconds around what you see. Each part can have its own stars. Ctrl+Shift+E turns the parts into small files, as filmed,
+vertical, 4:5 or square, in a folder called FoxCull Clips.
 
-**A problem stays in the list until you've read it.** It says what happened and what to do, with Try again where that helps.
+**A mark goes to the photo you're looking at.** Holding X marks one photo, not a row. Photos that a filter hides don't get
+marks. Nothing can be marked while a folder is still loading. A selection stays when a job ends in the background.
 
-**Closing FoxCull while it works:** choose "Finish first, then close". It goes on in the taskbar and closes itself.
+**Exports keep your edits,** also when you open another drive meanwhile, and two exports can run side by side. HEIC photos are
+no longer blown up at full size. "Location off" now removes every place in the file, also in motion photos.
 
-**A full or missing drive gives one clear sentence,** not an error for every file. A line says when the open drive is gone.
+**Files and their stars travel together.** If a move is interrupted, FoxCull finishes it the next time the drive is there. A
+file never replaces another one. Another card in the same slot is recognised. Undo works between two drives.
 
-**Crops, edits, in and out points and stacks** are now protected the way stars are: if one can't be saved, FoxCull tries again
-and then tells you.
+**Delete rejected takes photos only.** Rejected videos have a button of their own, with their number and size.
 
-**Marks from a locked memory card** are kept on your computer. They go to the card by themselves once it can be written to. If
-FoxCull isn't sure the files are the same ones, it asks.
+**"Stop and close" closes FoxCull.** Before, only the question went away. Installing an update asks first if something is
+still running.
 
-**Fewer messages.** The ones that told you what you had just seen are gone, and the rest use plainer words.
-
-**People:** the time left is realistic now. With thousands of short videos it was far too hopeful.
-
-**Not tried yet:** a real card pulled out or filled up in the middle of a job, and macOS.
+**Not tried yet:** a real card or USB drive pulled out in the middle of a move, and macOS.
 
 ## New since nightly 30
 
+- **Nothing hangs quietly:** a stuck job says so, and Stop works on everything long.
 - **People:** find photos and videos by who is in them. Settings → People.
 - **Stars and rejects that can't be saved say so,** and Ctrl+Z during a delete stops the delete.
 - **Crop, turn and straighten** in the Develop panel (Shift+C), and quick browsing of RAWs with the panel open.

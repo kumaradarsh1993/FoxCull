@@ -1,5 +1,18 @@
 # Agent Handover: FoxCull
 
+## 2026-12-26 — free tracks, moments, the right photo, safe files
+
+Nightly .38 joins four branches. What changed and what was tested: `docs/changes/2026-12-25-free-tracks.md`,
+`2026-12-25-skim-grab-export.md`, `2026-12-26-right-photo.md`, `2026-12-26-safe-files.md`. How it must stay:
+`docs/design/edit-tracks.md`, `docs/design/safe-files.md`.
+**One place writes the selection:** `setChoice` with `src/lib/place.ts`. **A job works on `library::drive()`,** never on the
+drive that is open. **Files move only through `moves.rs`,** which keeps a journal on both drives.
+**Edit's full test round is still open** (ten tasks, ten times, both screen sizes, on the joined build). Not tried: a real drive
+pulled out, macOS.
+**Next, each on its own branch:** `wip/music` (cut to music), `wip/keys` (cheat sheet, changeable keys, window bar),
+`wip/people-fixes` (names given by hand are never lost: before anybody loads an index), `wip/raw-merge-fixes` (RAW, Merge, Reel,
+casting, updater).
+
 ## 2026-12-25 (night) — the job centre
 
 Nightly .37. How it works: `docs/design/activity.md`. What changed and what was tested: `docs/changes/2026-12-25-job-centre.md`.
