@@ -17,6 +17,8 @@ could lose its stars, give them to another photo, or replace a file. The rules a
 | A folder renamed from `trip` to `Trip` lost its marks until the next check | They show at once; a copy of the catalog is kept first |
 | While another program held the catalog, every star or pick stopped the window for up to five seconds | It waits beside it |
 | A mark for a photo on another drive than the open one was saved where nobody looks for it | It is refused, and the bar about unsaved marks says so |
+| A file that FoxCull itself was reading (player, thumbnail) couldn't be deleted for a moment, and moving it on the same drive copied it instead, for minutes with a long video | It waits up to three seconds for such a file, and never copies on the same drive |
+| Saving a mark while files were moving could fail at once with "database is locked" | One waits for the other |
 | "Files couldn't be restored" | It says why, for example that another program has the file open |
 | Opening a drive and reconnecting a folder ran on the thread that draws the window, so a slow drive could hold it up | They run beside it |
 
@@ -47,4 +49,27 @@ New tables: `moving`, `about`. Older versions ignore both.
   opened. Such a command is `(async)`: opening a drive can take seconds, and the window's thread mustn't wait for it.
 - **`std::fs::rename` replaces on both systems.** `place::rename_new` doesn't.
 - **An `Err` for a whole batch means that nothing was moved.** What goes wrong with one file is that file's error.
+- **Every connection to a catalog is opened in `Catalog::open_conn`**, where changes are set to wait for their turn at
+  the start (`TransactionBehavior::Immediate`). One that begins by reading is refused at once when another connection
+  has written meanwhile, whatever the timeout.
 - `serde(default)` on every new field of `MediaMeta`: it is stored in the Trash and in the journal.
+
+## Together with the right photo and Moments
+
+- `move_media_files` sorts videos before their clips, and a batch gets the pairs of the batches before it, so that a
+  clip still knows its video after a move to another drive, whatever batch the two were in.
+- `procs::kill_all_and_clean` waits for the batch at hand first (`moves::last_one`) and then clears half-made files.
+  It is called twice while closing; the lock is kept from the first call on, so the second doesn't wait again.
+
+## What isn't proven in the app
+
+- A full drive, and FAT and macOS (other streams, tags, renaming without replacing): unit tests only; those for macOS
+  run in CI.
+- A real network drive: only the paths (`drives::root_of`) are tested. Marks of files that an earlier version put on
+  one are in the catalog of `C:` and stay there.
+- Two real cards: tested with two folders that take turns on one letter, and with made-up volume numbers.
+
+## Seen, not changed
+
+`exports.rs` `finish()` ends in `std::fs::rename`: a file that gets the name of a film while the film is being made
+is replaced. (`photo_export.rs` picks its name right before the rename.)
