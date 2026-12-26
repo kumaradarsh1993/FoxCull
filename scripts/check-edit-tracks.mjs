@@ -47,7 +47,7 @@ const take = () => {
     sound: path === "d.mp4" ? null : { id: M.newId(), ...all, volume: 1, fadeIn: 0, fadeOut: 0 },
   };
 };
-const song = (start) => ({ id: M.newId(), path: "s.mp3", name: "s", start, inS: 0, outS: 180, duration: 180, volume: 1, fadeIn: 0, fadeOut: 1 });
+const song = (start) => ({ id: M.newId(), path: "s.mp3", name: "s", start, inS: 0, outS: 180, duration: 180, volume: 1, fadeIn: pick([0, 0, 1, 4]), fadeOut: pick([1, 1, 0, 5]) });
 
 /** The slow way: which file, and which moment of it, is on screen at `t`. */
 function seen(e, t) {
@@ -71,6 +71,58 @@ function moments(...edits) {
   const all = [...new Set(edits.flatMap((e) => M.everything(e).flatMap((f) => [f.item.start, M.endOf(f.item)])))].sort((a, b) => a - b);
   const out = [];
   for (let i = 0; i + 1 < all.length; i++) if (all[i + 1] - all[i] > 1e-3) out.push(all[i] + (all[i + 1] - all[i]) * rnd(0.05, 0.95));
+  return out;
+}
+const inOrder = (x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : Math.abs(x[1] - y[1]) > 2e-3 ? x[1] - y[1] : x[2] - y[2]);
+/** How loud every sound is at `t` with its fades, the slow way: a fade is at most
+ *  half of what one hears without a break. */
+function loudAt(e, t, until = M.filmLength(e)) {
+  const out = [];
+  for (const tr of e.audio) {
+    if (tr.off) continue;
+    const runs = [];
+    for (const s of tr.items) {
+      const volume = s.volume * (tr.gain ?? 1);
+      const end = Math.min(until, M.endOf(s));
+      if (volume < 0.001 || end - s.start < 0.01) { runs.push(null); continue; }
+      const r = runs.at(-1);
+      if (r && r.path === s.path && r.volume === volume && !r.fo && !s.fadeIn && near(r.b, s.start, 1e-5) && near(r.off, s.start - s.inS, 1e-5)) Object.assign(r, { b: end, fo: s.fadeOut });
+      else runs.push({ path: s.path, volume, a: s.start, b: end, off: s.start - s.inS, fi: s.fadeIn, fo: s.fadeOut });
+    }
+    for (const r of runs.filter(Boolean)) {
+      if (t < r.a || t >= r.b) continue;
+      const half = (r.b - r.a) / 2;
+      const ramp = (d, left) => (Math.min(d, half) > 0.01 ? Math.min(1, left / Math.min(d, half)) : 1);
+      out.push([r.path, t - r.off, r.volume * ramp(r.fi, t - r.a) * ramp(r.fo, r.b - t)]);
+    }
+  }
+  return out.sort(inOrder);
+}
+/** The same from `voices()`, as the window plays it and as the export's filter
+ *  does (build_sound_filter in commands.rs, in the same words). */
+const played = (e, t) => M.voices(e).filter((v) => t >= v.at && t < v.at + v.outS - v.inS).map((v) => [v.path, v.inS + t - v.at, M.gainOf(v, t)]).sort(inOrder);
+function exported(e, t) {
+  return M.voices(e)
+    .filter((v) => t >= v.at && t < v.at + v.outS - v.inS)
+    .map((v) => {
+      const len = v.outS - v.inS;
+      const x = t - v.at;
+      const [done, d] = v.fadeIn - v.faded > 0.006 ? [v.faded / v.fadeIn, v.fadeIn - v.faded] : [0, 0.006];
+      const [from, o] = v.fadeOut > len ? [len / v.fadeOut, len] : [1, Math.max(0.006, v.fadeOut)];
+      return [v.path, v.inS + x, v.volume * Math.min(1, done + ((1 - done) * x) / d) * (x < len - o ? from : (from * (len - x)) / o)];
+    })
+    .sort(inOrder);
+}
+const sameLoud = (a, b) => a.length === b.length && a.every((x, i) => x[0] === b[i][0] && near(x[1], b[i][1], 2e-3) && near(x[2], b[i][2], 4e-3));
+/** The film's footage without the black, a cut nobody used not counted. */
+function footage(e) {
+  const out = [];
+  for (const p of M.pictures(e)) {
+    if (!p.clip) continue;
+    const last = out.at(-1);
+    if (last && last[0] === p.clip.path && near(last[2], p.inS, 1e-4)) last[2] = p.outS;
+    else out.push([p.clip.path, p.inS, p.outS]);
+  }
   return out;
 }
 const items = (e) => new Map(M.everything(e).map((f) => [f.item.id, f]));
@@ -122,6 +174,11 @@ function check(e, least = M.MIN_S) {
     for (const m of moments(e)) {
       const h = window_.filter((v) => m >= v.at && m < v.at + v.outS - v.inS).map((v) => [v.path, v.inS + m - v.at, v.volume]);
       if (Math.abs(m - film) > 0.02 && !sameHeard(h, heardAt(e, m))) fail("the window plays something else", e, { m, film, want: heardAt(e, m), h });
+      // Fades: the slow way, the window and the export agree (not within a few ms of an end).
+      if (m > film - 0.02 || M.voices(e).some((v) => Math.min(Math.abs(m - v.at), Math.abs(m - v.at - v.outS + v.inS)) < 0.012)) continue;
+      const loud = loudAt(e, m);
+      if (!sameLoud(loud, played(e, m))) fail("the window fades differently", e, { m, want: loud, got: played(e, m) });
+      if (!sameLoud(loud, exported(e, m))) fail("the export fades differently", e, { m, want: loud, got: exported(e, m) });
     }
   const end = M.atTheEnd(e);
   if (end.t && M.seenAt({ ...e, video: e.video.map((t, i) => (i === end.track ? { ...t, items: [...t.items, { ...t.items.at(-1), id: "new", start: end.t, inS: 0, outS: 1 }] } : t)) }, end.t + 0.5)?.id !== "new") fail("clips added at the end can't be seen", e, end);
@@ -149,6 +206,19 @@ const shared = (e) => { const n = new Map(); for (const c of M.clipsOf(e)) if (c
 /** Did a sound that comes before its picture lose what fell before the film? */
 const early = (e, r) => M.soundsOf(e).some((s) => { const now = items(r.edit).get(s.id)?.item; return s.link && (!now || (now.start === 0 && now.inS > s.inS)); });
 
+/** What is exported from `a` to `b` is as loud as the window plays it there. A song
+ *  that goes on past `b` fades out at it, as it does at the end of a film. */
+function sameAsWindow(e, part, a, b) {
+  if (b - a < M.MIN_S) return;
+  const edges = M.voices(e).flatMap((v) => [v.at, v.at + v.outS - v.inS]);
+  const tail = Math.max(0.02, ...M.voices(e).filter((v) => v.at < b && v.at + v.outS - v.inS > b + 1e-6).map((v) => v.fadeOut + 0.01));
+  for (const m of moments(part).flatMap((m) => [m, m * 0.3, Math.min(0.3, m)])) {
+    if (m > b - a - tail || m < 0.007 || edges.some((x) => Math.abs(x - m - a) < 0.012)) continue;
+    const [want, got] = [played(e, m + a), exported(part, m)];
+    if (!sameLoud(want, got)) fail("the export is louder or quieter than the window", part, { m, a, b, want, got, voices: M.voices(part), whole: M.voices(e) });
+  }
+}
+
 let steps = 0;
 const sessions = Number(process.argv[2]) || 2000;
 const did = {};
@@ -164,7 +234,7 @@ for (let s = 0; s < sessions; s++) {
     const one = all.length ? pick(all) : null;
     const some = M.withLinked(e, [...all.filter(() => Math.random() < 0.2).map((f) => f.item.id), ...(one ? [one.item.id] : [])]);
     const group = one ? M.withLinked(e, [one.item.id]) : new Set();
-    const op = pick(["put", "put", "put", "song", "move", "move", "move", "moveOne", "aside", "asideIn", "trim", "trim", "trim", "slip", "cut", "cut", "keycut", "qw", "remove", "close", "gap", "gaps", "black", "unlink", "link", "step", "bring", "paste", "dup", "track", "patch", "short", "marks"]);
+    const op = pick(["put", "put", "put", "song", "move", "move", "move", "moveOne", "aside", "asideIn", "trim", "trim", "trim", "slip", "cut", "cut", "keycut", "qw", "remove", "close", "gap", "gaps", "black", "unlink", "link", "step", "bring", "paste", "dup", "track", "patch", "short", "marks", "share"]);
     trail.push(op);
     did[op] = (did[op] ?? 0) + 1;
     let next = e;
@@ -195,6 +265,8 @@ for (let s = 0; s < sessions; s++) {
           for (let i = 0; i < e.video.length; i++) {
             const was = trackAt(e, "video", i, m);
             const c = e.video[i].items.find((x) => m >= x.start && m < M.endOf(x));
+            // One sound under it and the clip that is cut there: both are cut, or one would lose it.
+            if (c?.link && e.video[track]?.items.some((x) => x !== c && x.link === c.link && x.start < at && M.endOf(x) > at)) continue;
             // Later moves on; what lay across the place on another track stays whole.
             const moved = c && (c.start >= at - 1e-6 || (i === track && m >= at));
             if (c && !sameSeen(was, trackAt(next, "video", i, moved ? m + len : m)) && Math.abs(m - at) > 0.05) fail("making room moved something wrongly", next, { m, i, track, at, len });
@@ -337,6 +409,12 @@ for (let s = 0; s < sessions; s++) {
     } else if (op === "black") {
       const r = M.closeBlack(e);
       next = r.edit;
+      // The part he marked is the same footage as before, only without the black.
+      if (!r.stayed.length && !shared(e) && (e.markIn != null || e.markOut != null)) {
+        const [was, now] = [footage(M.markedPart(e)), footage(M.markedPart(next))];
+        const span = Math.min(e.markOut ?? 1e9, M.filmLength(e)) - (e.markIn ?? M.filmStart(e));
+        if (span > 0.2 && was.reduce((n, x) => n + x[2] - x[1], 0) > 0.05 && (was.length !== now.length || was.some((x, i) => x[0] !== now[i][0] || !near(x[1], now[i][1], 0.05) || !near(x[2], now[i][2], 0.05)))) fail("closing the gaps changed which footage the marks are round", next, { was, now, marks: [e.markIn, e.markOut, next.markIn, next.markOut] });
+      }
       if (!r.stayed.length && M.blackIn(next).length && !e.video.some((t) => t.off)) fail("black is left", next, M.blackIn(next));
       if (M.everything(next).length !== all.length && !early(e, r) && !shared(e)) fail("closing the black lost something", next);
       sameStep(e, next, "closing the black made a sound slip");
@@ -357,24 +435,65 @@ for (let s = 0; s < sessions; s++) {
     else if (op === "paste" || op === "dup") {
       if (one) {
         const p = M.copyOf(pick(line.slice(-5)), some) ?? M.copyOf(e, some);
-        const r = op === "dup" ? M.duplicate(e, group) : M.pasteInto(e, p, rnd(0, film), { video: int(3), audio: int(3) }, Math.random() < 0.5);
+        const [at, to, aside] = [rnd(0, film), { video: int(3), audio: int(3) }, Math.random() < 0.5];
+        const r = op === "dup" ? M.duplicate(e, group) : M.pasteInto(e, p, at, to, aside);
         next = r.edit;
+        if (op === "paste" && !aside) {
+          // Whatever it cuts away was announced, on every track it lands on.
+          const said = M.covered(e, M.pastePuts(e, p, at, to)).reduce((n, g) => n + g.b - g.a, 0);
+          const sum = (x, ids) => M.everything(x).reduce((n, f) => n + (ids && ids.has(f.item.id) ? 0 : f.item.outS - f.item.inS), 0);
+          const lost = sum(e) - sum(next, new Set(r.ids));
+          if (lost > 0.081 * 6 + said) fail("a paste covered more than it said", next, { lost, said });
+        }
         const now = items(next);
         if (r.ids.some((id) => !now.has(id))) fail("pasted and not there", next, r.ids);
         if (op === "dup" && r.ids.length !== group.size) fail("not everything was duplicated", next);
         sameStep(e, next, "pasting made a sound slip");
       }
+    } else if (op === "share" && M.clipsOf(e).length) {
+      // One sound under two pictures: only the picture is cut, and one half goes a track up.
+      const c = pick(M.clipsOf(e));
+      const two = M.cutAt(e, Math.round((c.start + (c.outS - c.inS) * rnd(0.2, 0.8)) * 60) / 60, new Set([c.id]));
+      const half = pick(M.clipsOf(two).filter((x) => x.link && x.link === c.link));
+      next = half && Math.random() < 0.7 ? M.move(two, new Set([half.id]), { dt: 0, tracks: 1, held: half.id }) : two;
+      if (half) for (const m of moments(e)) if (!sameHeard(heardAt(e, m), heardAt(next, m))) fail("lifting half a picture changed the sound", next, { m });
     } else if (op === "track") {
       const x = pick([...e.video, ...e.audio]);
-      next = pick([() => M.addTrack(e, pick(["video", "audio"])), () => M.patchTrack(e, x.id, { off: !x.off }), () => M.patchTrack(e, x.id, { gain: pick([0.5, 1]) }), () => M.dropTrack(e, x.id), () => M.dropEmptyTracks(e)])();
+      next = pick([() => M.addTrack(e, pick(["video", "audio"])), () => M.patchTrack(e, x.id, { off: !x.off }), () => M.patchTrack(e, x.id, { gain: pick([0.5, 1]) }), () => M.dropEmptyTracks(e)])();
+      if (Math.random() < 0.4) {
+        const v = pick(e.video);
+        next = M.dropTrack(e, v.id);
+        if (next !== e) {
+          // Only what was on it goes, and the sound only it had.
+          const now = items(next);
+          for (const t of e.video)
+            if (t !== v) for (const c of t.items) if (JSON.stringify([c.start, c.inS, c.outS]) !== JSON.stringify([now.get(c.id)?.item.start, now.get(c.id)?.item.inS, now.get(c.id)?.item.outS])) fail("a clip of another track went with it", next, c);
+          for (const m of moments(e)) {
+            const stays = e.audio.flatMap((t) => (t.off ? [] : t.items.filter((s) => s.volume * (t.gain ?? 1) > 0.001 && m >= s.start && m < M.endOf(s) && (!s.link || !v.items.some((c) => c.link === s.link) || e.video.some((o) => o !== v && o.items.some((c) => c.link === s.link && m >= c.start && m < M.endOf(c))))).map((s) => `${s.path} ${(s.inS + m - s.start).toFixed(2)}`)));
+            const got = heardAt(next, m).map((h) => `${h[0]} ${h[1].toFixed(2)}`);
+            if (stays.some((x) => !got.some((g) => g.split(" ")[0] === x.split(" ")[0] && near(+g.split(" ")[1], +x.split(" ")[1], 0.011)))) fail("a sound another picture has went with the track", next, { m, stays, got });
+          }
+        }
+      }
       if (!next.video.length || !next.audio.length) fail("no track left", next);
-    } else if (op === "patch") next = M.patchSound(M.patch(e, Math.random() < 0.5 ? "all" : some, { cropX: Math.random() }), some, { volume: pick([0, 0.5, 1]), fadeOut: pick([0, 1]) });
-    else if (op === "short" && Math.random() < 0.2) next = M.setDuration(e, "b.mp4", 36.5);
+    } else if (op === "patch") next = M.patchSound(M.patch(e, Math.random() < 0.5 ? "all" : some, { cropX: Math.random() }), some, { volume: pick([0, 0.5, 1]), fadeIn: pick([0, 0, 0.5, 3]), fadeOut: pick([0, 0, 1, 6]) });
+    else if (op === "short" && Math.random() < 0.4) {
+      const [path, d] = pick([["b.mp4", 36.5], ["a.mp4", 30.08], ["c.mp4", 18.99]]);
+      next = M.setDuration(e, path, d);
+      // The file is a few frames shorter than it said: that must not leave a flash of black.
+      if (M.blackIn(next).length > M.blackIn(e).length) fail("a shorter file left black between two clips", next, { was: M.blackIn(e), now: M.blackIn(next) });
+      for (let i = 0; i < e.video.length; i++) {
+        const joints = (x) => x.video[i].items.filter((c, k, all) => k && near(c.start, M.endOf(all[k - 1]), 1e-5)).length;
+        if (joints(next) < joints(e)) fail("two clips that touched don't any more", next, { track: i });
+      }
+      sameStep(e, next, "a shorter file made a sound slip");
+    }
     else if (op === "marks") {
       next = M.setMark(M.setMark(e, "in", rnd(0, film)), "out", rnd(0, film));
       const part = M.markedPart(next);
       check(part, 0.001);
       const a = next.markIn ?? M.filmStart(next);
+      if (part.part) sameAsWindow(next, part, part.part.a, part.part.b);
       for (const m of moments(part)) if (m < M.filmLength(part) && !sameSeen(seen(part, m), seen(next, m + a)) && Math.min(next.markOut ?? 1e9, M.filmLength(next)) - a >= M.MIN_S) fail("the marked part is another film", part, { m, a, b: next.markOut });
     }
     if (k % 9 === 4) {
@@ -389,6 +508,7 @@ for (let s = 0; s < sessions; s++) {
       // Heard alike too, its last fade included: the export plays `film`, the window `next`.
       if (M.filmLength(next) - from >= M.MIN_S) {
         for (const m of moments(film)) if (m < M.filmLength(film) - 0.02 && !sameHeard(heardAt(film, m), heardAt(next, m + from))) fail("the whole film sounds different", film, { m, from, want: heardAt(next, m + from), got: heardAt(film, m) });
+        sameAsWindow(next, film, film.part?.a ?? 0, film.part?.b ?? M.filmLength(next));
         const ends = (x) => M.voices(x).filter((v) => v.fadeOut && v.at + v.outS - v.inS > M.filmLength(x) - 0.002).map((v) => `${v.path} ${v.fadeOut}`).sort().join();
         if (ends(film) !== ends(next)) fail("the export ends without the fade the window plays", film, { window: ends(next), export: ends(film), from });
       }

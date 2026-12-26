@@ -83,6 +83,9 @@ export type Edit = {
   /** The part to export, when marked. */
   markIn?: number;
   markOut?: number;
+  /** Only on what `markedPart` gives: the film it is a part of. Its sound is read
+   *  from there, or a fade would begin anew where the export does. Never saved. */
+  part?: { of: Edit; a: number; b: number };
 };
 export type Kind = "video" | "audio";
 
@@ -246,6 +249,13 @@ const mapItems = (e: Edit, clip: (c: Clip) => Clip, sound: (s: Sound) => Sound):
     (items) => items.map(clip),
     (items) => items.map(sound),
   );
+/** Each sound as none, one or several. */
+const mapItemsOf = (e: Edit, sound: (s: Sound) => Sound[]): Edit =>
+  mapTracks(
+    e,
+    (items) => items,
+    (items) => items.flatMap(sound),
+  );
 const only = (e: Edit, keep: (id: string) => boolean): Edit =>
   mapTracks(
     e,
@@ -391,6 +401,20 @@ function shift(e: Edit, ids: Set<string>, d: number): Edit {
 
 // ── making room, and closing up ────────────────────────────────────────────
 
+/** The marks of the export stay with the footage they were put on. */
+function marksGo(e: Edit, start: (t: number) => number, end: (t: number) => number): Edit {
+  if (e.markIn == null && e.markOut == null) return e;
+  const next = { ...e };
+  if (next.markIn != null) next.markIn = q(start(next.markIn));
+  if (next.markOut != null) next.markOut = q(end(next.markOut));
+  // They were round a gap, and it's gone.
+  if (next.markIn != null && next.markOut != null && next.markOut - next.markIn < MIN_S - EPS) {
+    delete next.markIn;
+    delete next.markOut;
+  }
+  return next;
+}
+
 /** Open `len` seconds at `at`. On the tracks in `on` a clip lying across it is
  *  cut there; on the others nothing is. Everything later moves on. `still`: tracks
  *  (by id) that don't take part. */
@@ -425,7 +449,7 @@ function open(e: Edit, at: number, len: number, on: Set<number>, still: Set<stri
       if (pic ? ids.has(pic.id) : s.start >= at - EPS && !still.has(t.id)) ids.add(s.id);
     }),
   );
-  return shift(next, ids, len);
+  return ids.size ? marksGo(shift(next, ids, len), (t) => (t >= at - EPS ? t + len : t), (t) => (t > at + EPS ? t + len : t)) : next;
 }
 
 /** Take out the `d` seconds that end at `b`. The tracks in `on` have nothing in
@@ -464,7 +488,8 @@ function close(e: Edit, b: number, d: number, on: Set<number>): { edit: Edit; st
     const pic = pictureOf(next, s);
     if (pic && ids.has(pic.id)) ids.add(s.id);
   }
-  return { edit: shift(next, ids, -d), stayed };
+  const back = (t: number) => (t > b - d ? Math.max(b - d, t - d) : t);
+  return { edit: ids.size ? marksGo(shift(next, ids, -d), back, back) : next, stayed };
 }
 
 type Span = { track: number; a: number; b: number };
@@ -982,11 +1007,11 @@ export const piecesLength = (p: Pieces) => Math.max(0, ...p.items.map((x) => end
 /** Put copied things into the film from `t`: pictures from video track `track` up,
  *  each linked sound with the number of its picture, others from A2 or where there
  *  is room. */
-export function pasteInto(e: Edit, p: Pieces, t: number, track: { video: number; audio: number }, aside = false): { edit: Edit; ids: string[] } {
+export function pastePuts(e: Edit, p: Pieces, t: number, track: { video: number; audio: number }): Put[] {
   const links = new Map<string, string>();
   const at = q(Math.max(0, t));
   const up = new Map(p.items.flatMap((x) => (x.kind === "video" && x.item.link ? [[x.item.link, x.track]] : [])));
-  const puts = p.items.map((x): Put => {
+  return p.items.map((x): Put => {
     const item = { ...x.item, id: newId(), start: q(x.item.start + at) };
     if (item.link) {
       if (!links.has(item.link)) links.set(item.link, newId());
@@ -996,6 +1021,9 @@ export function pasteInto(e: Edit, p: Pieces, t: number, track: { video: number;
     const pic = x.item.link ? up.get(x.item.link) : undefined;
     return { kind: "audio", track: pic != null ? Math.min(e.video.length, track.video) + pic : Math.min(e.audio.length, track.audio) + x.track, item: item as Sound };
   });
+}
+export function pasteInto(e: Edit, p: Pieces, t: number, track: { video: number; audio: number }, aside = false): { edit: Edit; ids: string[] } {
+  const puts = pastePuts(e, p, t, track);
   return { edit: putDown(e, puts, aside), ids: puts.map((x) => x.item.id) };
 }
 /** The same things again, right after themselves; the rest moves aside. */
@@ -1031,14 +1059,25 @@ export function patchTrack(e: Edit, id: string, p: { off?: boolean; gain?: numbe
 export function addTrack(e: Edit, kind: Kind): Edit {
   return withTracks(e, e.video.length + (kind === "video" ? 1 : 0), e.audio.length + (kind === "audio" ? 1 : 0));
 }
-/** Takes a track away with what is on it, and the sounds of its clips. */
+/** Takes a track away with what is on it, and the sounds of its clips. A sound that
+ *  a clip on another track has too keeps what lies under that one. */
 export function dropTrack(e: Edit, id: string): Edit {
   const kind: Kind = e.video.some((t) => t.id === id) ? "video" : "audio";
   if (e[kind].length < 2) return e;
   const t = (e[kind] as Track<Piece>[]).find((x) => x.id === id);
   if (!t) return e;
   const ids = new Set(t.items.map((c) => c.id));
-  const next = remove(e, kind === "video" ? withLinked(e, ids) : ids);
+  let next = remove(e, ids);
+  if (kind === "video") {
+    const links = new Set(t.items.flatMap((c) => (c.link ? [c.link] : [])));
+    const left = clipsOf(e).filter((c) => !ids.has(c.id));
+    // Where one of its clips lay and no other with that sound does.
+    const bare = (link: string) => left.filter((c) => c.link === link).reduce((gaps, c) => hole(gaps, c.start, endOf(c)), t.items.filter((c) => c.link === link) as Piece[]);
+    next = mapItemsOf(remove(e, ids), (s) =>
+      !s.link || !links.has(s.link) ? [s] : left.some((c) => c.link === s.link) ? bare(s.link).reduce((parts, g) => hole(parts, g.start, endOf(g)), [s]) : [],
+    );
+    next = tidy(regroup(next, links));
+  }
   return kind === "video" ? { ...next, video: next.video.filter((x) => x.id !== id) } : { ...next, audio: next.audio.filter((x) => x.id !== id) };
 }
 export function dropEmptyTracks(e: Edit): Edit {
@@ -1063,7 +1102,8 @@ export function setMark(e: Edit, edge: Edge, t: number | null): Edit {
   return next;
 }
 
-/** The file turned out shorter than its header said. */
+/** The file turned out shorter than its header said, by some frames. What touched
+ *  the end of a clip comes along, or there'd be a flash of black. */
 export function setDuration(e: Edit, path: string, duration: number): Edit {
   const fix = <T extends Piece>(c: T): T => {
     if (c.path !== path || (c as Piece as Clip).still || Math.abs(c.duration - duration) < 0.005) return c;
@@ -1071,7 +1111,22 @@ export function setDuration(e: Edit, path: string, duration: number): Edit {
     const inS = Math.min(c.inS, q(Math.max(0, outS - MIN_S)));
     return { ...c, duration, inS, outS: Math.max(outS, q(inS + Math.min(MIN_S, duration))) };
   };
-  return mapItems(e, fix, fix);
+  let next = mapItems(e, fix, fix);
+  if (next === e) return e;
+  const shorter = e.video.flatMap((t, track) =>
+    t.items.flatMap((c, i) => {
+      const now = next.video[track].items[i];
+      return endOf(c) > endOf(now) + EPS ? [{ track, b: endOf(c), d: q(endOf(c) - endOf(now)) }] : [];
+    }),
+  );
+  // From the last on, so the places of those before still hold.
+  for (const { track, b, d } of shorter.sort((x, y) => y.b - x.b)) {
+    const touched = next.video[track].items.some((c) => Math.abs(c.start - b) < EPS);
+    // Or another track took over just there.
+    const flash = !touched && !e.video[track].off && !seenAt(next, b - d / 2) && !!seenAt(next, b);
+    if (touched || flash) next = close(next, b, d, touched ? new Set([track]) : new Set(next.video.flatMap((t, i) => (t.off ? [] : [i])))).edit;
+  }
+  return next;
 }
 
 // ── the film, as the player and the export read it ─────────────────────────
@@ -1122,11 +1177,33 @@ export function pictures(e: Edit): Picture[] {
 }
 
 /** One piece of what is heard. `volume` has its track's in it. */
-export type Voice = { path: string; inS: number; outS: number; at: number; volume: number; fadeIn: number; fadeOut: number; linked: boolean };
+export type Voice = {
+  path: string;
+  inS: number;
+  outS: number;
+  at: number;
+  volume: number;
+  fadeIn: number;
+  /** Seconds of the fade in that are over where it begins: an export can start in
+   *  the middle of one. */
+  faded: number;
+  /** Up to its end. Longer than the piece when part of it is over already. */
+  fadeOut: number;
+  linked: boolean;
+};
+/** How loud a piece is at `t`. The window sets this; the export does the same
+ *  sums (build_sound_filter in commands.rs). */
+export function gainOf(v: Voice, t: number): number {
+  const into = t - v.at;
+  const left = v.at + v.outS - v.inS - t;
+  if (into < -0.002 || left <= 0.002) return 0;
+  return v.volume * (v.fadeIn > 0.01 ? clamp((into + v.faded) / v.fadeIn, 0, 1) : 1) * (v.fadeOut > 0.01 ? Math.min(1, left / v.fadeOut) : 1);
+}
 
 /** Every sound of the film, up to its last picture (or `until`). Silent ones are
  *  left out. */
 export function voices(e: Edit, until = filmLength(e)): Voice[] {
+  if (e.part) return within(voices(e.part.of), e.part.a, e.part.b);
   const out: Voice[] = [];
   for (const t of e.audio) {
     if (t.off) continue;
@@ -1138,7 +1215,7 @@ export function voices(e: Edit, until = filmLength(e)): Voice[] {
         last = null;
         continue;
       }
-      const v: Voice = { path: s.path, inS: s.inS, outS: q(s.inS + end - s.start), at: s.start, volume, fadeIn: s.fadeIn, fadeOut: end < endOf(s) - EPS && !s.fadeOut ? 0 : s.fadeOut, linked: !!s.link };
+      const v: Voice = { path: s.path, inS: s.inS, outS: q(s.inS + end - s.start), at: s.start, volume, fadeIn: s.fadeIn, faded: 0, fadeOut: s.fadeOut, linked: !!s.link };
       // A cut nobody used isn't heard.
       if (last && last.path === v.path && last.volume === v.volume && !last.fadeOut && !v.fadeIn && Math.abs(last.outS - v.inS) < 1e-5 && Math.abs(last.at + last.outS - last.inS - v.at) < 1e-5) {
         last.outS = q(last.inS + end - last.at);
@@ -1147,7 +1224,38 @@ export function voices(e: Edit, until = filmLength(e)): Voice[] {
       } else out.push((last = v));
     }
   }
+  // Decided here and nowhere else: a fade never takes more than half of a piece, or
+  // a short one with both would never get loud.
+  for (const v of out) {
+    const half = (v.outS - v.inS) / 2;
+    v.fadeIn = Math.min(v.fadeIn, half);
+    v.fadeOut = Math.min(v.fadeOut, half);
+  }
   return out.sort((a, b) => a.at - b.at);
+}
+/** What is heard from `a` to `b`, as loud as it is there in the whole film. One that
+ *  goes on past `b` fades out at it, the way it does at the end of a film. */
+function within(all: Voice[], a: number, b: number): Voice[] {
+  return all.flatMap((v) => {
+    const end = v.at + v.outS - v.inS;
+    const from = Math.max(a, v.at);
+    const to = Math.min(b, end);
+    if (to - from < 0.01) return [];
+    const skipped = from - v.at;
+    const rising = v.faded + skipped < v.fadeIn;
+    const fading = end - from < v.fadeOut;
+    return [
+      {
+        ...v,
+        at: q(from - a),
+        inS: q(v.inS + skipped),
+        outS: q(v.inS + to - v.at),
+        fadeIn: rising ? v.fadeIn : 0,
+        faded: rising ? v.faded + skipped : 0,
+        fadeOut: end > b + EPS && !fading ? Math.min(v.fadeOut, (to - from) / 2) : v.fadeOut,
+      },
+    ];
+  });
 }
 
 /** What sounds on after the last picture. It isn't in the film: only the window
@@ -1184,14 +1292,10 @@ export function markedPart(e: Edit): Edit {
   const a = clamp(e.markIn ?? filmStart(e), 0, filmLength(e));
   const b = clamp(e.markOut ?? filmLength(e), 0, filmLength(e));
   if (b - a < MIN_S - EPS || (a < EPS && b > filmLength(e) - EPS)) return { ...e, markIn: undefined, markOut: undefined };
-  // A song that goes on past the end fades out there, as it does in the window.
-  const till = <T extends Piece>(items: T[]) =>
-    hole(items, b, Infinity, 0.001).map((c) => {
-      const was = items.find((x) => x.id === c.id) as unknown as Sound | undefined;
-      return was?.fadeOut && endOf(was) > b + EPS ? { ...c, fadeOut: was.fadeOut } : c;
-    });
-  const crop = <T extends Piece>(items: T[]) => hole(till(items), -Infinity, a, 0.001).map((c) => ({ ...c, start: q(c.start - a) }));
-  return { ...tidy(mapTracks(e, crop, crop)), markIn: undefined, markOut: undefined };
+  const crop = <T extends Piece>(items: T[]) => hole(hole(items, b, Infinity, 0.001), -Infinity, a, 0.001).map((c) => ({ ...c, start: q(c.start - a) }));
+  const next = { ...tidy(mapTracks(e, crop, crop)), markIn: undefined, markOut: undefined };
+  // It ends with its last picture, also when the mark is in the black after it.
+  return { ...next, part: { of: e, a, b: q(a + filmLength(next)) } };
 }
 
 // ── what was saved before ──────────────────────────────────────────────────
