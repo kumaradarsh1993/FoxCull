@@ -317,9 +317,9 @@ export interface PhotoExportOptions {
   /** Sharpen a little when the photo gets smaller. */
   sharpen?: boolean;
   keepLocation?: boolean;
-  /** Rating, colour, flag, tags and events go to the new file too. */
+  /** Rating, colour, pick, tags and events go to the new file too. */
   copyMarks?: boolean;
-  /** Mark each original as rejected once its JPEG is there and checked. */
+  /** Mark each RAW as rejected once a JPEG of its own data is there and checked. */
   rejectOriginals?: boolean;
 }
 
@@ -329,6 +329,8 @@ export interface PhotosExported {
   copied: number;
   /** RAWs whose own data couldn't be read: made from the camera's JPEG inside. */
   fromPreview: FailedPhoto[];
+  /** RAWs that were marked as rejected. */
+  rejected: string[];
   failed: FailedPhoto[];
   /** Files that aren't photos. */
   skipped: number;

@@ -180,7 +180,7 @@
     {#if doubtful.length}
       <div class="box warn">
         <strong>Keep {doubtful.length === 1 ? "this RAW" : `these ${doubtful.length} RAWs`}</strong>
-        <p>FoxCull couldn't read the RAW data, so the JPEG comes from the camera's own preview inside the file. It has less in it than the RAW.{#if choice.reject}{" "}{doubtful.length === 1 ? "It was" : "They were"} not marked as rejected.{/if}</p>
+        <p>FoxCull couldn't read the RAW data, so the JPEG comes from the camera's own preview inside the file. It has less in it than the RAW.{#if o.reject}{" "}{doubtful.length === 1 ? "It was" : "They were"} not marked as rejected.{/if}</p>
         <ul>{#each doubtful as f (f.path)}<li title={f.path}>{name(f.path)}</li>{/each}</ul>
       </div>
     {/if}

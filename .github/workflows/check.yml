@@ -47,6 +47,8 @@ jobs:
         run: node scripts/check-stacks.mjs
       - name: Marks go only to what is lit
         run: node scripts/check-targets.mjs
+      - name: Develop settings and exports
+        run: node scripts/check-develop.mjs
       - name: Marks that can't be saved
         run: node scripts/check-saves.mjs
       - name: Nothing private in a public repo

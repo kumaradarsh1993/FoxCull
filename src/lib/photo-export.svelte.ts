@@ -24,31 +24,24 @@ const EDGE: Record<Exclude<SizeChoice, "custom">, number | null> = { full: null,
 
 export interface Outcome extends PhotosExported {
   asked: number;
-  /** RAWs marked as rejected: their JPEG is there and checked. */
-  rejected: string[];
+  /** RAWs were to be marked as rejected. */
+  reject: boolean;
   folder: string | null;
 }
 
-class PhotoExport {
+/** One export, from the question to the result. Each has its own: a second one can
+ *  be asked for while the first works in the background. */
+class Export {
   photos = $state.raw<MediaItem[]>([]);
-  stage = $state<"closed" | "ask" | "running" | "done">("closed");
+  stage = $state<"ask" | "running" | "done">("ask");
   outcome = $state.raw<Outcome | null>(null);
   error = $state<string | null>(null);
+  /** In the job centre, while it runs. */
   job = $state("");
-  private runs = 0;
-
-  open(photos: MediaItem[]) {
-    if (!photos.length || (this.stage === "running" && this.job)) {
-      if (this.job) this.stage = "running";
-      return;
-    }
-    develop.save();
-    this.photos = photos;
-    this.outcome = null;
-    this.error = null;
-    choice.reject = false; // asked anew each time
-    this.stage = "ask";
-  }
+  /** Stop was pressed. */
+  stopped = false;
+  /** What it exports, from the start on: the choices are for the next one then. */
+  private going = $state.raw<MediaItem[] | null>(null);
 
   /** JPEGs nobody touched, asked for beside themselves at full size: a second copy
    *  of the same file helps no one. */
@@ -57,8 +50,41 @@ class PhotoExport {
       ? this.photos.filter((i) => /^jpe?g$/i.test(i.ext) && !develop.saved.has(i.path))
       : [],
   );
-  chosen = $derived(this.pointless.length ? this.photos.filter((i) => !this.pointless.includes(i)) : this.photos);
+  chosen = $derived(this.going ?? (this.pointless.length ? this.photos.filter((i) => !this.pointless.includes(i)) : this.photos));
+
+  constructor(photos: MediaItem[]) {
+    this.photos = photos;
+  }
+  start(job: string): string[] {
+    this.going = this.chosen;
+    this.job = job;
+    this.stage = "running";
+    return this.going.map((i) => i.path);
+  }
+}
+
+class PhotoExport {
+  /** The one in the window; null: no window. */
+  private shown = $state.raw<Export | null>(null);
+  /** How many are running, with or without the window. */
+  running = $state(0);
+  private runs = 0;
+
+  photos = $derived(this.shown?.photos ?? []);
+  chosen = $derived(this.shown?.chosen ?? []);
+  pointless = $derived(this.shown?.pointless ?? []);
   raws = $derived(this.chosen.filter((i) => i.kind === "raw"));
+  stage = $derived(this.shown?.stage ?? "closed");
+  outcome = $derived(this.shown?.outcome ?? null);
+  error = $derived(this.shown?.error ?? null);
+  job = $derived(this.shown?.job ?? "");
+
+  open(photos: MediaItem[]) {
+    if (!photos.length) return;
+    develop.save();
+    choice.reject = false; // asked anew each time
+    this.shown = new Export(photos);
+  }
 
   options(): PhotoExportOptions {
     return {
@@ -71,52 +97,46 @@ class PhotoExport {
   }
 
   async run(after: (o: Outcome) => Promise<void> | void) {
-    const photos = this.chosen;
+    const x = this.shown;
+    if (x?.stage !== "ask" || !x.chosen.length) return;
     const options = this.options();
-    const reject = choice.reject;
-    if (!photos.length) return;
+    const reject = choice.reject && !saves.blocked();
     const job = `export-photos-${++this.runs}`;
-    this.job = job;
-    this.stage = "running";
+    const paths = x.start(job);
+    this.running++;
     try {
-      const r = await api.exportPhotos(photos.map((i) => i.path), options, job);
-      const rejected: string[] = [];
-      if (reject) {
-        // Only RAWs with a checked JPEG made from their own data. One made from the
-        // camera's preview is no reason to let the RAW go.
-        const doubtful = new Set(r.fromPreview.map((f) => f.path));
-        const kinds = new Map(photos.map((i) => [i.path, i]));
-        const good = r.made.filter((m) => kinds.get(m.from)?.kind === "raw" && !doubtful.has(m.from));
-        const raws = good.map((m) => m.from);
-        const were = raws.map((p) => kinds.get(p)?.flag ?? null);
-        if (await saves.put("flag", raws, raws.map(() => "reject"), were, (all) => api.setFlagMany(all, "reject"))) rejected.push(...raws);
-        // A RAW that was rejected before hands its mark to the JPEG: not wanted here.
-        const heirs = good.filter((m) => kinds.get(m.from)?.flag === "reject").map((m) => m.to);
-        await saves.put("flag", heirs, heirs.map(() => null), heirs.map(() => "reject"), (all) => api.setFlagMany(all, null));
-      }
+      // What is on screen is what is exported: the last change may still be on its
+      // way to the catalog.
+      develop.save();
+      await saves.settled();
+      if (saves.lost("develop", paths)) throw "The last changes to these photos couldn't be saved, so they would be missing in the files. The line at the bottom of the window says why.";
+      const r: PhotosExported = x.stopped ? { ...NOTHING, cancelled: true } : await api.exportPhotos(paths, { ...options, rejectOriginals: reject }, job);
       const folder = r.made.length && options.place !== "beside" ? r.made[0].to.replace(/[\\/][^\\/]*$/, "") : null;
-      const o: Outcome = { ...r, asked: photos.length, rejected, folder };
-      this.outcome = o;
+      const o: Outcome = { ...r, asked: paths.length, reject, folder };
+      x.outcome = o;
       await after(o);
-      if (this.stage === "running") {
-        // He is looking at the result here: no second one in the job centre.
-        this.stage = "done";
-        activity.dismiss(job);
-      } else activity.setActions(job, [{ label: "See the result", run: () => (this.stage = "done") }]);
+      // Looking at the result here: no second one in the job centre.
+      if (this.shown === x) activity.dismiss(job);
+      else activity.setActions(job, [{ label: "See the result", run: () => (this.shown = x) }]);
     } catch (e) {
-      this.error = String(e);
-      if (this.stage === "running") this.stage = "done";
-      else activity.error(job, "The photos couldn't be exported", this.error);
+      x.error = String(e);
+      if (this.shown !== x) activity.error(job, "The photos couldn't be exported", x.error);
     } finally {
-      this.job = "";
+      x.stage = "done";
+      x.job = "";
+      this.running--;
     }
   }
   stop() {
-    if (this.job) void api.cancelJob(this.job);
+    const x = this.shown;
+    if (!x?.job) return;
+    x.stopped = true;
+    void api.cancelJob(x.job);
   }
   close() {
-    this.stage = "closed";
+    this.shown = null;
   }
 }
+const NOTHING: PhotosExported = { made: [], copied: 0, fromPreview: [], rejected: [], failed: [], skipped: 0, cancelled: false, bytes: 0, originalBytes: 0 };
 
 export const photoExport = new PhotoExport();

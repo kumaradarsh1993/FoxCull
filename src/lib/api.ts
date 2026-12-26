@@ -105,6 +105,10 @@ export const api = {
     listen<string>("media-output", (e) => cb(e.payload)),
   /** The backend asks the library to confirm quitting with work running. */
   onConfirmQuit: (cb: () => void): Promise<UnlistenFn> => listen("confirm-quit", () => cb()),
+  /** Marks or edits are on their way to the catalog: a close waits for them. */
+  unsaved: (on: boolean) => invoke<void>("unsaved", { on }),
+  /** The window was closed while something wasn't saved: save it, then quit. */
+  onSaveFirst: (cb: () => void): Promise<UnlistenFn> => listen("save-first", () => cb()),
   /** Quit now: stop running work, remove half-written files. */
   quitApp: () => invoke<void>("quit_app"),
   /** The running (or just finished) merge. */
@@ -228,7 +232,7 @@ export const api = {
   developSet: (paths: string[], develop: Develop | null) => invoke<void>("develop_set", { paths, develop }),
   /** Auto, saved photo by photo. Progress under `job`; stop with `cancelJob`. */
   developAuto: (paths: string[], job: string) =>
-    invoke<{ done: number; failed: FailedPhoto[]; cancelled: boolean }>("develop_auto", { paths, job }),
+    invoke<{ done: number; changed: { path: string; before: Develop | null; after: Develop | null }[]; failed: FailedPhoto[]; cancelled: boolean }>("develop_auto", { paths, job }),
   /** Get a photo ready, so its first preview comes at once. `edge` 0: every pixel.
    *  `develop` is what it will be shown with: a cropped photo is read larger. The
    *  sizes in the answer are the whole photo's. */

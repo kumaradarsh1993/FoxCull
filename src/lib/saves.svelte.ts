@@ -146,6 +146,14 @@ export class Saves {
     while (this.busy) await this.busy;
   }
 
+  /** Is one of these changes lost, as far as we know? It is no longer on screen
+   *  then, and the line at the bottom offers to try again. */
+  lost(field: Field, paths: string[]): boolean {
+    const now = this.root();
+    const mine = new Set(paths);
+    return this.failed.some((o) => o.field === field && o.root === now && o.paths.some((p) => mine.has(p)));
+  }
+
   async tryAgain() {
     if (!this.trouble || this.trouble.trying) return;
     const now = this.root();
