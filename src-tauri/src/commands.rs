@@ -3855,6 +3855,24 @@ mod transfer_tests {
     }
 
     #[cfg(windows)]
+    /// A mark for a file on another drive has no place in this catalog.
+    #[test]
+    fn marks_only_for_files_of_the_open_drive() {
+        let key = |root: &str, p: &str| super::key_to_mark(Some(std::path::Path::new(root)), p);
+        if cfg!(windows) {
+            assert_eq!(key("E:\\", "E:\\Trip\\a.jpg"), Ok("Trip/a.jpg".into()));
+            assert_eq!(key("E:\\", "\\\\?\\E:\\Trip\\a.jpg"), Ok("Trip/a.jpg".into()));
+            assert!(key("E:\\", "F:\\Trip\\a.jpg").is_err());
+        } else {
+            assert_eq!(key("/", "/Users/me/a.jpg"), Ok("Users/me/a.jpg".into()));
+            assert_eq!(key("/Volumes/Card", "/Volumes/Card/Trip/a.jpg"), Ok("Trip/a.jpg".into()));
+        }
+        if cfg!(target_os = "macos") {
+            assert!(key("/", "/Volumes/Card/Trip/a.jpg").is_err());
+        }
+        assert!(super::key_to_mark(None, "/a.jpg").is_err());
+    }
+
     #[test]
     fn a_drive_is_the_same_in_the_long_form() {
         for p in [r"\\?\P:\Trip\a.jpg", r"P:\Trip", "P:/Trip"] {
@@ -4319,81 +4337,87 @@ mod merge_tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_rating(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     rating: i64,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_rating(&rel, rating).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_rating(&rels[0], rating))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_label(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     label: Option<String>,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_label(&rel, label).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_label(&rels[0], label))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_flag(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     flag: Option<String>,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_flag(&rel, flag).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_flag(&rels[0], flag))
 }
 
-fn rels_for(state: &State<'_, AppState>, paths: &[String]) -> Vec<String> {
+/// The key of a file that gets marks. One on another drive than the open one has
+/// none: it used to be saved under its whole path, where nobody looks for it.
+fn key_to_mark(root: Option<&Path>, path: &str) -> Result<String, String> {
+    let root = root.ok_or("open a folder first")?;
+    if drives::root_of(path).as_deref() != Some(root) {
+        return Err("this file is on another drive than the one that is open".into());
+    }
+    let plain = path.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC")).unwrap_or(path);
+    Ok(rel_of(&Some(root.to_path_buf()), plain))
+}
+
+/// Save marks of these files. The drive can't be changed for another in between:
+/// their keys and the catalog are of the same one.
+pub(crate) fn marking<T>(state: &AppState, paths: &[String], save: impl FnOnce(&[String]) -> rusqlite::Result<T>) -> Result<T, String> {
+    let _whole = drives::SWITCH.read();
     let root = state.root.lock().clone();
-    paths.iter().map(|p| rel_of(&root, p)).collect()
+    let rels = paths.iter().map(|p| key_to_mark(root.as_deref(), p)).collect::<Result<Vec<_>, _>>()?;
+    save(&rels).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_rating_many(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     rating: i64,
 ) -> Result<(), String> {
-    catalog
-        .set_rating_many(&rels_for(&state, &paths), rating)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.set_rating_many(rels, rating))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_label_many(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     label: Option<String>,
 ) -> Result<(), String> {
-    catalog
-        .set_label_many(&rels_for(&state, &paths), label)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.set_label_many(rels, label))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_flag_many(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     flag: Option<String>,
 ) -> Result<(), String> {
-    catalog
-        .set_flag_many(&rels_for(&state, &paths), flag)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.set_flag_many(rels, flag))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_tag(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
@@ -4404,21 +4428,17 @@ pub fn add_tag(
     if tag.is_empty() {
         return Ok(());
     }
-    catalog
-        .add_tag_many(&rels_for(&state, &paths), &tag)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.add_tag_many(rels, &tag))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_tag(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     paths: Vec<String>,
     tag: String,
 ) -> Result<(), String> {
-    catalog
-        .remove_tag_many(&rels_for(&state, &paths), &tag)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.remove_tag_many(rels, &tag))
 }
 
 /// Distinct tags with usage counts, for the filter UI.
@@ -4439,7 +4459,7 @@ pub fn get_trim(
     catalog.get_trim(&rel)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_trim(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
@@ -4447,14 +4467,15 @@ pub fn set_trim(
     in_s: f64,
     out_s: f64,
 ) -> Result<(), String> {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.set_trim(&rel, in_s, out_s).map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_trim(&rels[0], in_s, out_s))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_trim(state: State<'_, AppState>, catalog: State<'_, Catalog>, path: String) {
-    let rel = rel_of(&state.root.lock().clone(), &path);
-    catalog.clear_trim(&rel);
+    let _ = marking(&state, &[path], |rels| {
+        catalog.clear_trim(&rels[0]);
+        Ok(())
+    });
 }
 
 /// Already-built H.264 proxy for a clip, if one is cached — lets the player
@@ -4528,23 +4549,17 @@ pub fn video_ranges(
     out
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_video_segments(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     path: String,
     segments: Vec<VideoSegment>,
 ) -> Result<(), String> {
-    let root = canonical_active_root(&state.root.lock().clone())?;
-    let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
-    let src = validate_active_media_file(&root, lib.as_ref(), &path)?;
-    if !matches!(media::classify(&src), Kind::Video) {
+    if !matches!(media::classify(Path::new(&path)), Kind::Video) {
         return Err("not a video file".into());
     }
-    let rel = rel_under(&root, &src);
-    catalog
-        .set_video_segments(&rel, &clean_segments(segments))
-        .map_err(|e| e.to_string())
+    marking(&state, &[path], |rels| catalog.set_video_segments(&rels[0], &clean_segments(segments)))
 }
 
 #[derive(Clone, Deserialize)]
@@ -6831,7 +6846,7 @@ pub fn list_events(catalog: State<'_, Catalog>) -> Vec<crate::catalog::EventInfo
     catalog.list_events()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_event(catalog: State<'_, Catalog>, name: String) -> Result<i64, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -6840,7 +6855,7 @@ pub fn create_event(catalog: State<'_, Catalog>, name: String) -> Result<i64, St
     catalog.create_event(&name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_event(catalog: State<'_, Catalog>, id: i64, name: String) -> Result<(), String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -6851,51 +6866,41 @@ pub fn rename_event(catalog: State<'_, Catalog>, id: i64, name: String) -> Resul
 
 /// Delete the event itself. Member files are untouched — an event is metadata
 /// about photos, never a container that owns them.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_event(catalog: State<'_, Catalog>, id: i64) {
     catalog.delete_event(id);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_to_event(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     id: i64,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    let root = state.root.lock().clone();
-    let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
-    catalog.add_to_event(id, &rels).map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.add_to_event(id, rels))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_from_event(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     id: i64,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    let root = state.root.lock().clone();
-    let rels: Vec<String> = paths.iter().map(|p| rel_of(&root, p)).collect();
-    catalog
-        .remove_from_event(id, &rels)
-        .map_err(|e| e.to_string())
+    marking(&state, &paths, |rels| catalog.remove_from_event(id, rels))
 }
 
 /// Choose the shot that fronts an event's block in the grid ("album art").
 /// `path = None` reverts to "let the grid pick the first member".
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_event_cover(
     state: State<'_, AppState>,
     catalog: State<'_, Catalog>,
     id: i64,
     path: Option<String>,
 ) -> Result<(), String> {
-    let root = state.root.lock().clone();
-    let rel = path.map(|p| rel_of(&root, &p));
-    catalog
-        .set_event_cover(id, rel.as_deref())
-        .map_err(|e| e.to_string())
+    marking(&state, &path.into_iter().collect::<Vec<_>>(), |rels| catalog.set_event_cover(id, rels.first().map(String::as_str)))
 }
 
 /// Absolute paths of every file currently flagged `reject`, across the whole

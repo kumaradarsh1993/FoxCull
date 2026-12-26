@@ -161,6 +161,7 @@ fn tell(app: &AppHandle, root: &Path, h: &Home) {
 /// He agreed: bring the ones nothing is known about too. How many came.
 #[tauri::command(async)]
 pub fn bring_marks_home(app: AppHandle, state: State<'_, AppState>, catalog: State<'_, Catalog>) -> Result<usize, String> {
+    let _whole = crate::drives::SWITCH.read();
     let root = state.root.lock().clone().ok_or("no drive is open")?;
     let kept = crate::commands::kept_here(&state.data_root, &root).join("catalog.sqlite");
     if *state.catalog_path.lock() == kept || !kept.is_file() {

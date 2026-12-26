@@ -97,6 +97,8 @@ pub async fn develop_set(app: AppHandle, paths: Vec<String>, develop: Option<Dev
     let d = develop.map(Develop::clean).filter(|d| !d.is_neutral());
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        // No other drive is opened in between.
+        let _whole = crate::drives::SWITCH.read();
         let root = state.root.lock().clone().ok_or("open a folder first")?;
         let cache = state.cache_dir.lock().clone();
         let step = |path: String| Step { before: crate::developed::of(Path::new(&path)).map(|d| (*d).clone()), after: d.clone(), path };
@@ -136,9 +138,8 @@ pub async fn develop_auto(app: AppHandle, paths: Vec<String>, job: String) -> Re
     let paths: Vec<String> = paths.into_iter().filter(|p| is_photo(p)).collect();
     // The drive it begins with: another one may be opened before it is done.
     let drive = crate::library::drive(&app)?;
-    let cache = app.state::<AppState>().cache_dir.lock().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let shelf = Shelf { root: drive.root, cache, db: &drive.db, own: true };
+        let shelf = Shelf { root: drive.root, cache: drive.cache, db: &drive.db, own: true };
         let stop = job_token(&job);
         let total = paths.len() as u64;
         let label = if total == 1 { "Auto for 1 photo".to_string() } else { format!("Auto for {total} photos") };
