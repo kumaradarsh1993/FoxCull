@@ -26,7 +26,6 @@
     return first && paths.every((p) => develop.saved.get(p)?.look === first) ? first : null;
   });
   let amount = $state(1);
-  let dragging = false;
   let some = $derived(paths.some((p) => develop.saved.has(p)));
   let pics = $state.raw<DevelopPicture[]>([]);
   $effect(() => {
@@ -37,7 +36,11 @@
     return () => (gone = true);
   });
   const AMOUNT: SliderDef = { key: "exposure", label: "Strength", min: 0, max: 1, step: 0.01, hint: "How much of the look" };
-  const strength = () => look && develop.look(paths, look, amount);
+  /** The strength goes to the photos it was set for, also when others are selected
+   *  before it is saved. */
+  type Due = { paths: string[]; look: string | null };
+  const strength = (due: Due | null, a: number) => due?.look && develop.look(due.paths, due.look, a);
+  let held: Due | null = null;
   let settle: ReturnType<typeof setTimeout> | undefined;
 </script>
 
@@ -58,18 +61,21 @@
   />
   <DevSlider
     def={AMOUNT}
+    of={paths.join("\n")}
     value={look ? amount : 1}
     zero={1}
     origin={look ? 0 : 1}
     disabled={!look}
     format={(v) => `${Math.round(v * 100)}%`}
     oninput={(v) => {
-      amount = Math.min(1, Math.max(0, v));
+      const a = Math.min(1, Math.max(0, v));
+      amount = a;
       clearTimeout(settle);
-      if (!dragging) settle = setTimeout(strength, 350);
+      const due = { paths, look };
+      if (!held) settle = setTimeout(() => strength(due, a), 350);
     }}
-    onhold={() => (dragging = true)}
-    onrelease={() => { dragging = false; strength(); }}
+    onhold={() => (held = { paths, look })}
+    onrelease={() => { const due = held; held = null; strength(due, amount); }}
   />
   <div class="tools">
     <button disabled={!develop.saved.has(example.path)} onclick={() => develop.copy(example.path)}>Copy</button>
