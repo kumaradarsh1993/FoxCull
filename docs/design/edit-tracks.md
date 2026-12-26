@@ -95,6 +95,16 @@ In a gap between sounds only that track closes, and only what isn't linked moves
 "Close all gaps" on a track does it for each. The export's "Close the gaps" takes
 out the black: times with no picture on any track.
 
+The I and O marks go with the footage they are round. Closing up everything between
+them takes them away.
+
+**A file that is some frames shorter than it said:** its last clip keeps its length and
+the last frame stands, if another picture follows right behind. Shortening it would
+leave a flash of black, and moving the rest would put other tracks out of step.
+
+**Clips and songs dropped together** land by one rule, `land()`, which also draws the
+preview: with Ctrl the clips make the room, not the songs.
+
 ## Catching (snapping), `src/lib/edit/snap.ts`
 
 - **10 px on the screen, however far it is zoomed in.** What catches: both ends of
@@ -165,6 +175,28 @@ a phone every second, a Mavic every 4.8. The sheet asks ffmpeg where each cut wo
 really start (`copy_starts`, about 0.3 s a cut) and says it. More than 0.5 s off, the
 film is re-encoded so that it starts where it was cut; the owner can choose either
 way. Before, the sheet promised "up to a second", and a drone clip began 3.8 s early.
+
+**Fades** are decided once, in `voices()`: never longer than half of what is heard in
+one go. An export that starts in the middle of a fade goes on from there. The window
+(`gainOf`) and ffmpeg's `afade` (`silence`, `unity`) work with the same sums.
+
+**HDR:** "Full quality" keeps it, also when the film has to be encoded again. It can't
+when a photo, a clip without HDR, the other kind of HDR (PQ and HLG) or a look is in
+the film: one file has one kind of colours, and the looks work in 8 bits. The sheet
+then says so in one line before the export. Should this computer turn out not to be
+able to, the finished film says it.
+
+**A clip that is there but can't be read** (another program has it) stops only the
+export, with its name and "Try again". FoxCull tries by itself three times, and again
+when the window is looked at.
+
+## Kept safe
+
+`keeper.ts` alone decides whether the open film is safe on disk, and only from a save
+that came back. "All films", another film and a new one go through `settle()`: if the
+film can't be saved, it stays open. A window that closes leaves what isn't in its file
+in local storage, and the next start files it. Every Undo under a message takes back
+its own change or none.
 
 ## Films from before
 

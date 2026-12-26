@@ -237,7 +237,7 @@ for (let s = 0; s < sessions; s++) {
     const one = all.length ? pick(all) : null;
     const some = M.withLinked(e, [...all.filter(() => Math.random() < 0.2).map((f) => f.item.id), ...(one ? [one.item.id] : [])]);
     const group = one ? M.withLinked(e, [one.item.id]) : new Set();
-    const op = pick(["put", "put", "put", "song", "move", "move", "move", "moveOne", "aside", "asideIn", "trim", "trim", "trim", "slip", "cut", "cut", "keycut", "qw", "remove", "close", "gap", "gaps", "black", "unlink", "link", "step", "bring", "paste", "dup", "track", "patch", "short", "marks", "share"]);
+    const op = pick(["put", "put", "put", "song", "move", "move", "move", "moveOne", "aside", "asideIn", "trim", "trim", "trim", "slip", "cut", "cut", "keycut", "qw", "remove", "close", "gap", "gaps", "black", "unlink", "link", "step", "bring", "paste", "dup", "track", "patch", "short", "marks", "share", "mixed"]);
     trail.push(op);
     did[op] = (did[op] ?? 0) + 1;
     let next = e;
@@ -278,6 +278,27 @@ for (let s = 0; s < sessions; s++) {
         for (const s2 of M.soundsOf(e)) if (s2.path === "s.mp3" && !s2.link && s2.start < at - 1e-6 && !(items(next).get(s2.id)?.item.start === s2.start && items(next).get(s2.id)?.item.outS === s2.outS)) fail("a song that began earlier moved or was cut", next, s2);
       }
       sameStep(e, next, "putting down made a sound slip");
+    } else if (op === "mixed") {
+      // Clips and songs dropped together, some with Ctrl. What is drawn before and what
+      // is done come from the same two functions, so this is both.
+      const takes = Array.from({ length: int(3) }, take);
+      const songs = Array.from({ length: takes.length ? int(3) : 1 + int(2) }, () => song(0));
+      const t = Math.round(rnd(0, film * 1.1) * 60) / 60;
+      const [track, on] = [int(e.video.length + 1), 1 + int(e.audio.length)];
+      const aside = Math.random() < 0.5;
+      const puts = M.broughtIn(takes, songs, { t, track }, { t, track: on });
+      const gone = M.covered(e, puts);
+      next = M.land(e, puts, aside);
+      const ids = items(next);
+      for (const p of puts) if (!near(ids.get(p.item.id)?.item.start ?? -1, p.item.start) || !near(M.endOf(ids.get(p.item.id).item), M.endOf(p.item))) fail("something dropped isn't whole, or not where it was drawn", next, p);
+      const seenPuts = puts.filter((p) => p.kind === "video");
+      const len = seenPuts.length ? Math.max(...seenPuts.map((p) => M.endOf(p.item))) - t : 0;
+      if (!seenPuts.length && gone.some((g) => g.kind === "video")) fail("songs cover a picture", next, gone);
+      // The clips make the room, however long the songs are.
+      const far = M.clipsOf(e).filter((c) => c.start > t + 0.05);
+      if (aside && len) for (const c of far) if (!near(ids.get(c.id)?.item.start ?? -1, c.start + len)) fail("the film moved on by something else than the clips' length", next, { c, len, now: ids.get(c.id)?.item.start });
+      if (!len) for (const c of M.clipsOf(e)) if (ids.get(c.id)?.item.start !== c.start) fail("a song moved a picture", next, c);
+      sameStep(e, next, "a mixed drop made a sound slip");
     } else if (op === "song") {
       const x = song(Math.round(rnd(0, 20) * 60) / 60);
       const track = int(e.audio.length + 1);

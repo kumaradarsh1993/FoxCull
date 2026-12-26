@@ -63,10 +63,26 @@ tree already, through `wry`.
   - A film that starts with a gap: its song faded out at the end in the window and
     stopped dead in the export.
   - The copy left behind by a close was deleted even when it couldn't be filed.
+- From an independent review (16 faults, all real, all fixed):
+  - After a first save that failed, "All films" or a new film dropped everything. A name
+    typed just before a close was lost.
+  - Moving clips to a new film: if that failed they were in neither. One clip that
+    couldn't come in kept the others out.
+  - A failed export of a film with a gap blamed a file "that went away" without a name,
+    and never tried the processor.
+  - "Full quality" turned HDR films into normal colours without a word.
+  - Fades differed between window and export: in short pieces, and when the export
+    starts in the middle of one.
+  - Closing gaps left the I and O marks where they were. A file some frames short left a
+    flash of black. Removing a track took a sound that a clip on another track shared.
+  - A photo or clip that couldn't be read stopped the player or the export for good. A
+    clip of which only the sound was left stayed silent after its drive came back.
+  - Songs dropped together with clips landed elsewhere than drawn. A paste named only
+    what it covered on one track. The Undo under a message could take back a later change.
 
 ## Verification
 
-State on 26 December, 03:15. **Not finished:** the numbers from the real app are from
+State on 26 December, 12:30. **Not finished:** the numbers from the real app are from
 builds before the fixes just above and before nightly 37 was merged in. The Rust side
 hasn't been compiled since then. Everything in the app was at 1920x950; nothing yet at 2560x1300.
 
@@ -105,9 +121,12 @@ hasn't been compiled since then. Everything in the app was at 1920x950; nothing 
 
 ### Checks without the app
 
-`npm run check` 0 errors, 0 warnings. Random sessions 3 x 1000 (90,000 changes), 1500 films
-kept and opened, catching and keys, limiter, saves: all pass. `films.rs` tests 6 of 6, in a
-crate of their own.
+`npm run check` 0 errors, 0 warnings. Random sessions 12 x 1000 (360,000 changes), 1500 films
+kept and opened, 3000 sessions with a disk that fails (`check-film-keeper.mjs`), catching and
+keys, limiter, saves: all pass. For 9 of the 16 faults above a check exists; the old behaviour
+of 8 of them was put back in a copy, and the check failed each time. The other 7 are only read. The export's sound filter
+against the window's sums, with the ffmpeg of this computer: no difference in 5 fades.
+`films.rs` tests 6 of 6, in a crate of their own.
 
 ### Not proven
 

@@ -217,6 +217,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gap_is_no_file_that_went_away() {
+        let dest = std::env::temp_dir().join("film.mp4");
+        assert_eq!(why("nvenc failed", &["", ""], &dest, None), None);
+        let said = why("x", &["", r"\\?\Z:\gone\clip 1.mp4"], &dest, None).unwrap();
+        assert!(said.starts_with("clip 1.mp4 can't be read"), "{said}");
+    }
+
+    #[test]
     fn exports_take_turns_and_stop_one_by_one() {
         let (a, b, c) = (join(None, "a"), join(None, "b"), join(None, "c"));
         assert!(a.wait());
