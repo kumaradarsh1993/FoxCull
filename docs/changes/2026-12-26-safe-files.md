@@ -19,6 +19,7 @@ could lose its stars, give them to another photo, or replace a file. The rules a
 | A mark for a photo on another drive than the open one was saved where nobody looks for it | It is refused, and the bar about unsaved marks says so |
 | A file that FoxCull itself was reading (player, thumbnail) couldn't be deleted for a moment, and moving it on the same drive copied it instead, for minutes with a long video | It waits up to three seconds for such a file, and never copies on the same drive |
 | Saving a mark while files were moving could fail at once with "database is locked" | One waits for the other |
+| Files cut on one drive couldn't be pasted into a folder on another ("file is outside the active library"), and undoing a move between drives asked for the other drive to be opened | Both work, whichever drive is open |
 | "Files couldn't be restored" | It says why, for example that another program has the file open |
 | Opening a drive and reconnecting a folder ran on the thread that draws the window, so a slow drive could hold it up | They run beside it |
 
@@ -44,7 +45,7 @@ New tables: `moving`, `about`. Older versions ignore both.
 - **`moves::rename_batch` and `carry_batch` are the only places where a file and its marks change place.** A new
   command that moves files calls one of them.
 - **`moves::files()` can't be taken twice** by one thread: a function that holds it calls nothing that takes it.
-- **A job calls `library::drive` once**, at its start. `State<Catalog>` is for the page, not for jobs.
+- **A job calls `library::drive` once** (a move: `drive_of_files`), at its start. `State<Catalog>` is for the page, not for jobs.
 - **`commands::marking` is how a command saves marks**: it makes the keys and saves while no other drive can be
   opened. Such a command is `(async)`: opening a drive can take seconds, and the window's thread mustn't wait for it.
 - **`std::fs::rename` replaces on both systems.** `place::rename_new` doesn't.

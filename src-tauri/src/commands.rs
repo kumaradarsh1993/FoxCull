@@ -465,7 +465,7 @@ pub(crate) fn validate_active_media_file(
 ) -> Result<PathBuf, String> {
     let src = canonical_file(Path::new(path))?;
     if !within(&src, active_root) {
-        return Err("file is outside the active library".into());
+        return Err("that file isn't on the drive that is open".into());
     }
     if let Some(lib) = lib_dir {
         if within(&src, lib) {
@@ -485,7 +485,7 @@ fn validate_active_dir(
 ) -> Result<PathBuf, String> {
     let dir = canonical_dir(Path::new(path))?;
     if !within(&dir, active_root) {
-        return Err("folder is outside the active library".into());
+        return Err("that folder isn't on the drive that is open".into());
     }
     if let Some(lib) = lib_dir {
         if within(&dir, lib) {
@@ -6754,7 +6754,7 @@ pub async fn move_media_files(
 
 fn plan_transfer(app: &AppHandle, paths: &[String], dest: &str, copy_mode: bool, names: Option<Vec<String>>) -> Result<TransferPlan, String> {
     let state = app.state::<AppState>();
-    let from = crate::library::drive(app)?;
+    let from = crate::library::drive_of_files(app, paths)?;
     let lib = canonical_lib_dir(&from.lib);
     let dest_dir = canonical_dir(Path::new(dest))?;
     if lib.as_ref().is_some_and(|l| within(&dest_dir, l)) {

@@ -2721,8 +2721,9 @@
     if (!e) return (showUndoToast(none), null);
     if (loading) return (showUndoToast("One moment, the folder is still opening"), null);
     // A step on another drive than the open one waits there: each drive has its own
-    // catalog and its own Trash, and this one's would be written to.
-    const file = filesOf(e)[0];
+    // catalog and its own Trash, and this one's would be written to. A move finds the
+    // drives of its files by itself.
+    const file = e.kind === "move" ? undefined : filesOf(e)[0];
     const root = e.kind === "delete" ? e.root : file ? rootForDir(parentOf(file)) : "";
     if (!root || samePath(root, libInfo?.root ?? "") || (e.kind === "delete" && deleting?.run === e.run)) return e;
     showUndoToast(`${e.label}: that is on ${driveLabelOf(root)}. Open a folder there first`);

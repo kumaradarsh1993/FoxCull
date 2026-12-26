@@ -227,6 +227,16 @@ pub(crate) fn drive(app: &AppHandle) -> Result<Drive, String> {
     Ok(Drive { db, file, root, real, recycle, lib, cache, number })
 }
 
+/// The drive these files are on. It needn't be the open one: they are pasted into a
+/// folder on another drive, or brought back from there.
+pub(crate) fn drive_of_files(app: &AppHandle, paths: &[String]) -> Result<Drive, String> {
+    let open = drive(app)?;
+    match paths.first().and_then(|p| drives::root_of(p)) {
+        Some(root) if root != open.root => drive_at(&app.state::<AppState>().data_root, &root),
+        _ => Ok(open),
+    }
+}
+
 /// Another drive than the one in use, to put files on. Its catalog is made when
 /// it has none; an error when it takes no marks.
 pub(crate) fn drive_at(data_root: &Path, root: &Path) -> Result<Drive, String> {
