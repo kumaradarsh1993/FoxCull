@@ -109,6 +109,8 @@
   let activeIndex = $state(0);
   let selected = $state.raw<ReadonlySet<string>>(new Set());
   let selectionAnchor = $state<string | null>(null);
+  // (Up here because the effect that keeps your place runs at once, and closes it.)
+  let menu = $state<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
   let draggingPaths = $state<string[]>([]);
   let cutPaths = $state<string[]>([]);
   let movingFiles = $state(false);
@@ -3501,7 +3503,6 @@
   }
 
   // ── right-click context menu (replaces the webview's native menu) ─────────
-  let menu = $state<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
 
   async function copyPath(p: string) {
     try {
