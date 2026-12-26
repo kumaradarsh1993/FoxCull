@@ -5,20 +5,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
-use crate::catalog::Catalog;
 use crate::commands::{
-    canonical_active_root, canonical_lib_dir, emit_job, job_finished, job_token, rel_of, uniquify,
+    canonical_active_root, canonical_lib_dir, emit_job, job_finished, job_token, uniquify,
     validate_active_media_file, Activity, AppState,
 };
 use crate::develop::{self, Channels, Develop};
 use crate::develop_cmds::{side_by_side, Failed};
 use crate::exif_write::{self, Facts};
+use crate::library::Drive;
 use crate::media::{self, Kind};
 use crate::raw_decode::Size;
 use crate::{photo, raw};
@@ -65,9 +66,10 @@ pub struct ExportOptions {
     /// Sharpen a little when the photo gets smaller.
     pub sharpen: bool,
     pub keep_location: bool,
-    /// Rating, colour, tags and events go to the new file too.
+    /// Rating, colour, pick, tags and events go to the new file too.
     pub copy_marks: bool,
-    /// Mark the original as rejected once its JPEG is there and checked.
+    /// Mark a RAW as rejected once the JPEG made from its own data is there and
+    /// checked. One made from the camera's preview is no reason to let the RAW go.
     pub reject_originals: bool,
 }
 
@@ -101,6 +103,8 @@ pub struct PhotosOutcome {
     pub copied: usize,
     /// RAWs whose own data couldn't be read: made from the camera's JPEG inside.
     pub from_preview: Vec<Failed>,
+    /// RAWs that were marked as rejected.
+    pub rejected: Vec<String>,
     pub failed: Vec<Failed>,
     /// Not photos (videos).
     pub skipped: usize,
@@ -124,8 +128,16 @@ pub async fn export_photos(
     let root = canonical_active_root(&state.root.lock().clone())?;
     let lib = canonical_lib_dir(&state.lib_dir.lock().clone());
     let given = paths.len();
-    let photos: Vec<String> = paths.into_iter().filter(|p| crate::develop_cmds::is_photo(p)).collect();
-    for p in &photos {
+    // Everything that belongs to the open drive is taken now: another one may be
+    // opened long before the last photo is done. Its photos went out without their
+    // edits then, and the marks landed in the other drive's catalog.
+    let drive = crate::library::drive(&app).map_err(|e| crate::log::line(&format!("EXPORT without marks: {e}"))).ok();
+    let photos: Vec<Photo> = paths
+        .into_iter()
+        .filter(|p| crate::develop_cmds::is_photo(p))
+        .map(|p| Photo { develop: crate::developed::of(Path::new(&p)), path: p })
+        .collect();
+    for Photo { path: p, .. } in &photos {
         // Refuses files outside the library. One that has gone missing is reported
         // with the others instead of stopping all of them.
         if Path::new(p).exists() {
@@ -139,7 +151,7 @@ pub async fn export_photos(
         return Err("a subfolder needs a plain name".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let mut out = run(&app, &photos, &options, &job);
+        let mut out = run(&app, drive.as_ref(), &photos, &options, &job);
         out.skipped = given - photos.len();
         Ok(out)
     })
@@ -147,7 +159,13 @@ pub async fn export_photos(
     .map_err(|e| e.to_string())?
 }
 
-fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> PhotosOutcome {
+/// A photo as it was when the export was asked for.
+struct Photo {
+    path: String,
+    develop: Option<Arc<Develop>>,
+}
+
+fn run(app: &AppHandle, drive: Option<&Drive>, photos: &[Photo], o: &ExportOptions, job: &str) -> PhotosOutcome {
     let stop = job_token(job);
     let total = photos.len() as u64;
     let label = if total == 1 { "Exporting 1 photo".to_string() } else { format!("Exporting {total} photos") };
@@ -155,23 +173,25 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
         emit_job(app, Activity { id: job.to_string(), label: label.clone(), done, total, state: state.into(), detail, cancellable: state == "running", ..Default::default() });
     };
     tell(0, "running", None);
-    let root = app.state::<AppState>().root.lock().clone();
     let out = Mutex::new(PhotosOutcome::default());
     let done = AtomicUsize::new(0);
-    side_by_side(photos, |path| {
+    side_by_side(photos, |Photo { path, develop }| {
         crate::procs::hold(job, &stop);
         if stop.load(Ordering::SeqCst) || out.lock().stopped_by.is_some() {
             return;
         }
         let src = Path::new(path);
-        let settings = crate::developed::of(src);
-        match one(src, settings.as_deref(), o, &|| stop.load(Ordering::SeqCst)) {
+        match one(src, develop.as_deref(), o, &|| stop.load(Ordering::SeqCst)) {
             Ok(Some(r)) => {
                 let to = r.file.to_string_lossy().into_owned();
-                if let Err(e) = carry_marks(app, &root, path, &to, o) {
-                    crate::log::line(&format!("EXPORT marks {path:?}: {e}"));
-                }
+                let spare = o.reject_originals && r.note.is_none() && media::classify(src) == Kind::Raw;
+                let marked = drive.map_or(Ok(false), |d| marks(d, path, &to, o.copy_marks, spare));
                 let mut out = out.lock();
+                match marked {
+                    Ok(true) => out.rejected.push(path.clone()),
+                    Ok(false) => {}
+                    Err(e) => crate::log::line(&format!("EXPORT marks {path:?}: {e}")),
+                }
                 out.copied += r.copied as usize;
                 out.bytes += r.bytes;
                 out.original_bytes += std::fs::metadata(src).map_or(0, |m| m.len());
@@ -237,24 +257,28 @@ fn run(app: &AppHandle, photos: &[String], o: &ExportOptions, job: &str) -> Phot
     out
 }
 
-/// The new file inherits what was recorded about the original, except settings
-/// that are already in its pixels; then the original is marked if that was asked.
-fn carry_marks(app: &AppHandle, root: &Option<PathBuf>, from: &str, to: &str, o: &ExportOptions) -> Result<(), String> {
-    let catalog = app.state::<Catalog>();
-    let (from, inside) = (rel_of(root, from), root.as_ref().is_some_and(|r| Path::new(to).starts_with(r)));
-    let to = rel_of(root, to);
-    if o.copy_marks && inside {
-        catalog.copy_media_entries(&[(from.clone(), to.clone())]).map_err(|e| e.to_string())?;
-        catalog.set_develops(&[(to.clone(), None)]).map_err(|e| e.to_string())?;
-        if o.reject_originals {
-            // A RAW rejected earlier so that its JPEG replaces it: the JPEG stays.
-            catalog.set_flag(&to, None).map_err(|e| e.to_string())?;
+/// The new file inherits what was recorded about the original (`carry`), except
+/// settings that are already in its pixels, and except a reject: a JPEG made from a
+/// rejected RAW would go with it at the next "Delete rejected". Then the original is
+/// marked as rejected, if it is no longer needed (`spare`): the answer.
+fn marks(drive: &Drive, from: &str, to: &str, carry: bool, spare: bool) -> Result<bool, String> {
+    let inside = |p: &str| Path::new(p).strip_prefix(&drive.root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
+    let Some(from) = inside(from) else { return Ok(false) };
+    if let Some(to) = inside(to).filter(|_| carry) {
+        let mut rows = Vec::new();
+        for mut m in drive.db.export_entries(&[from.clone()]) {
+            m.develop = None;
+            if let Some((_, _, flag)) = &mut m.decision {
+                *flag = flag.take().filter(|f| f != "reject");
+            }
+            rows.push((to.clone(), m));
         }
+        drive.db.import_entries(&rows).map_err(|e| e.to_string())?;
     }
-    if o.reject_originals {
-        catalog.set_flag(&from, Some("reject".into())).map_err(|e| e.to_string())?;
+    if spare {
+        drive.db.set_flag(&from, Some("reject".into())).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(spare)
 }
 
 struct Done {
@@ -305,12 +329,15 @@ fn stays(src: &Path, o: &ExportOptions) -> bool {
 /// the original's facts as an EXIF block.
 fn picture(src: &Path, d: Option<&Develop>, o: &ExportOptions, stopped: &dyn Fn() -> bool) -> Result<Option<Bytes>, String> {
     if d.is_none() && stays(src, o) {
-        let size = image::image_dimensions(src).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+        let size = size_of(&bytes)?;
         if o.max_edge.is_none_or(|m| size.0.max(size.1) <= m) {
-            let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
-            let bytes = if o.keep_location { bytes } else { exif_write::without_location(&bytes) };
-            let facts = exif_write::for_copy_of(src, &Facts { w: size.0, h: size.1, location: false });
-            return Ok(Some((bytes, size, None, true, facts)));
+            // One the location can't be taken out of for sure is made anew instead.
+            let bytes = if o.keep_location { Some(bytes) } else { exif_write::without_location(&bytes) };
+            if let Some(bytes) = bytes {
+                let facts = exif_write::for_copy_of(src, &Facts { w: size.0, h: size.1, location: false });
+                return Ok(Some((bytes, size, None, true, facts)));
+            }
         }
     }
     let size = o.max_edge.map_or(Size::Full, |e| Size::Edge(e as usize));
@@ -413,19 +440,26 @@ fn inside(j: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// Read the finished file back before it counts: its size, and (for one we made)
-/// all of its data, at an eighth of the size.
+/// Pixels across and down of a picture of any kind, whatever its name says.
+fn size_of(file: &[u8]) -> Result<(u32, u32), String> {
+    let r = image::ImageReader::new(std::io::Cursor::new(file)).with_guessed_format().map_err(|e| e.to_string())?;
+    r.into_dimensions().map_err(|e| e.to_string())
+}
+
+/// Read the finished file back before it counts: the size of a copy (which can be a
+/// PNG), and of a JPEG we made all of its data, at an eighth of the size.
 fn check(jpeg: &[u8], size: (u32, u32), ours: bool) -> Result<(), String> {
+    if !ours {
+        return if size_of(jpeg)? == size { Ok(()) } else { Err("the new file has the wrong size".into()) };
+    }
     let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg));
     d.read_info().map_err(|e| format!("the new JPEG can't be read: {e}"))?;
     let i = d.info().ok_or("the new JPEG can't be read")?;
     if (i.width as u32, i.height as u32) != size {
         return Err("the new JPEG has the wrong size".into());
     }
-    if ours {
-        d.scale(i.width / 8 + 1, i.height / 8 + 1).map_err(|e| e.to_string())?;
-        d.decode().map_err(|e| format!("the new JPEG can't be read: {e}"))?;
-    }
+    d.scale(i.width / 8 + 1, i.height / 8 + 1).map_err(|e| e.to_string())?;
+    d.decode().map_err(|e| format!("the new JPEG can't be read: {e}"))?;
     Ok(())
 }
 
@@ -576,11 +610,38 @@ mod tests {
         let copy = one(&dir.join("a.jpg"), None, &o, &|| false).unwrap().unwrap();
         assert!(copy.copied);
         assert_eq!(std::fs::read(&copy.file).unwrap(), std::fs::read(dir.join("a.jpg")).unwrap());
+        // A PNG, a WebP and a GIF nobody touched stay what they are.
+        for ext in ["png", "webp", "gif"] {
+            let src = dir.join(format!("b.{ext}"));
+            image::DynamicImage::from(image::RgbImage::from_raw(400, 300, scene(400, 300)).unwrap()).save(&src).unwrap();
+            let r = one(&src, None, &o, &|| false).unwrap().unwrap();
+            assert_eq!((r.copied, r.file), (true, dir.join(format!("b (2).{ext}"))));
+        }
         // Stopped, or impossible: no file and no leftovers.
         let before = std::fs::read_dir(&dir).unwrap().count();
         assert!(one(&src, None, &o, &|| true).unwrap().is_none());
         assert!(one(&dir.join("gone.NEF"), None, &o, &|| false).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A JPEG made from a rejected RAW is no reject: "Delete rejected" would take it.
+    #[test]
+    fn a_reject_stays_with_the_original() {
+        let dir = std::env::temp_dir().join(format!("foxcull-photo-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let drive = Drive { db: crate::catalog::Catalog::open(&dir.join("c.sqlite")).unwrap(), root: dir.clone(), recycle: dir.clone() };
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let flag = |rel: &str| drive.db.export_entries(&[rel.to_string()]).remove(0).decision.map(|d| (d.0, d.2));
+        drive.db.set_rating("a.NEF", 4).unwrap();
+        drive.db.set_flag("a.NEF", Some("reject".into())).unwrap();
+        assert_eq!(marks(&drive, &at("a.NEF"), &at("a.jpg"), true, false), Ok(false));
+        assert_eq!(flag("a.jpg"), Some((4, None)));
+        drive.db.set_flag("b.NEF", Some("pick".into())).unwrap();
+        assert_eq!(marks(&drive, &at("b.NEF"), &at("b.jpg"), true, true), Ok(true));
+        assert_eq!((flag("b.jpg"), flag("b.NEF")), (Some((0, Some("pick".into()))), Some((0, Some("reject".into())))));
+        drop(drive);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

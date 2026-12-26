@@ -29,6 +29,33 @@ pub fn set_all(rows: HashMap<String, Arc<Develop>>) {
     KNOWN.write().by_rel = rows;
 }
 
+/// Settings that were just saved in the open library; `None` = taken away. Only
+/// these: reading all of them again after every save took longer the more photos
+/// had any.
+pub fn changed(rows: Vec<(String, Option<Arc<Develop>>)>) {
+    KNOWN.write().put(rows);
+}
+
+/// The same from a job that saves with a connection of its own. Its drive may not be
+/// the open one any more, where the same path is another photo.
+pub fn changed_on(root: &Path, rows: Vec<(String, Option<Arc<Develop>>)>) {
+    let mut known = KNOWN.write();
+    if known.root.as_deref() == Some(root) {
+        known.put(rows);
+    }
+}
+
+impl Known {
+    fn put(&mut self, rows: Vec<(String, Option<Arc<Develop>>)>) {
+        for (rel, d) in rows {
+            match d.filter(|d| !d.is_neutral()) {
+                Some(d) => self.by_rel.insert(rel, d),
+                None => self.by_rel.remove(&rel),
+            };
+        }
+    }
+}
+
 /// The settings of the photo at `path`, if it has any.
 pub fn of(path: &Path) -> Option<Arc<Develop>> {
     let known = KNOWN.read();
@@ -48,6 +75,17 @@ fn rel(root: &Path, path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save changes its own rows only, and a job never those of another drive.
+    #[test]
+    fn a_save_changes_its_own_rows() {
+        let d = |exposure: f32| Some(Arc::new(Develop { exposure, ..Default::default() }));
+        let mut k = Known { root: Some("E:".into()), by_rel: HashMap::new() };
+        k.put(vec![("a".into(), d(1.0)), ("b".into(), d(2.0)), ("c".into(), d(0.0))]);
+        k.put(vec![("a".into(), None), ("b".into(), d(3.0)), ("z".into(), None)]);
+        assert_eq!(k.by_rel.len(), 1);
+        assert_eq!(k.by_rel["b"].exposure, 3.0);
+    }
 
     #[test]
     fn paths_find_their_settings_in_either_form() {

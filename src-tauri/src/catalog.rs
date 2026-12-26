@@ -70,10 +70,13 @@ fn develops_in(conn: &Connection) -> HashMap<String, Arc<Develop>> {
     let Ok(mut st) = conn.prepare("SELECT rel, json FROM develops") else { return HashMap::new() };
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
     let Ok(rows) = rows else { return HashMap::new() };
-    rows.flatten()
-        .filter_map(|(rel, json)| Some((rel, Arc::new(serde_json::from_str::<Develop>(&json).ok()?.clean()))))
-        .filter(|(_, d)| !d.is_neutral())
-        .collect()
+    rows.flatten().filter_map(|(rel, json)| Some((rel, develop_from(&json)?))).collect()
+}
+
+/// Settings as they are applied; none for a row that does nothing or can't be read.
+fn develop_from(json: &str) -> Option<Arc<Develop>> {
+    let d = serde_json::from_str::<Develop>(json).ok()?.clean();
+    (!d.is_neutral()).then(|| Arc::new(d))
 }
 
 #[derive(Serialize, Clone)]
@@ -176,6 +179,22 @@ impl Catalog {
         if self.main.load(Ordering::SeqCst) {
             crate::developed::set_all(develops_in(conn));
         }
+    }
+
+    /// The same after a save: only the photos it was about are read again.
+    fn tell_changed<'a>(&self, conn: &Connection, rels: impl IntoIterator<Item = &'a String>) {
+        if !self.main.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(mut st) = conn.prepare("SELECT json FROM develops WHERE rel = ?1") else { return };
+        let rows = rels
+            .into_iter()
+            .map(|rel| {
+                let json = st.query_row([rel], |r| r.get::<_, String>(0)).ok();
+                (rel.clone(), json.and_then(|j| develop_from(&j)))
+            })
+            .collect();
+        crate::developed::changed(rows);
     }
 
     /// The same one again, after its drive was away.
@@ -760,7 +779,7 @@ impl Catalog {
             };
         }
         tx.commit()?;
-        self.tell_developed(&conn);
+        self.tell_changed(&conn, rows.iter().map(|(rel, _)| rel));
         Ok(())
     }
 
@@ -1061,7 +1080,7 @@ impl Catalog {
             crate::library_db::forget_caches(&conn, rel);
         }
         if conn.commit().is_ok() {
-            self.tell_developed(&guard);
+            self.tell_changed(&guard, rels);
         }
     }
 
@@ -1140,7 +1159,7 @@ impl Catalog {
             tx.execute("DELETE FROM dir_counts", [])?;
         }
         tx.commit()?;
-        self.tell_developed(&conn);
+        self.tell_changed(&conn, pairs.iter().flat_map(|(from, to)| [from, to]));
         Ok(())
     }
 
@@ -1264,7 +1283,7 @@ impl Catalog {
             tx.execute("DELETE FROM dir_counts", [])?;
         }
         tx.commit()?;
-        self.tell_developed(&conn);
+        self.tell_changed(&conn, rows.iter().map(|(rel, _)| rel));
         Ok(())
     }
 
