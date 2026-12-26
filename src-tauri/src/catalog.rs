@@ -1432,6 +1432,46 @@ mod transfer_tests {
     /// segments, cached dates and lengths, and its events (matched by name,
     /// created in the destination catalog when it has no such event).
     /// Develop settings go wherever the file goes, and go away with it.
+    fn open(tag: &str) -> (super::Catalog, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("foxcull-cat-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        (super::Catalog::open(&d.join("catalog.sqlite")).unwrap(), d)
+    }
+
+    /// Nothing known about a file is no reason to forget what is known here.
+    #[test]
+    fn an_empty_record_replaces_nothing() {
+        let (c, d) = open("empty");
+        c.set_rating("a.jpg", 5).unwrap();
+        c.add_tag_many(&["a.jpg".into()], "lake").unwrap();
+        c.set_missing(&["a.jpg".into()]).unwrap();
+        c.import_entries(&[("a.jpg".into(), super::MediaMeta::default())]).unwrap();
+        let m = c.export_entries(&["a.jpg".into()]).unwrap().remove(0);
+        assert_eq!((m.decision.map(|x| x.0), m.tags), (Some(5), vec!["lake".to_string()]));
+        // It is there, though: that much an empty record says.
+        assert!(c.missing_under("").is_empty());
+        // One that says something counts, whole.
+        c.import_entries(&[("a.jpg".into(), super::MediaMeta { decision: Some((2, None, None)), ..Default::default() })]).unwrap();
+        let m = c.export_entries(&["a.jpg".into()]).unwrap().remove(0);
+        assert_eq!((m.decision.map(|x| x.0), m.tags.len()), (Some(2), 0));
+        drop(c);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `_` and `%` in a folder's name are letters like any other.
+    #[test]
+    fn missing_files_of_one_folder_only() {
+        let (c, d) = open("under");
+        let all = ["100%/a.jpg", "1000/a.jpg", "Trip_1/a.jpg", "Trip_1/Day/b.jpg", "Trip_10/a.jpg", "TripA1/a.jpg", "top.jpg"].map(String::from);
+        c.set_missing(&all).unwrap();
+        assert_eq!(c.missing_under("Trip_1"), ["Trip_1/Day/b.jpg", "Trip_1/a.jpg"]);
+        assert_eq!(c.missing_under("100%"), ["100%/a.jpg"]);
+        assert_eq!(c.missing_under("").len(), all.len());
+        drop(c);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn develop_settings_follow_the_file() {
         let dir = std::env::temp_dir().join(format!("foxcull-develops-{}", std::process::id()));
