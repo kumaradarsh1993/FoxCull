@@ -222,8 +222,10 @@ fn edit_crop(frame: CropFrame, src: (u32, u32), out: (u32, u32)) -> (f64, f64, f
 fn name_for(dir: &Path, date: &str, src: &Path, ext: &str, taken: &mut HashSet<String>) -> PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "clip".into());
     let date: String = date.chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect();
-    // A clip of a clip has the date already.
-    let head = if date.is_empty() || stem.starts_with(&date) { stem } else { format!("{date} {stem}") };
+    // A clip of a clip has the date already, and the right one: its own is the
+    // day it was exported.
+    let dated = stem.len() > 10 && stem.bytes().take(10).enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    let head = if date.is_empty() || dated { stem } else { format!("{date} {stem}") };
     if taken.is_empty() {
         taken.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| Path::new(&e.file_name()).with_extension("").to_string_lossy().to_lowercase()));
         taken.insert(String::new());
@@ -615,6 +617,9 @@ mod tests {
         assert_eq!(next("E:/a/DJI_0679.MP4"), "2026-10-12 DJI_0679 3.mp4");
         assert_eq!(next("E:/a/DJI_0680.MP4"), "2026-10-12 DJI_0680 1.mp4");
         assert_eq!(next("E:/FoxCull Clips/2026-10-12 DJI_0680 1.mp4"), "2026-10-12 DJI_0680 1 1.mp4");
+        // The day of a clip is the day it was exported; its video's stays.
+        assert_eq!(next("E:/FoxCull Clips/2026-01-15 DJI_0668 1.mp4"), "2026-01-15 DJI_0668 1 1.mp4");
+        assert_eq!(next("E:/a/2026-notes.mp4"), "2026-10-12 2026-notes 1.mp4");
         let _ = std::fs::remove_dir_all(dir);
     }
 
