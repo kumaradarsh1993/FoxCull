@@ -117,6 +117,31 @@ fn a_name_that_was_taken_meanwhile() {
     assert!(whole(&marks(&d, "Picks/a (2).jpg")) && idle(&d));
 }
 
+/// The same, and the catalog takes nothing any more just then: the file before it
+/// has its new place already. "Nothing was moved" has to be true.
+#[test]
+fn a_taken_name_and_a_catalog_that_gives_up() {
+    let t = scratch("both");
+    let d = open(&t);
+    for n in ["a", "b"] {
+        put(&t, &format!("Trip/{n}.jpg"), n);
+        d.db.set_rating(&format!("Trip/{n}.jpg"), 5).unwrap();
+    }
+    let quick = |from: &Path, to: &Path| {
+        if to.ends_with("b.jpg") {
+            std::fs::write(to, "theirs").unwrap();
+            d.db.conn.lock().execute_batch("PRAGMA query_only = 1").unwrap();
+        }
+        place::rename_new(from, to)
+    };
+    assert!(rename_batch(&d, Kind::Move, false, &[item(&d, "Trip/a.jpg", "Picks"), item(&d, "Trip/b.jpg", "Picks")], &quick).is_err());
+    d.db.conn.lock().execute_batch("PRAGMA query_only = 0").unwrap();
+    assert_eq!((read(&t, "Trip/a.jpg").as_deref(), read(&t, "Trip/b.jpg").as_deref(), read(&t, "Picks/a.jpg")), (Some("a"), Some("b"), None));
+    assert_eq!((stars(&d, "Trip/a.jpg"), stars(&d, "Trip/b.jpg")), (5, 5));
+    finish(&d, &nobody);
+    assert_eq!((idle(&d), read(&t, "Picks/b.jpg").as_deref()), (true, Some("theirs")));
+}
+
 /// The power goes out at each step, and the drive is opened again.
 #[test]
 fn a_move_on_one_drive_that_ended_half_way() {

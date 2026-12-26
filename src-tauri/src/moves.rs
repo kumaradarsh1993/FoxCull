@@ -397,11 +397,17 @@ pub(crate) fn rename_batch(d: &Drive, kind: Kind, undo: bool, items: &[Item], re
         while let Ok((to, row)) = e {
             match rename(&it.src, &to.to) {
                 Ok(()) => break,
-                // The name was free a moment ago. The next one.
+                // The name was free a moment ago. The next one. (Without a note of
+                // it this file stays; the ones before it go on to their marks.)
                 Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {
-                    *to = names.next(&it.dir, &it.dir_key, &it.name).map_err(said)?;
-                    row.dst = to.key.clone();
-                    d.db.write_down(std::slice::from_ref(row)).map_err(said)?;
+                    let next = names.next(&it.dir, &it.dir_key, &it.name).and_then(|next| {
+                        row.dst = next.key.clone();
+                        d.db.write_down(std::slice::from_ref(row)).map(|_| next)
+                    });
+                    match next {
+                        Ok(next) => *to = next,
+                        Err(why) => *e = Err(io::Error::other(said(why))),
+                    }
                 }
                 Err(why) => *e = Err(why),
             }
@@ -582,8 +588,11 @@ pub(crate) fn carry_batch(d: &Drive, there: &There, copy: bool, loads: &[Load]) 
                 Ok(()) => break,
                 Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {
                     cross_out(&[(l, to)]);
-                    *to = names.next(&l.dir, &l.dir_key, &l.name).map_err(said_there)?;
-                    write(&[(l, to, *stamp, m)])?;
+                    let next = names.next(&l.dir, &l.dir_key, &l.name).map_err(said_there).and_then(|next| write(&[(l, &next, *stamp, m)]).map(|_| next));
+                    match next {
+                        Ok(next) => *to = next,
+                        Err(why) => *e = Err(io::Error::other(why)),
+                    }
                 }
                 Err(why) => {
                     cross_out(&[(l, to)]);
