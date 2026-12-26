@@ -1056,14 +1056,15 @@
   const SAVE_FIRST_MS = 4000;
   let unsaved = $derived(saves.waiting || develop.dirty);
   let toldUnsaved = false;
+  function tellUnsaved(on: boolean) {
+    if (on !== toldUnsaved) void api.unsaved(on).catch(() => {});
+    toldUnsaved = on;
+  }
+  saves.leaves = () => tellUnsaved(true);
   $effect(() => {
-    const tell = (on: boolean) => {
-      if (on !== toldUnsaved) void api.unsaved(on).catch(() => {});
-      toldUnsaved = on;
-    };
-    if (unsaved) return tell(true);
+    if (unsaved) return tellUnsaved(true);
     // (Not after each mark: culling sets one every second.)
-    const t = setTimeout(() => tell(false), 300);
+    const t = setTimeout(() => tellUnsaved(false), 300);
     return () => clearTimeout(t);
   });
   let quitting = false;
@@ -2587,6 +2588,12 @@
     ask = null;
     askValue = "";
     await a?.onconfirm?.(value);
+  }
+  function runOther() {
+    // Taken before the question goes: "Stop and close" did nothing at all.
+    const other = ask?.other;
+    ask = null;
+    other?.run();
   }
   /** The open drive can't be written to: nothing is marked that would be lost.
    *  True = leave it; the line over the photos says why. */
@@ -5406,8 +5413,7 @@
           {#if ask.onconfirm}
             <button class="askBtn" onclick={() => (ask = null)}>Cancel</button>
             {#if ask.other}
-              {@const other = ask.other}
-              <button class="askBtn" onclick={() => { ask = null; other.run(); }}>{other.label}</button>
+              <button class="askBtn" onclick={runOther}>{ask.other.label}</button>
             {/if}
             <button class="askBtn primary" disabled={!!ask.input && !askValue.trim()} onclick={runAsk}>{ask.confirmLabel ?? "Confirm"}</button>
           {:else}

@@ -68,6 +68,9 @@ export class Saves {
   opening: () => boolean = () => false;
   /** Something is on its way: closing now would lose it. */
   waiting = $state(false);
+  /** Called before the first save goes out, not after: with a catalog that is locked
+   *  the app hears nothing more until that save has given up. Set by the library. */
+  leaves: () => void = () => {};
   /** How the other kinds go back on screen. */
   private shows = new Map<Field, (to: Shown[]) => void>();
   /** The drive that is open. */
@@ -205,6 +208,7 @@ export class Saves {
   }
 
   private go() {
+    if (!this.waiting) this.leaves();
     this.waiting = true;
     this.busy ??= this.work().finally(() => {
       this.busy = null;
