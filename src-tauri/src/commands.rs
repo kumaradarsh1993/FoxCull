@@ -7306,6 +7306,9 @@ fn restore(app: &AppHandle, stored: Vec<String>, undo: bool) -> RestoreOutcome {
     }
     crate::library::reread_catalog(app);
     crate::trash_can::write_index(&d.recycle, &d.db);
+    if let Some(why) = &out.why {
+        crate::log::line(&format!("RESTORE {} of {} stayed in the Trash: {why}", out.failed.len(), stored.len()));
+    }
     let said = format!("Restored {} file{}", out.restored, if out.restored == 1 { "" } else { "s" });
     progress.end_with(if out.cancelled { "cancelled" } else { "done" }, (!out.cancelled).then_some(said.clone()), out.cancelled.then_some(said));
     out

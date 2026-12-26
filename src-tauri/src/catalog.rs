@@ -284,7 +284,10 @@ impl Catalog {
     }
 
     fn open_conn(path: &Path) -> rusqlite::Result<Connection> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
+        // A change waits for its turn at the start. One that begins by reading and
+        // then finds that somebody has written is refused at once, without waiting.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS decisions (

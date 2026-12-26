@@ -478,6 +478,41 @@ fn a_file_that_is_in_use_is_waited_for() {
     assert_eq!((stars(&d, "Trip/c.jpg"), stars(&d, "Picks/a.jpg"), d.db.list_trash().len(), idle(&d)), (5, 5, 0, true));
 }
 
+/// The page saves on its own connection while a job moves files on another. One
+/// waits for the other; "database is locked" is for a program that never lets go.
+#[test]
+fn the_page_saves_while_files_move() {
+    let a = scratch("saves");
+    let (d, page) = (open(&a), open(&a));
+    for i in 0..10 {
+        put(&a, &format!("Trip/{i}.jpg"), "x");
+        d.db.set_rating(&format!("Trip/{i}.jpg"), 5).unwrap();
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0.. {
+                page.db.set_rating_many(&[format!("Other/{}.jpg", i % 50)], i % 5).unwrap();
+                if done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+        let went: Vec<String> = (0..60)
+            .flat_map(|_| {
+                let there: Vec<Item> = (0..10).map(|i| to_trash(&d, &format!("Trip/{i}.jpg"))).collect();
+                let gone = rename_batch(&d, Kind::Trash, false, &there, &place::rename_new);
+                let back: Vec<Item> = (0..10).map(|i| Item { src: d.recycle.join(format!("{i}.jpg")), key: format!("{i}.jpg"), dir: d.real.join("Trip"), dir_key: "Trip".into(), name: format!("{i}.jpg") }).collect();
+                [gone.err(), rename_batch(&d, Kind::Back, true, &back, &place::rename_new).err()]
+            })
+            .flatten()
+            .collect();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(went, Vec::<String>::new());
+    });
+    assert!((0..10).all(|i| stars(&d, &format!("Trip/{i}.jpg")) == 5));
+}
+
 /// Closing asks for the lock twice. The second time used to wait for the first, in
 /// vain and for 20 seconds.
 #[test]
