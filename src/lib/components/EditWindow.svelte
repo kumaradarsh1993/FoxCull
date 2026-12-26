@@ -10,6 +10,7 @@
   import { chordOf, keyOf, keymap, KEYS, type KeyId } from "$lib/edit/keys";
   import { baseName, learn, type Plan } from "$lib/edit/export";
   import { filmName, firstPath, newFilm, pack, unpack, type Film } from "$lib/edit/film-file";
+  import { Keeper, type Doc } from "$lib/edit/keeper";
   import { DO_LABEL, clipsFromDrop, films, hearFilm, isClipDrag, tellFilm, type FilmDo, type FilmHead } from "$lib/edit/films";
   import { isMac } from "$lib/platform";
   import EditStudio, { type AddResult } from "./EditStudio.svelte";
@@ -52,26 +53,43 @@
   // seconds later. A close can come sooner than that: the last thing the page
   // does is leave the film in local storage, and the next start files it.
   // One per film: what couldn't be saved stays until it is, whichever is open.
+  // Whether a film is safe, only the keeper says (keeper.ts).
   const LEFT = "foxcull-film-left";
   const leftAt = (id: string) => `${LEFT}:${id}`;
-  function putBy(id: string, json: string) {
-    try {
-      localStorage.setItem(leftAt(id), JSON.stringify({ id, json }));
-    } catch {
-      /* the next save may still get through */
-    }
-  }
-  let kept = ""; // the text on its way to its file
-  let saved = ""; // the text that is in it
   let onDisk = false;
+  let pictured = "";
+  let trouble = 0;
+  const keeper = new Keeper({
+    save: films.save,
+    put: ({ id, json }) => {
+      try {
+        localStorage.setItem(leftAt(id), JSON.stringify({ id, json }));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+    done: (d, newest) => {
+      if (newest) localStorage.removeItem(leftAt(d.id)); // it was for a page that never got this far
+      if (meta.id !== d.id) return;
+      onDisk = true;
+      if (trouble) dismiss(trouble);
+      trouble = 0;
+      const first = firstPath(d.core[0] as Film["edit"]);
+      if (first && first !== pictured) {
+        pictured = first;
+        void films.picture(d.id, first);
+      }
+    },
+    failed: (_, why, open) => {
+      if (!open) return void notify(`The last changes to that film couldn't be saved: ${why}. FoxCull kept them, and they're there when you open it.`, { warn: true, stay: true });
+      if (!notices.some((n) => n.id === trouble)) trouble = notify(`This film can't be saved right now: ${why}. It stays open, and FoxCull keeps trying.`, { warn: true, action: { label: "Try again", run: () => void keep() } });
+      keepIn(10_000);
+    },
+  });
   let timer: ReturnType<typeof setTimeout> | null = null;
   let due = 0;
-  let line: Promise<void> = Promise.resolve();
-  /** A save that fails is tried again quietly for a few seconds (the disk is
-   *  busy, a virus scanner has the file), like the marks in the library
-   *  (saves.svelte.ts). Then one notice says why, until it is saved. */
-  const PAUSES = [300, 700, 1500, 2500];
-  let trouble = 0;
   function keepIn(ms: number) {
     const at = Date.now() + ms;
     if (timer && due <= at) return;
@@ -79,63 +97,21 @@
     due = at;
     timer = setTimeout(() => void keep(), ms);
   }
-  function text(): string | null {
+  /** The open film as it stands. null: there is nothing to keep. */
+  function now(): Doc | null {
     if (!film || !studio) return null;
     const s = studio.snapshot();
     // An empty film nobody named isn't worth a place in the list.
     if (!onDisk && !meta.named && isEmpty(s.edit)) return null;
-    return pack({ ...$state.snapshot(meta), ...s });
+    return { id: meta.id, json: pack({ ...$state.snapshot(meta), ...s }), core: [s.edit, meta.name, meta.named] };
   }
   function keep(): Promise<void> {
     if (timer) clearTimeout(timer);
     timer = null;
-    const json = text();
-    if (json == null || json === kept) return line;
-    const { id } = meta;
-    const first = firstPath(studio!.snapshot().edit);
-    kept = json;
-    onDisk = true;
-    line = line.then(async () => {
-      for (let i = 0; ; i++) {
-        try {
-          await films.save(id, json);
-          break;
-        } catch (e) {
-          // A newer one is waiting behind this: that is the one to save.
-          if (i < PAUSES.length && meta.id === id && kept === json) {
-            await new Promise((r) => setTimeout(r, PAUSES[i]));
-            continue;
-          }
-          if (meta.id !== id) {
-            // Another film is open by now: nobody saves this one again today.
-            putBy(id, json);
-            notify(`The last changes to that film couldn't be saved: ${e}. FoxCull kept them, and they're there when you open it.`, { warn: true, stay: true });
-            return;
-          }
-          if (kept !== json) return;
-          kept = "";
-          if (!notices.some((n) => n.id === trouble)) trouble = notify(`This film can't be saved right now: ${e}. It stays open, and FoxCull keeps trying.`, { warn: true, action: { label: "Try again", run: () => void keep() } });
-          keepIn(10_000);
-          return;
-        }
-      }
-      if (meta.id === id) saved = json;
-      if (trouble) {
-        dismiss(trouble);
-        trouble = 0;
-      }
-      localStorage.removeItem(leftAt(id)); // it was for a page that never got this far
-      if (first && first !== pictured) {
-        pictured = first;
-        await films.picture(id, first);
-      }
-    });
-    return line;
+    return keeper.keep(now());
   }
-  let pictured = "";
   function leave() {
-    const json = text();
-    if (json != null && json !== saved) putBy(meta.id, json);
+    keeper.leave(now());
     void keep();
   }
   /** What was left behind: by the last session, or (`one`) of the film about to
@@ -182,10 +158,11 @@
     tellFilm("main", "film-now", { id: meta.id, name: meta.name, clips: clipsOf(edit).length, paths: [...new Set(clipsOf(edit).map((c) => c.path))] });
   }
 
+  /** Only after `putAway`, or with no film open. */
   async function mount(f: Film, had: boolean) {
+    leave(); // nothing, unless somebody forgot
     meta = { id: f.id, name: f.name, named: f.named, created: f.created, edited: f.edited };
-    kept = "";
-    saved = "";
+    keeper.begin(f.id);
     onDisk = had;
     pictured = had ? firstPath(f.edit) : "";
     forget();
@@ -204,7 +181,7 @@
   }
   async function open(id: string): Promise<boolean> {
     let f: Film | null = null;
-    await line; // its last save may still be on its way
+    await keeper.idle; // its last save may still be on its way
     await takeUp(id);
     try {
       // Still not in its file: then that is the film, not the older one.
@@ -218,14 +195,15 @@
     await mount({ ...f, id }, true);
     return true;
   }
-  /** Keep the open film and put it away. False: it can't be saved, so it stays. */
+  /** Keep the open film and put it away. False: it can't be saved, so it stays. The
+   *  only way out of a film. */
   async function putAway(): Promise<boolean> {
     if (!film) return true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (!(await keeper.settle(now))) return false;
     const { id, named } = meta;
     const nothing = studio && isEmpty(studio.snapshot().edit) && !named;
-    await keep();
-    const now = text();
-    if (now != null && now !== saved && kept !== saved) return false;
     film = null;
     forget();
     if (nothing && onDisk) await films.delete(id).catch(() => {});
@@ -241,8 +219,9 @@
   }
   const refresh = async () => (shelf = (await films.list().catch(() => ({ films: [] as FilmHead[] }))).films);
 
+  const NOT_SAVED = "The open film can't be saved right now, so it stays open and no new one was started.";
   async function startFilm(): Promise<void> {
-    if (!(await putAway())) throw new Error("the open film can't be saved, so it stays open");
+    if (!(await putAway())) throw NOT_SAVED;
     await refresh();
     await mount(newFilm(), false);
   }
@@ -255,6 +234,7 @@
   function rename(name: string, byHand = true) {
     meta.name = name;
     if (byHand) meta.named = true;
+    meta.edited = Date.now(); // or the next start takes the file for the newer one
     document.title = `${name} · FoxCull Edit`;
     keepIn(500);
     announceSoon();
@@ -283,7 +263,9 @@
 
   // ── bringing clips in ─────────────────────────────────────────────────────
   /** What the last few additions were, for the buttons under their message. */
-  const adds = new Map<number, { refs: ClipRef[]; undo: () => void }>();
+  const adds = new Map<number, { refs: ClipRef[]; undo: AddResult["undo"] }>();
+  /** Where he is: here, or in the library. */
+  const say = (text: string, stay: boolean) => (stay ? tellFilm("main", "film-said", { token: 0, text, warn: true, can: [] }) : notify(text, { warn: true }));
   let token = 0;
   const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
@@ -308,7 +290,9 @@
       // Dropped or pasted in here, he sees it. A line only for what he can't see.
       const seen = !o.stay && !o.other && !res.covered && res.segments <= res.clips && !there.length;
       const parts = res.segments > res.clips ? `, as the ${res.segments} parts marked in the library` : "";
-      if (!seen) said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
+      // Nothing to say then, and what was said about the clips before goes.
+      if (seen) said.push("");
+      else said.push(`${o.pasted ? "Pasted" : "Added"} ${what}${o.stay ? ` to “${meta.name}”` : ""}${res.where ? ` ${res.where}` : ""}${parts}.`);
       if (res.covered) said.push(`${res.clips + res.photos > 1 ? "They cover" : "It covers"} ${res.covered}. Hold Ctrl while dropping to move the rest aside instead.`);
       if (!seen) can.push("undo");
       if (o.other) can.push("new");
@@ -323,10 +307,10 @@
       if (adds.size > 6) adds.delete(adds.keys().next().value!);
     }
     const left: string[] = [];
+    if (res?.unread?.length) left.push(`${res.unread.length > 2 ? `${res.unread.length} files` : res.unread.join(" and ")} left out: ${res.unread.length === 1 ? "it" : "they"} can't be read right now.`);
     if (res?.missing) left.push(`${count(res.missing, "missing file")} left out: shown as “?” in the library.`);
     if (res?.other) left.push(`${count(res.other, "file")} left out: FoxCull can't edit ${res.other === 1 ? "it" : "them"}.`);
-    if (res?.unread.length) left.push(`${res.unread.length > 2 ? `${res.unread.length} files` : res.unread.join(" and ")} left out: ${res.unread.length === 1 ? "it" : "they"} can't be read right now.`);
-    if (!said.length && !left.length && !res?.paths.length && !res?.songs) left.push("Nothing to add.");
+    if (!said.length && !left.length) left.push("Nothing to add.");
     if (o.stay) tellFilm("main", "film-said", { token: id, text: [...said, ...left].join(" "), warn: !said.length, can });
     else {
       if (said.length) notify(said.join(" "), { about: "clips", actions: can.map((d) => ({ label: d === "again" && there.length > 1 ? "Add them again" : DO_LABEL[d], run: () => void act({ token: id, do: d }) })) });
@@ -339,23 +323,33 @@
     if (!a) return;
     adds.delete(id);
     if (what === "again") return void (await add(a.refs, { again: true, stay }));
-    a.undo();
+    // Kept before they are taken out: if it can't be, they stay where they are.
+    const refuse = () => (adds.set(id, a), say(NOT_SAVED, stay));
+    if (what === "new" && !(await keeper.settle(now))) return void refuse();
+    const back = a.undo();
     if (what === "new") {
+      if (!(await putAway())) return void (back?.(), refuse());
       await startFilm();
       await add(a.refs, { again: true, stay });
     } else if (stay) tellFilm("main", "film-said", { token: 0, text: `Taken out of “${meta.name}” again.`, warn: false, can: [] });
   }
 
   let taking: Promise<void> = Promise.resolve();
-  const drainInbox = (opening = false) => (taking = taking.then(() => drain(opening)).catch((e) => void notify(`Couldn't bring those in: ${e}`, { warn: true })));
+  const drainInbox = (opening = false) => (taking = taking.then(() => drain(opening)));
   /** `opening`: the window came up for them, so the owner is here now. */
   async function drain(opening = false) {
     const items = await api.takeToolInbox<EditInbox>("edit").catch(() => [] as EditInbox[]);
     for (const it of items) {
       if (it?.type !== "add" || !it.clips?.length) continue;
       const had = !!film && !studio?.isEmpty();
-      if (it.to === "new" || !film) await startFilm();
-      await add(it.clips, { stay: it.stay && had && !opening, other: had && it.to === "open", again: it.to === "new" });
+      const stay = !!it.stay && had && !opening;
+      // One that can't come in doesn't keep the others out.
+      try {
+        if (it.to === "new" || !film) await startFilm();
+        await add(it.clips, { stay, other: had && it.to === "open", again: it.to === "new" });
+      } catch (e) {
+        say(`${count(it.clips.length, "clip")} couldn't be brought in: ${(e as Error)?.message ?? e}`, stay);
+      }
     }
   }
 
@@ -504,7 +498,7 @@
     if (x.path) {
       const path = x.path;
       if (p) learn(p.plan, p.hdr, x.seconds);
-      notify(`Exported ${baseName(path)}${x.reencoded ? "" : ", an exact copy"}.`, { stay: true, action: { label: "Show in folder", run: () => void api.reveal(path) } });
+      notify(`Exported ${baseName(path)}${x.reencoded ? "" : ", an exact copy"}.${x.hdr_lost ? " HDR couldn't be kept on this computer, so it has normal colours." : ""}`, { stay: true, action: { label: "Show in folder", run: () => void api.reveal(path) } });
     } else if (x.stopped) notify(`Stopped. ${x.name} wasn't exported and nothing was left behind.`);
     else notify(`${x.name} wasn't exported. ${x.error} Nothing was left behind.`, { warn: true });
   }
