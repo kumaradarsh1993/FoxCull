@@ -14,7 +14,7 @@
 // mixer and `static/limiter.js`, which does what the export's limiter does.
 //
 // A photo needs no element: the page shows its picture by itself.
-import { afterwards, extent, filmLength, filmStart, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
+import { afterwards, extent, filmLength, filmStart, gainOf, pictures, voices, type Clip, type Edit, type Picture, type Voice } from "./model";
 
 /** A stretch of the film, and the one it goes on from in the same file. */
 type Part = Picture & { key: string; run: number };
@@ -203,14 +203,7 @@ export class Player {
   }
   /** How loud these are at `t`. */
   private loudness(list: Voice[] | undefined, t: number): number {
-    let sum = 0;
-    for (const v of list ?? []) {
-      const into = t - v.at;
-      const left = v.at + v.outS - v.inS - t;
-      if (into < -0.002 || left <= 0.002) continue;
-      sum += v.volume * (v.fadeIn > 0.01 ? Math.min(1, Math.max(0, into) / v.fadeIn) : 1) * (v.fadeOut > 0.01 ? Math.min(1, left / v.fadeOut) : 1);
-    }
-    return sum;
+    return (list ?? []).reduce((sum, v) => sum + gainOf(v, t), 0);
   }
 
   // ── what it plays ────────────────────────────────────────────────────────

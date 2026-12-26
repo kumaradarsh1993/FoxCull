@@ -502,6 +502,8 @@ pub struct MediaProbe {
     /// True when the clip carries an HDR transfer (PQ/smpte2084 or HLG/arib-std-b67)
     /// — the signal the Instagram export uses to tone-map down to SDR.
     pub hdr: bool,
+    /// Of the two kinds of HDR it is PQ, not HLG. One file can only be one of them.
+    pub pq: bool,
     /// Has a sound track (drones record none).
     pub audio: bool,
 }
@@ -1992,6 +1994,7 @@ pub async fn probe_media_info(
             camera: guess_camera(&src, &err),
             captured: parse_banner_creation(&err),
             hdr,
+            pq: err.to_ascii_lowercase().contains("smpte2084"),
             audio: err.lines().any(|l| l.contains("Stream") && l.contains("Audio:")),
         })
     })
@@ -4748,6 +4751,10 @@ pub struct EditSound {
     pub volume: f64,
     #[serde(default)]
     pub fade_in_s: f64,
+    /// Seconds of the fade in that are over where this piece begins.
+    #[serde(default)]
+    pub faded_s: f64,
+    /// Up to its end. Longer than the piece: the first part of it is over already.
     #[serde(default)]
     pub fade_out_s: f64,
 }
@@ -5560,7 +5567,7 @@ fn own_sounds(clips: &[EditClip]) -> Vec<EditSound> {
     clips
         .iter()
         .filter_map(|c| {
-            let s = EditSound { path: c.path.clone(), in_s: c.in_s, out_s: c.out_s, at_s: at, volume: 1.0, fade_in_s: 0.0, fade_out_s: 0.0 };
+            let s = EditSound { path: c.path.clone(), in_s: c.in_s, out_s: c.out_s, at_s: at, volume: 1.0, fade_in_s: 0.0, faded_s: 0.0, fade_out_s: 0.0 };
             at += (c.out_s - c.in_s).max(0.0);
             (c.photo.is_none() && !c.gap).then_some(s)
         })
@@ -5575,15 +5582,25 @@ fn build_sound_filter(sounds: &[EditSound], first_input: usize, total_s: f64) ->
     let mut labels = String::new();
     for (k, s) in sounds.iter().enumerate() {
         let len = (s.out_s - s.in_s).max(0.0);
+        // The same sums as `gainOf` in model.ts, which the window plays by. How long a
+        // fade may be is decided there (`voices`), not here.
         // 6 ms at each end: inaudible, and no click where a cut lands mid-wave.
-        let fade_in = s.fade_in_s.clamp(0.006, (len / 2.0).max(0.006));
-        let fade_out = s.fade_out_s.clamp(0.006, (len / 2.0).max(0.006));
+        let rise = if s.fade_in_s - s.faded_s > 0.006 {
+            format!("afade=t=in:d={:.6}:silence={:.6}", s.fade_in_s - s.faded_s, s.faded_s / s.fade_in_s)
+        } else {
+            "afade=t=in:d=0.006".to_string()
+        };
+        let fall = if s.fade_out_s > len {
+            format!("afade=t=out:st=0:d={len:.6}:unity={:.6}", len / s.fade_out_s)
+        } else {
+            let d = s.fade_out_s.max(0.006);
+            format!("afade=t=out:st={:.6}:d={d:.6}", (len - d).max(0.0))
+        };
         chains.push(format!(
             "[{}:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{len:.6},\
-             volume={:.4},afade=t=in:d={fade_in:.4},afade=t=out:st={:.6}:d={fade_out:.4},adelay={}S:all=1[s{k}]",
+             volume={:.4},{rise},{fall},adelay={}S:all=1[s{k}]",
             first_input + k,
             s.volume.clamp(0.0, 2.0),
-            (len - fade_out).max(0.0),
             (s.at_s.max(0.0) * 48000.0).round() as u64,
         ));
         labels.push_str(&format!("[s{k}]"));
@@ -5608,12 +5625,21 @@ mod sound_filter_tests {
 
     #[test]
     fn silence_is_never_endless() {
-        let one = |at_s| EditSound { path: "a.mp4".into(), in_s: 0.0, out_s: 3.0, at_s, volume: 1.0, fade_in_s: 0.0, fade_out_s: 0.0 };
+        let one = |at_s| EditSound { path: "a.mp4".into(), in_s: 0.0, out_s: 3.0, at_s, volume: 1.0, fade_in_s: 0.0, faded_s: 0.0, fade_out_s: 0.0 };
         for sounds in [vec![one(0.0)], vec![one(0.0), one(4.0)]] {
             let f = build_sound_filter(&sounds, 2, 9.0);
             assert!(f.ends_with("apad=whole_dur=9.000000,atrim=0:9.000000[aout]"), "{f}");
             assert!(!f.contains("apad,"), "{f}");
         }
+    }
+
+    #[test]
+    fn a_fade_can_be_partly_over() {
+        let one = |fade_in_s, faded_s, fade_out_s| EditSound { path: "a.mp3".into(), in_s: 0.0, out_s: 1.0, at_s: 0.0, volume: 1.0, fade_in_s, faded_s, fade_out_s };
+        let f = build_sound_filter(&[one(2.0, 0.5, 1.6)], 1, 1.0);
+        assert!(f.contains("afade=t=in:d=1.500000:silence=0.250000,afade=t=out:st=0:d=1.000000:unity=0.625000,"), "{f}");
+        let f = build_sound_filter(&[one(0.0, 0.0, 0.25)], 1, 1.0);
+        assert!(f.contains("afade=t=in:d=0.006,afade=t=out:st=0.750000:d=0.250000,"), "{f}");
     }
 }
 
@@ -5879,7 +5905,7 @@ fn export_over(e: &str, req: &EditExportRequest, dest: &Path) -> bool {
     e == EXPORT_CANCELLED || export_why(e, req, dest).is_some()
 }
 fn export_why(e: &str, req: &EditExportRequest, dest: &Path) -> Option<String> {
-    let sources: Vec<&str> = req.clips.iter().map(|c| c.path.as_str()).chain(req.sounds.iter().flatten().map(|s| s.path.as_str())).chain(req.music_path.as_deref()).collect();
+    let sources: Vec<&str> = req.clips.iter().filter(|c| !c.gap).map(|c| c.path.as_str()).chain(req.sounds.iter().flatten().map(|s| s.path.as_str())).chain(req.music_path.as_deref()).collect();
     crate::exports::why(e, &sources, dest, dest.parent().and_then(|d| fs4::available_space(d).ok()))
 }
 
@@ -5991,7 +6017,10 @@ pub async fn edit_export(
         drop(place);
         let mut end = crate::exports::ExportEnded { id, name, seconds: from.elapsed().as_secs_f64(), ..Default::default() };
         match res {
-            Ok(out) => (end.path, end.reencoded) = (Some(out.path), out.reencoded),
+            Ok(out) => {
+                end.hdr_lost = out.mode.ends_with("-sdr-fallback");
+                (end.path, end.reencoded) = (Some(out.path), out.reencoded);
+            }
             Err(e) if e == EXPORT_CANCELLED => end.stopped = true,
             Err(e) => end.error = Some(e),
         }

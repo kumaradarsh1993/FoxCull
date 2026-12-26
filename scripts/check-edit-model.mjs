@@ -123,7 +123,7 @@ if (F.unpack({ v: 5, files: [], video: [] }) || F.unpack(null) || F.unpack({ v: 
 // ── the export ─────────────────────────────────────────────────────────────
 const video = (width, height, fps, more = {}) => ({ width, height, fps, duration: 30, codec: "h264", hdr: false, audio: true, ...more });
 const probes = { "a.mp4": video(1920, 1080, 29.97), "b.mp4": video(1920, 1080, 29.97), "drone.mp4": video(1920, 1080, 29.97, { audio: false }), "p.jpg": { width: 3840, height: 2880, fps: 0, duration: M.STILL_FILE, codec: null, hdr: false, audio: false } };
-const best = { purpose: "best", size: 0, fps: 0, quality: "best", keepHdr: false, encoder: "auto" };
+const best = { purpose: "best", size: 0, fps: 0, quality: "best", keepHdr: X.PURPOSES.best.hdr, encoder: "auto" };
 const film = (takes, shape = "original") => M.putDown(M.emptyEdit(shape), M.inARow(takes, 0, 0));
 const asks = (e, c = best, k = probes) => {
   const p = X.plan(e, k, c);
@@ -189,6 +189,35 @@ const drag = (e, id, dt) => M.move(e, new Set([id]), { dt, tracks: 0, held: id }
   if (r.clips.map((c) => !!c.gap).join() !== "true,false,true,false" || !near(total(r), 12) || r.clips.some((c) => c.gap && c.path)) fail("the gaps don't reach the export", r);
   const shut = asks(M.closeBlack(e).edit);
   if (shut.p.gaps || !near(shut.p.seconds, 7) || shut.p.reasons.length) fail("closed gaps are still there", shut);
+}
+// HDR: "Full quality" keeps it when it has to be encoded again (a cut between full
+// frames is enough for that), and where it can't, the sheet says why beforehand.
+{
+  const hdr = (more = {}) => video(3840, 2160, 59.94, { hdr: true, pq: false, codec: "hevc", ...more });
+  const k = { ...probes, "a.mp4": hdr(), "b.mp4": hdr() };
+  const two = film([take("a.mp4", 2, 9), take("b.mp4", 0, 4)]);
+  const cut = X.plan(two, k, best, 0.6);
+  if (!cut.reasons.length || !cut.keepsHdr || cut.hdrLost || !X.request(two, cut, best, "x", null).keep_hdr) fail("a trimmed HDR film at full quality turns normal", cut);
+  if (X.plan(two, k, best, 0).keepsHdr || X.request(two, X.plan(two, k, best, 0), best, "x", null).keep_hdr) fail("a copy is encoded for HDR", 0);
+  const small = X.plan(two, k, { ...best, purpose: "instagram", keepHdr: !!X.PURPOSES.instagram.hdr }, 0);
+  if (small.keepsHdr || !small.reasons.includes("the HDR colours")) fail("Instagram gets HDR without being asked", small);
+  for (const [why, e, m = k] of [
+    ["photos", film([take("a.mp4", 2, 9), still()])],
+    ["some of the clips", two, { ...k, "b.mp4": video(3840, 2160, 59.94) }],
+    ["two kinds", two, { ...k, "b.mp4": hdr({ pq: true }) }],
+    ["a look", M.patch(two, "all", { look: LOOK })],
+  ]) {
+    const p = X.plan(e, m, best, 0.6);
+    if (!p.hdrLost?.includes(why) || p.keepsHdr || X.request(e, p, best, "x", null).keep_hdr) fail(`HDR can't be kept because of ${why}, and nobody says so`, p);
+  }
+}
+// An export that starts in the middle of a song's fade goes on from there.
+{
+  const e = M.setMark(M.patchSound(M.putDown(film([take("a.mp4", 0, 12)]), [song(1, 9)]), new Set(["none"]), {}), "in", 2);
+  const id = M.soundsOf(e).find((s) => s.path === "s.mp3").id;
+  const { r } = asks(M.markedPart(M.patchSound(e, new Set([id]), { fadeIn: 4, fadeOut: 0 })));
+  const s = r.sounds.find((x) => x.path === "s.mp3");
+  if (!near(s.fade_in_s, 4) || !near(s.faded_s, 1) || !near(s.at_s, 0)) fail("the fade begins anew in the export", s);
 }
 // The size and speed most of the film has.
 {

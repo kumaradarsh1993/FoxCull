@@ -22,10 +22,10 @@ export type Choices = {
 /** A copy may start this much early without asking. */
 export const LATE_S = 0.5;
 
-export const PURPOSES: Record<Purpose, { label: string; hint: string; quality: Quality; short: number }> = {
+export const PURPOSES: Record<Purpose, { label: string; hint: string; quality: Quality; short: number; hdr?: true }> = {
   instagram: { label: "Instagram", hint: "1080 wide, the size Instagram shows", quality: "high", short: 1080 },
   send: { label: "WhatsApp", hint: "Smaller, quick to send", quality: "standard", short: 720 },
-  best: { label: "Full quality", hint: "As filmed, to keep or edit again", quality: "best", short: 0 },
+  best: { label: "Full quality", hint: "As filmed, to keep or edit again", quality: "best", short: 0, hdr: true },
 };
 
 const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
@@ -130,7 +130,12 @@ export type Plan = {
   seconds: number;
   /** Why it has to be re-encoded; empty = an exact copy. */
   reasons: string[];
+  /** Something in it was filmed in HDR. */
   hdr: boolean;
+  /** Why a re-encoded film can't stay HDR; null = it can. */
+  hdrLost: string | null;
+  /** It is exported in HDR. */
+  keepsHdr: boolean;
   /** Black between clips: how many times, and how long in all. */
   gaps: { n: number; seconds: number } | null;
   /** Said when the film's files differ: what it is exported in, and why. */
@@ -190,6 +195,20 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices, ea
   const fps = Math.min(60, c.fps || filmedFps || 30);
   const hdr = read.some((p) => p.hdr);
   const black = blackIn(e);
+  // One file has one kind of colours, and what isn't in it would come out wrong. The
+  // looks work in 8 bits: in HDR a sky would get steps.
+  const hdrLost = !hdr
+    ? null
+    : photos
+      ? "photos have no HDR"
+      : read.some((p) => !p.hdr)
+        ? "some of the clips have none"
+        : read.some((p) => !!p.pq !== !!first.pq)
+          ? "the clips have two kinds of it"
+          : shown.some((p) => !isPlain(p.clip!.look))
+            ? "a look can't be put on it"
+            : null;
+  const keepsHdr = hdr && c.keepHdr && !hdrLost;
 
   // As filmed, but never enlarged on purpose: a 1080p crop isn't "4K".
   const asFilmed = crops ? Math.max(1080, pixels) : 0;
@@ -211,7 +230,7 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices, ea
   if (!photos && !black.length && !untouched(e, (p) => probes[p]?.audio === false)) reasons.push(songs ? (songs > 1 ? "the added sounds" : "the added sound") : "changes to the sound");
   else if (songs) reasons.push(songs > 1 ? "the added sounds" : "the added sound");
   if (c.fps && filmedFps && fps !== Math.min(60, filmedFps)) reasons.push("the frame rate");
-  if (c.purpose !== "best" && hdr && !c.keepHdr) reasons.push("the HDR colours");
+  if (c.purpose !== "best" && hdr && !keepsHdr) reasons.push("the HDR colours");
   if (c.purpose !== "best" && !reasons.length && fastest > 60) reasons.push("the frame rate");
   const choice = !reasons.length && early > 0.04;
   if (choice && (c.cuts ? c.cuts === "exact" : early > LATE_S)) reasons.push("the cuts, which fall between full frames");
@@ -234,6 +253,8 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices, ea
   return {
     ...out,
     reasons,
+    hdrLost,
+    keepsHdr: keepsHdr && reasons.length > 0,
     gaps: black.length ? { n: black.length, seconds: black.reduce((t, g) => t + g.b - g.a, 0) } : null,
     mixed: said && !crops && !c.size && !c.fps ? `Most of the film is ${[kinds.length > 1 && own ? `${own.w} × ${own.h}` : null, speeds.length > 1 && filmedFps ? `${filmedFps} fps` : null].filter(Boolean).join(" at ")}, so all of it is exported like that.` : null,
     soft: crops && least > 0 && least < short * 0.9 ? { by: short / least, name: softest } : null,
@@ -244,7 +265,7 @@ export function plan(e: Edit, probes: Record<string, MediaProbe>, c: Choices, ea
       fps: speeds.length ? `${speeds.join(", ")} fps` : "",
       codec: codecs.join(", ") + (hdr ? ", HDR" : "") + (photos ? (codecs.length ? " and photos" : "photos") : ""),
     },
-    takes: reasons.length ? Math.max(2, 1.5 + work(out, c.keepHdr) * pace()) : Math.max(1, seconds / 60),
+    takes: reasons.length ? Math.max(2, 1.5 + work(out, keepsHdr) * pace()) : Math.max(1, seconds / 60),
     choice,
     early,
     ext: reasons.length ? "mp4" : (baseName(paths[0] ?? "a.mp4").match(/\.([^.]+)$/)?.[1] ?? "mp4"),
@@ -308,13 +329,13 @@ export function request(e: Edit, p: Plan, c: Choices, name: string, folder: stri
     adjustments: NEUTRAL,
     music_path: null,
     preserve_source_audio: true,
-    sounds: render ? voices(e).map((s) => ({ path: s.path, in_s: s.inS, out_s: s.outS, at_s: s.at, volume: s.volume, fade_in_s: s.fadeIn, fade_out_s: s.fadeOut })) : null,
+    sounds: render ? voices(e).map((s) => ({ path: s.path, in_s: s.inS, out_s: s.outS, at_s: s.at, volume: s.volume, fade_in_s: s.fadeIn, faded_s: s.faded, fade_out_s: s.fadeOut })) : null,
     destination: folder,
     basename: name,
     friendly_name: true,
     normalize: render,
     cap_bitrate: c.purpose === "instagram",
-    keep_hdr: render && p.hdr && c.keepHdr,
+    keep_hdr: p.keepsHdr,
     fps: render ? p.fps : null,
   };
 }

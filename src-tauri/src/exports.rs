@@ -34,6 +34,8 @@ pub struct ExportEnded {
     /// The finished film.
     pub path: Option<String>,
     pub reencoded: bool,
+    /// It was to stay HDR and this computer couldn't: the colours are normal ones.
+    pub hdr_lost: bool,
     pub seconds: f64,
     pub stopped: bool,
     /// Why not, in a sentence.
@@ -174,7 +176,7 @@ pub fn sweep(dir: &Path) {
 // ── when it goes wrong ─────────────────────────────────────────────────────
 
 fn name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string())
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
 }
 /// "D:" or the folder, for a sentence about a drive.
 fn drive(p: &Path) -> String {
@@ -188,7 +190,8 @@ fn drive(p: &Path) -> String {
 /// A cause no other encoder would get around, in a sentence: a file that went
 /// away, a full drive, a folder that can't be written. `None` = something else.
 pub fn why(err: &str, sources: &[&str], dest: &Path, free: Option<u64>) -> Option<String> {
-    let mut gone: Vec<&Path> = sources.iter().map(Path::new).filter(|p| std::fs::File::open(p).is_err()).collect();
+    // A gap in a film has no file: an empty path is nobody that went away.
+    let mut gone: Vec<&Path> = sources.iter().filter(|s| !s.is_empty()).map(Path::new).filter(|p| std::fs::File::open(p).is_err()).collect();
     gone.sort();
     gone.dedup();
     match gone.as_slice() {

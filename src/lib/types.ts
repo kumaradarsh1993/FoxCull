@@ -154,6 +154,8 @@ export interface MediaProbe {
   captured: number | null;
   /** HDR transfer present (PQ/HLG) — the Instagram export tone-maps these to SDR. */
   hdr: boolean;
+  /** Of the two kinds of HDR it is PQ, not HLG. Missing: read before this was asked. */
+  pq?: boolean;
   /** Has a sound track (drones record none). */
   audio?: boolean;
 }
@@ -390,6 +392,9 @@ export interface EditSound {
   /** 1 = as recorded. */
   volume: number;
   fade_in_s?: number;
+  /** Seconds of the fade in that are over where the piece begins. */
+  faded_s?: number;
+  /** Up to its end; longer than the piece when part of it is over already. */
   fade_out_s?: number;
 }
 
@@ -444,6 +449,8 @@ export interface ExportEnded {
   /** The finished film. */
   path: string | null;
   reencoded: boolean;
+  /** It was to stay HDR, and this computer couldn't. */
+  hdr_lost?: boolean;
   seconds: number;
   stopped: boolean;
   /** Why it failed, in a sentence. */

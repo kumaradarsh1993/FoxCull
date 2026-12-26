@@ -13,6 +13,7 @@
     edit: all,
     probes,
     reading,
+    cannot,
     title,
     behind,
     onclosegaps,
@@ -23,6 +24,8 @@
     probes: Record<string, MediaProbe>;
     /** Some files haven't been read yet. */
     reading: boolean;
+    /** Names of clips that couldn't be read at all. */
+    cannot: string[];
     /** The film's name, when the owner gave it one. */
     title: string | null;
     /** Exports that go before this one. */
@@ -54,7 +57,7 @@
     size: p === "best" ? 0 : edit.shape === "original" && smaller(PURPOSES[p].short) ? 0 : PURPOSES[p].short,
     fps: 0,
     quality: PURPOSES[p].quality,
-    keepHdr: false,
+    keepHdr: !!PURPOSES[p].hdr,
     encoder: saved.encoder ?? "auto",
   });
   function smaller(short: number) {
@@ -110,14 +113,15 @@
     { q: "small", label: "Small (CRF 23), some loss" },
   ];
 
+  let ready = $derived(!!shown.length && !reading && !looking && !cannot.length);
   function go() {
-    if (!shown.length || reading || looking) return;
+    if (!ready) return;
     try {
       localStorage.setItem(KEY, JSON.stringify({ purpose: c.purpose, encoder: c.encoder }));
     } catch {
       /* it asks again next time */
     }
-    onexport(request(edit, p, c, name.trim() || suggestName(edit, c.purpose), folder), p, c.keepHdr);
+    onexport(request(edit, p, c, name.trim() || suggestName(edit, c.purpose), folder), p, p.keepsHdr);
   }
   onMount(() => box?.focus());
 </script>
@@ -174,11 +178,12 @@
         {/if}
         {#if p.hdr}
           <span class="k">Colour</span><span class="f">HDR</span>
-          <select value={c.keepHdr ? "hdr" : "sdr"} onchange={(e) => (c.keepHdr = (e.currentTarget as HTMLSelectElement).value === "hdr")} aria-label="Colour" disabled={!p.reasons.length}>
-            {#if p.reasons.length}<option value="sdr">Normal, the same on every screen</option><option value="hdr">HDR, brighter on phones that show it</option>{:else}<option value="sdr">HDR, untouched</option>{/if}
+          <select value={p.keepsHdr ? "hdr" : "sdr"} onchange={(e) => (c.keepHdr = (e.currentTarget as HTMLSelectElement).value === "hdr")} aria-label="Colour" disabled={!p.reasons.length}>
+            {#if p.reasons.length}<option value="sdr">Normal, the same on every screen</option>{#if !p.hdrLost}<option value="hdr">HDR, brighter on phones that show it</option>{/if}{:else}<option value="sdr">HDR, untouched</option>{/if}
           </select>
         {/if}
       </div>
+      {#if p.reasons.length && c.keepHdr && p.hdrLost}<p class="warn">HDR can't be kept: {p.hdrLost}. The film gets normal colours.</p>{/if}
       {#if p.choice}
         <div class="grid cuts">
           <span class="k">Cuts</span><span class="f">A full frame up to {early(p.early)} before</span>
@@ -213,12 +218,13 @@
 
     <footer>
       <div class="sum">
-        {#if reading || looking}<strong>Reading the clips…</strong>
+        {#if cannot.length}<strong>{cannot.length > 2 ? `${cannot.length} clips` : list(cannot)} can't be read</strong><span>Remove {cannot.length === 1 ? "it" : "them"} from the film, or try again when no other program is using {cannot.length === 1 ? "it" : "them"}.</span>
+        {:else if reading || looking}<strong>Reading the clips…</strong>
         {:else if p.reasons.length}<strong>About {time(p.takes)}{behind ? `, after the ${behind === 1 ? "one" : behind} before it` : ""}</strong><span>Re-encoded because of {list(p.reasons)}.</span>
         {:else}<strong>An exact copy, in a moment</strong><span>Nothing is re-encoded.{p.early > 0.04 ? ` ${cutsOf(edit).length > 1 ? "Cuts start up to" : "It starts"} ${early(p.early)} early, at the full frame before.` : ""}</span>{/if}
       </div>
       <button class="soft" onclick={onclose}>Cancel</button>
-      <button class="go" onclick={go} disabled={!shown.length || reading || looking}>Export</button>
+      <button class="go" onclick={go} disabled={!ready}>Export</button>
     </footer>
   </div>
 </div>
