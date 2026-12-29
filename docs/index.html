@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FoxCull: keep the good ones</title>
+<meta name="description" content="A small, fast app for sorting years of photos and videos. Go through them with the keyboard, keep the good ones, let the rest go. Free, for Windows, macOS and Linux." />
+<link rel="canonical" href="https://kumaradarsh1993.github.io/FoxCull/" />
+<meta property="og:title" content="FoxCull: keep the good ones" />
+<meta property="og:description" content="A small, fast app for sorting years of photos and videos, on your own drives." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://kumaradarsh1993.github.io/FoxCull/" />
+<meta property="og:image" content="https://kumaradarsh1993.github.io/FoxCull/images/card.jpg" />
+<meta name="twitter:card" content="summary_large_image" />
+<link rel="icon" href="images/foxcull-icon.png" />
+<style>
+  :root {
+    color-scheme: light;
+    --table: #eef3f1; --lit: #fbfdfc; --ink: #142220; --soft: #435652; --line: #cbd7d3;
+    --film: #14191a; --edge: #d9b46a; --wax: #d2322a; --sky: #1d6f86;
+    --body: "Segoe UI Variable Text", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    --head: "Segoe UI Variable Display", "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    --code: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+    --side: clamp(20px, 6vw, 104px);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--table); color: var(--ink); font: 17px/1.6 var(--body); -webkit-font-smoothing: antialiased; }
+  img { display: block; max-width: 100%; height: auto; }
+  a { color: var(--sky); text-underline-offset: 3px; }
+  :focus-visible { outline: 3px solid var(--sky); outline-offset: 3px; border-radius: 4px; }
+  h1, h2 { font-family: var(--head); letter-spacing: -0.028em; text-wrap: balance; margin: 0; }
+  h1 { font-size: clamp(46px, 8.4vw, 118px); line-height: 0.95; font-weight: 700; }
+  h2 { font-size: clamp(29px, 3.6vw, 48px); line-height: 1.06; font-weight: 650; }
+  p { margin: 0; max-width: 62ch; }
+  kbd { font: 600 0.82em/1 var(--code); display: inline-block; padding: 5px 8px; border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 6px; background: var(--lit); color: var(--ink); }
+
+  .top { display: flex; align-items: center; gap: 12px; padding: 22px var(--side) 0; font-weight: 620; }
+  .top img { width: 34px; height: 34px; border-radius: 9px; }
+  .top nav { margin-left: auto; display: flex; gap: 22px; font-weight: 450; }
+  .top nav a { color: var(--ink); text-decoration: none; }
+  .top nav a:hover { text-decoration: underline; }
+
+  .hero { padding: clamp(40px, 7vw, 92px) var(--side) clamp(28px, 4vw, 48px); display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr); gap: 28px clamp(28px, 5vw, 84px); align-items: end; }
+  .hero p { font-size: clamp(18px, 1.5vw, 21px); color: var(--soft); }
+  .get { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
+  .btn { display: inline-flex; flex-direction: column; padding: 12px 20px 13px; border-radius: 10px; text-decoration: none; font-weight: 620; line-height: 1.25; background: var(--ink); color: #fff; border: 1px solid var(--ink); }
+  .btn small { font-weight: 420; font-size: 13px; opacity: 0.78; }
+  .btn.quiet { background: transparent; color: var(--ink); border-color: var(--line); }
+  .btn:hover { background: #24403b; color: #fff; }
+  .fine { margin-top: 14px; font-size: 15px !important; }
+
+  /* The contact sheet: film on a light table, marked with a wax pencil. */
+  .sheet { background: radial-gradient(120% 140% at 50% 0%, #fff 0%, var(--lit) 38%, #dfe8e5 100%); border-block: 1px solid var(--line); padding: 34px 0 26px; }
+  .strips { display: grid; gap: 14px; }
+  .strip { background: var(--film); display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0 10px; padding: 0 12px; position: relative; }
+  .strip::before, .strip::after { content: ""; grid-column: 1 / -1; height: 26px; background: repeating-linear-gradient(90deg, transparent 0 9px, var(--lit) 9px 21px, transparent 21px 30px) 0 50% / 30px 12px repeat-x; }
+  .frame { all: unset; position: relative; display: block; cursor: pointer; }
+  .frame img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; transition: opacity 0.2s, filter 0.2s; }
+  .frame .no { display: flex; justify-content: space-between; font: 500 11px/1 var(--code); color: var(--edge); padding: 5px 2px; }
+  .frame svg { position: absolute; inset: 21px -7px -6px; width: calc(100% + 14px); height: calc(100% - 15px); overflow: visible; pointer-events: none; fill: none; stroke: var(--wax); stroke-width: 4.6; stroke-linecap: round; filter: url(#wax); }
+  .frame path { stroke-dasharray: 100; stroke-dashoffset: 100; opacity: 0; }
+  .frame[data-mark="pick"] .keep, .frame[data-mark="reject"] .out { opacity: 0.93; animation: draw 0.38s ease-out forwards; }
+  .frame[data-mark="reject"] .out + .out { animation-delay: 0.14s; }
+  .frame[data-mark="reject"] img { opacity: 0.42; filter: saturate(0.25); }
+  .frame[aria-current="true"] img { outline: 3px solid #fff; outline-offset: -3px; }
+  .frame:focus-visible { outline: 3px solid var(--edge); outline-offset: 2px; }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  .bench { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 26px; padding: 20px var(--side) 0; min-height: 84px; }
+  .bench p { max-width: none; }
+  .bench .tally { font-variant-numeric: tabular-nums; color: var(--soft); }
+  .bench button { font: 600 15px/1 var(--body); padding: 11px 16px; border-radius: 9px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
+  .bench button:hover { border-color: var(--ink); }
+  .bench .acts { display: flex; gap: 8px; }
+  .bench .fox { width: 92px; margin: -20px 0 -8px; display: none; }
+  .bench.done .fox { display: block; }
+  .fur { fill: #e07f42; } .tail { fill: #c26c36; } .ear { fill: #81472a; } .snow { fill: #fbf3ea; } .dark { fill: #2a1d17; } .lid { fill: none; stroke: #2a1d17; stroke-width: 2.4; stroke-linecap: round; }
+
+  .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px clamp(24px, 4vw, 64px); padding: clamp(48px, 6vw, 84px) var(--side); }
+  .facts b { display: block; font: 680 clamp(34px, 4.2vw, 60px)/1 var(--head); letter-spacing: -0.03em; margin-bottom: 8px; }
+  .facts span { color: var(--soft); display: block; max-width: 32ch; }
+
+  .part { padding: clamp(38px, 5vw, 72px) var(--side); display: grid; grid-template-columns: minmax(260px, 0.8fr) minmax(0, 2fr); gap: 26px clamp(28px, 4.5vw, 76px); align-items: start; }
+  .part > div { position: sticky; top: 32px; }
+  .part p { margin-top: 16px; color: var(--soft); }
+  .part p + p { margin-top: 12px; }
+  .shot { border-radius: 10px; overflow: hidden; background: var(--film); border: 1px solid #0b0f10; box-shadow: 0 24px 60px -28px rgb(10 32 28 / 0.55); }
+  .shot + .shot { margin-top: 18px; }
+  .pair { padding: clamp(38px, 5vw, 72px) var(--side); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 44px clamp(28px, 4vw, 64px); }
+  .pair p { margin: 14px 0 20px; color: var(--soft); }
+  .words { padding: clamp(38px, 5vw, 72px) var(--side); display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 34px clamp(28px, 4vw, 64px); border-top: 1px solid var(--line); }
+  .words h3 { font: 640 20px/1.3 var(--head); margin: 0 0 6px; }
+  .words p { color: var(--soft); font-size: 16px; }
+
+  .start { background: var(--film); color: #e6eeeb; padding: clamp(52px, 7vw, 100px) var(--side); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 36px clamp(28px, 5vw, 84px); }
+  .start p, .start li { color: #b3c2bd; }
+  .start .btn { background: #fff; color: var(--ink); border-color: #fff; }
+  .start .btn.quiet { background: transparent; color: #fff; border-color: #46534f; }
+  .start .btn:hover { background: #d8e6e1; color: var(--ink); }
+  .start dl { margin: 0; display: grid; gap: 18px; }
+  .start dt { font-weight: 640; } .start dd { margin: 4px 0 0; color: #b3c2bd; }
+  .start code { font: 14px/1.5 var(--code); background: #232c2d; padding: 2px 6px; border-radius: 5px; overflow-wrap: anywhere; }
+  footer { padding: 26px var(--side) 40px; background: var(--film); color: #93a39e; font-size: 15px; border-top: 1px solid #2a3435; }
+  footer a { color: #c4d6d0; }
+
+  @media (max-width: 860px) {
+    .hero, .part, .pair, .start { grid-template-columns: minmax(0, 1fr); }
+    .part > div { position: static; }
+    .facts { grid-template-columns: minmax(0, 1fr); }
+    .strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .top nav a:not(:last-child) { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .frame path { animation-duration: 1ms !important; animation-delay: 0s !important; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="wax"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="4" result="n" /><feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" /></filter></svg>
+
+<header class="top">
+  <img src="images/foxcull-icon.png" alt="" width="34" height="34" />FoxCull
+  <nav><a href="#sort">Sorting</a><a href="#albums">Albums</a><a href="#edit">Editing</a><a href="#get">Download</a></nav>
+</header>
+
+<main>
+<section class="hero">
+  <h1>Keep the good ones.</h1>
+  <div>
+    <p>FoxCull is a small, fast app for sorting years of photos and videos. Go through them with the keyboard, keep what you love and let the rest go. Everything stays on your own drives.</p>
+    <div class="get">
+      <a class="btn" data-file="win" href="https://github.com/kumaradarsh1993/FoxCull/releases/latest">Download for Windows<small>55 MB</small></a>
+      <a class="btn quiet" href="#get">macOS and Linux<small>and the first start</small></a>
+    </div>
+    <p class="fine">Free. No account, no subscription, nothing uploaded.</p>
+  </div>
+</section>
+
+<section class="sheet" aria-label="Try it: sort twelve pictures">
+  <div class="strips" id="strips"></div>
+  <div class="bench" id="bench">
+    <svg class="fox" viewBox="60 20 145 122" aria-hidden="true"><path class="tail" d="M150 134C184 134 200 112 190 90C182 100 172 104 160 108Z"/><path class="snow" d="M190 90C182 100 178 101 173 103.500C178 106 185 107 192.500 105C193 100 192 95 190 90Z"/><path class="fur" d="M92 138C88 116 100 92 120 92C140 92 158 114 154 138Z"/><path class="snow" d="M107 138C104 122 110 104 120 104C130 104 137 122 134 138Z"/><g transform="translate(120 70)"><path class="fur" d="M-31 -6C-32 -20 -31 -33 -27 -40C-19 -37 -12 -31 -8 -25C-3 -26.500 3 -26.500 8 -25C12 -31 19 -37 27 -40C31 -33 32 -20 31 -6C30 8 12 21 0 28C-12 21 -30 8 -31 -6Z"/><path class="ear" d="M-25 -20C-26 -27 -26 -31 -24.500 -34C-20 -32 -16 -28 -13.500 -24C-18 -22 -22 -20.500 -25 -20ZM25 -20C26 -27 26 -31 24.500 -34C20 -32 16 -28 13.500 -24C18 -22 22 -20.500 25 -20Z"/><path class="snow" d="M-30.500 -3C-21 -4 -11 0 -5 9C-3 12 3 12 5 9C11 0 21 -4 30.500 -3C28 10 11 21.500 0 28C-11 21.500 -28 10 -30.500 -3Z"/><path class="dark" d="M-4.600 21.500C-2.500 19.800 2.500 19.800 4.600 21.500C4.200 24.500 1.800 27.300 0 28C-1.800 27.300 -4.200 24.500 -4.600 21.500Z"/><path class="lid" d="M-17 0q4.500 -6 9 0M8 0q4.500 -6 9 0"/></g></svg>
+    <p id="say"><strong>Go on, try it.</strong> <kbd>P</kbd> keeps, <kbd>X</kbd> rejects, <kbd>←</kbd> <kbd>→</kbd> move.</p>
+    <div class="acts"><button type="button" data-do="pick">Keep</button><button type="button" data-do="reject">Reject</button><button type="button" data-do="clear">Start over</button></div>
+    <p class="tally" id="tally" aria-live="polite"></p>
+  </div>
+</section>
+
+<section class="facts">
+  <div><b>55 MB</b><span>The whole app, with its video tools. It starts at once and stays out of the way.</span></div>
+  <div><b>3 seconds</b><span>To open a library of 46,000 photos and videos, measured on a laptop from 2018 with a USB drive.</span></div>
+  <div><b>0 uploads</b><span>No cloud and no account. It works on a plane, and your pictures never leave your computer.</span></div>
+</section>
+
+<section class="part" id="sort">
+  <div>
+    <h2>One picture, one key</h2>
+    <p>The next photo is ready before you ask for it, so your hands never wait. <kbd>P</kbd> and <kbd>X</kbd> decide, <kbd>1</kbd> to <kbd>5</kbd> give stars, and colours are there when you want them.</p>
+    <p>Bursts, and a RAW with its JPEG, fold into one stack, so ten near-identical shots are one decision. Videos get the same treatment: run the pointer over one to see what's in it.</p>
+    <p>Rejected files go to a Trash on the same drive. Nothing is gone until you empty it.</p>
+  </div>
+  <div style="position:static">
+    <div class="shot"><img src="images/focus.webp" alt="One photo filling the window, with stars, colours, Pick and Reject below it and a strip of the next photos" width="2000" height="1250" /></div>
+  </div>
+</section>
+
+<section class="part">
+  <div>
+    <h2>Everything on one wall</h2>
+    <p>Photos keep their shape, days get a line of their own, and the wall stays smooth however long it is. Filters switch on and off: videos and RAW, rejected and undecided, four stars and up, taken with the good camera.</p>
+    <p>Open a folder and look. There is no import and no copy: FoxCull works on your folders where they are.</p>
+  </div>
+  <div style="position:static"><div class="shot"><img src="images/grid.webp" alt="A wall of landscape photos in FoxCull, with folders, reviews and albums on the left" width="2000" height="1250" loading="lazy" /></div></div>
+</section>
+
+<section class="part" id="albums">
+  <div>
+    <h2>Albums that leave your folders alone</h2>
+    <p>Folders say where a photo came from: the year, the camera, the phone. Albums say what it was. One album can reach across all of them, and a trip can hold an album for each of its days.</p>
+    <p>FoxCull also looks at dates and gaps and suggests the trips it finds. You say yes, or no.</p>
+  </div>
+  <div style="position:static"><div class="shot"><img src="images/albums.webp" alt="An album with its days shown as coloured areas in the grid" width="2000" height="1250" loading="lazy" /></div></div>
+</section>
+
+<section class="pair" id="edit">
+  <div>
+    <h2>Make it look right</h2>
+    <p>Auto brings light and colour into balance for one photo or five hundred, RAWs included. 24 looks and a handful of sliders do the rest. The original file is never changed.</p>
+    <div class="shot"><img src="images/develop.webp" alt="A photo with the Develop panel open beside it" width="2000" height="1250" loading="lazy" /></div>
+  </div>
+  <div>
+    <h2>Cut a clip and send it</h2>
+    <p>Trim, crop, join, put text or music on it, cut to the beat, and export in the shape a phone wants. When a plain cut is enough, no quality is lost.</p>
+    <div class="shot"><img src="images/edit.webp" alt="The Edit window with a clip, a timeline and a music lane" width="2000" height="1250" loading="lazy" /></div>
+  </div>
+</section>
+
+<section class="words">
+  <div><h3>Your marks travel with the drive</h3><p>Stars, albums and tags live in one small folder on the drive itself. Plug it into another computer and they're there.</p></div>
+  <div><h3>Moved a file? It finds it</h3><p>Rename or move things outside FoxCull and it recognises them again, marks and all.</p></div>
+  <div><h3>People, if you want them</h3><p>An extra download finds faces and asks "Is this …?". It runs on your computer and nowhere else.</p></div>
+  <div><h3>Hand over the laptop</h3><p>Put things away behind a PIN, or give a guest a few folders and nothing else. This hides, it doesn't encrypt.</p></div>
+  <div><h3>One JPEG for a heavy RAW</h3><p>Turn casual RAWs into good JPEGs in one go, check them, then let the big files go.</p></div>
+  <div><h3>Six colour schemes</h3><p>Dark, light and in between, for a small laptop and for a 4K screen beside it.</p></div>
+</section>
+
+<section class="start" id="get">
+  <div>
+    <h2>Get FoxCull</h2>
+    <p style="margin-top:16px">Version <span data-version>2.0.0</span>. Updates come from inside the app.</p>
+    <div class="get">
+      <a class="btn" data-file="win" href="https://github.com/kumaradarsh1993/FoxCull/releases/latest">Windows<small>installer</small></a>
+      <a class="btn quiet" data-file="mac" href="https://github.com/kumaradarsh1993/FoxCull/releases/latest">macOS<small>Apple silicon</small></a>
+      <a class="btn quiet" data-file="linux" href="https://github.com/kumaradarsh1993/FoxCull/releases/latest">Linux<small>AppImage</small></a>
+      <a class="btn quiet" data-file="zip" href="https://github.com/kumaradarsh1993/FoxCull/releases/latest">Windows, portable<small>zip, no installing</small></a>
+    </div>
+    <p class="fine"><a style="color:#c4d6d0" href="https://github.com/kumaradarsh1993/FoxCull/releases">All versions and what's new</a></p>
+  </div>
+  <dl>
+    <div><dt>Windows says "protected your PC"</dt><dd>FoxCull isn't signed with a paid certificate, so Windows asks once. Choose <strong>More info</strong>, then <strong>Run anyway</strong>.</dd></div>
+    <div><dt>macOS says it can't check the app</dt><dd>Click <strong>Done</strong>, open <strong>System Settings, Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong>. Or in Terminal: <code>xattr -dr com.apple.quarantine /Applications/FoxCull.app</code></dd></div>
+    <div><dt>Then</dt><dd>Open one folder with photos in it. That's all the setting up there is.</dd></div>
+  </dl>
+</section>
+</main>
+<footer>FoxCull is made with Tauri, Rust and Svelte, and uses FFmpeg for video. The pictures on this page were made on a computer: no real places, no real people.</footer>
+
+<script>
+  const SHOTS = ["lake_morning_1", "balloon_1", "dune_gold_1", "sea_sunset_1", "peak_1", "still_vases", "city_dusk_1", "hills_mist_1", "stars_1", "still_apples", "lake_sunset_1", "sea_noon_1"];
+  const NAMES = ["a lake in the morning", "hot-air balloons", "dunes", "a sailing boat at sunset", "snowy peaks", "two vases", "a city at dusk", "hills in the mist", "a night sky", "apples in a bowl", "a lake at sunset", "a boat at noon"];
+  const strips = document.getElementById("strips"), bench = document.getElementById("bench"), say = document.getElementById("say"), tally = document.getElementById("tally"), hello = say.innerHTML;
+  const frames = SHOTS.map((s, i) => {
+    if (i % 6 === 0) strips.append(Object.assign(document.createElement("div"), { className: "strip" }));
+    const b = Object.assign(document.createElement("button"), { type: "button", className: "frame" });
+    const r = ((i * 37) % 9) - 4;
+    b.innerHTML = `<span class="no"><span>${i + 1}</span><span>${i + 1}A</span></span><img src="images/f/${s}.jpg" alt="${NAMES[i]}" width="480" height="320" loading="lazy" /><svg viewBox="0 0 120 82" preserveAspectRatio="none" aria-hidden="true"><path class="keep" pathLength="100" transform="rotate(${r} 60 41)" d="M70 5C34 -1 5 14 5 41C5 68 34 79 62 78C94 77 116 62 115 39C114 16 86 3 52 7" /><path class="out" pathLength="100" d="M${14 + r} 13C46 34 78 54 ${107 - r} 70" /><path class="out" pathLength="100" d="M${105 + r} 11C74 32 46 52 ${15 - r} 71" /></svg>`;
+    b.onclick = () => { go(i); mark(b.dataset.mark === "pick" ? "reject" : "pick", false); };
+    strips.lastChild.append(b);
+    return b;
+  });
+  let at = 0;
+  const go = (i) => { at = Math.max(0, Math.min(frames.length - 1, i)); frames.forEach((f, k) => f.setAttribute("aria-current", k === at)); };
+  const count = () => {
+    const n = (m) => frames.filter((f) => f.dataset.mark === m).length, k = n("pick"), x = n("reject"), left = frames.length - k - x;
+    tally.textContent = k + x ? `${k} kept, ${x} out${left ? `, ${left} to go` : ""}` : "";
+    bench.classList.toggle("done", !left);
+    say.innerHTML = left ? hello : "<strong>All decided.</strong> That's the whole idea.";
+  };
+  const mark = (m, on = true) => { frames[at].dataset.mark = m; frames[at].setAttribute("aria-label", `${NAMES[at]}: ${m === "pick" ? "kept" : "rejected"}`); if (on) go(at + 1); count(); };
+  const act = { pick: () => mark("pick"), reject: () => mark("reject"), clear: () => { frames.forEach((f) => delete f.dataset.mark); go(0); count(); } };
+  bench.querySelectorAll("[data-do]").forEach((b) => (b.onclick = () => act[b.dataset.do]()));
+  // The keys only work while the sheet is in sight, so they never get in the way of reading.
+  let near = false;
+  new IntersectionObserver((e) => (near = e[0].isIntersecting), { threshold: 0.35 }).observe(document.querySelector(".sheet"));
+  addEventListener("keydown", (e) => {
+    if (!near || e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key.toLowerCase(), f = { p: act.pick, x: act.reject, arrowright: () => go(at + 1), arrowleft: () => go(at - 1) }[k];
+    if (f) { e.preventDefault(); f(); }
+  });
+  go(0);
+  frames[0].dataset.mark = "pick"; frames[2].dataset.mark = "reject"; go(3); count();
+
+  // The buttons lead to the newest version's files.
+  const V = document.querySelector("[data-version]").textContent, base = `https://github.com/kumaradarsh1993/FoxCull/releases/download/v${V}/`;
+  const FILES = { win: `FoxCull_${V}_x64-setup.exe`, mac: `FoxCull_${V}_aarch64.dmg`, linux: `FoxCull_${V}_amd64.AppImage`, zip: `foxcull_${V}_x64_portable.zip` };
+  document.querySelectorAll("[data-file]").forEach((a) => (a.href = base + FILES[a.dataset.file]));
+</script>
+</body>
+</html>
